@@ -33,12 +33,12 @@ export const COMMANDS: Record<string, CommandFlags> = {
   agents: { values: [T, "--session"], bools: ["--json"], usage: "cli agents --tunnel <name|id> [--session <uri>] [--json]" },
   wait: { values: [T, "--session", "--until", "--timeout"], bools: [], usage: "cli wait --tunnel <name|id> --session <ahp-session:/…> [--until idle|input-needed|any] [--timeout <secs>]" },
   prompt: {
-    values: [T, "--session", "--text-file", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent"], bools: ["--dry-run"],
-    usage: "cli prompt --tunnel <name|id> --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>]",
+    values: [T, "--session", "--text-file", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run"],
+    usage: "cli prompt --tunnel <name|id> --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send]",
   },
   send: {
-    values: [T, "--session", "--text-file", "--ticket-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent"], bools: ["--dry-run"],
-    usage: "cli send --tunnel <name|id> --session <ahp-session:/…> --text-file <path> --ticket-sha256 <hex> [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--dry-run]",
+    values: [T, "--session", "--text-file", "--ticket-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run"],
+    usage: "cli send --tunnel <name|id> --session <ahp-session:/…> --text-file <path> --ticket-sha256 <hex> [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--dry-run]",
   },
   spawn: { values: [T, "--spec-file", "--ticket-sha256"], bools: ["--dry-run"], usage: "cli spawn --tunnel <name|id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]" },
   "spawn-send": {

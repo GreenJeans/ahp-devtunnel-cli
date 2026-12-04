@@ -71,3 +71,12 @@ test("cli: unknown flag aborts nonzero with usage", () => {
   assert.match(r.stderr, /unknown or unsupported flag for probe: --bogus/);
   assert.match(r.stderr, /Usage: cli probe/);
 });
+
+test("flags: --mode accepted on send/prompt, rejected on spawn-send", () => {
+  validateFlags("send", [...SEND, "--mode", "queue"]);
+  validateFlags("prompt", ["--tunnel", "t", "--session", "s", "--text-file", "f", "--dry-run", "--mode", "steer"]);
+  assert.match(COMMANDS["send"].usage, /\[--mode immediate\|queue\|steer\|stop-and-send\]/);
+  assert.match(COMMANDS["prompt"].usage, /\[--mode immediate\|queue\|steer\|stop-and-send\]/);
+  rejects("send", [...SEND, "--mode"], /--mode requires a value/);
+  rejects("spawn-send", [...SPAWN_SEND, "--mode", "queue"], /unsupported flag for spawn-send: --mode/);
+});
