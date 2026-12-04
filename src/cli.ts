@@ -22,6 +22,7 @@ import { waitForSessionStatus, type WaitTarget } from "./wait.js";
 import { collectFanout, formatFanout } from "./fanout.js";
 import { formatProbeLine } from "./probe.js";
 import WebSocket from "ws";
+import { FlagError, validateFlags } from "./flags.js";
 
 const TOKEN_PATH = join(dirname(fileURLToPath(import.meta.url)), "..", ".tokens.json");
 const auth = new GitHubDeviceAuth(); const tunnels = new DevTunnelsClient();
@@ -223,6 +224,14 @@ function loadModelSelection(rest: string[]): ModelSelection | undefined {
   const effort = arg("--effort");
   return { id, ...(effort ? { config: { thinkingLevel: effort, reasoningEffort: effort } } : {}) };
 }
+/** Dry-run/header fragment for the model selection. --model/--effort are
+ *  NOT covered by any ticket hash; printing them is how the operator sees
+ *  and approves them (see README "What the ticket hash covers"). */
+function modelNote(model?: ModelSelection): string {
+  if (!model) return " model=(host default)";
+  const effort = model.config?.reasoningEffort;
+  return ` model=${model.id}${effort ? ` effort=${effort}` : ""}`;
+}
 /** Parse --agent <name|id|uri> (custom agent selection, resolved against
  *  the target session's customizations at plan time; unknown aborts).
  *  Pick intentionally per task. List via
@@ -247,7 +256,7 @@ async function runPromptFlow(opts: { tunnelSel: string; sessionUri: string; text
     await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
     const planned = await planPrompt(client, { sessionUri, text, expectTitle, attachments, model, agent });
     const agentNote = planned.plan.agent ? ` agent=${planned.plan.agent.name} (${planned.plan.agent.uri})${planned.plan.agent.model ? ` agentModelPin=${planned.plan.agent.model}` : ""}` : "";
-    console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} chat=${planned.plan.chatUri} textSha256=${textSha} chars=${text.length}${agentNote}${attachSha ? ` attachSha256=${attachSha} attachChars=${attachments?.[0]?.modelRepresentation.length ?? 0}` : ""}`);
+    console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} chat=${planned.plan.chatUri} textSha256=${textSha} chars=${text.length}${modelNote(model)}${agentNote}${attachSha ? ` attachSha256=${attachSha} attachChars=${attachments?.[0]?.modelRepresentation.length ?? 0}` : ""}`);
     if (dryRun) {
       const action = planned.plan.action;
       const redacted = attachments?.length ? { ...action, message: { ...action.message, attachments: action.message.attachments?.map((a) => ({ ...a, modelRepresentation: `<redacted sha256=${attachSha} chars=${a.modelRepresentation.length}>` })) } } : action;
@@ -373,7 +382,8 @@ async function cmdSpawnSend(rest: string[]): Promise<void> {
       client.connect();
       await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
       const createParams = { channel: sessionUri, ...(spec.provider ? { provider: spec.provider } : {}), ...(spec.workingDirectories?.length ? { workingDirectories: spec.workingDirectories } : {}) };
-      console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(createParams)} then send textSha256=${sha256Hex(text)} chars=${text.length}${spec.agent ? ` agent=${spec.agent}` : ""}`);
+      const model = loadModelSelection(rest);
+      console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(createParams)} then send textSha256=${sha256Hex(text)} chars=${text.length}${modelNote(model)}${spec.agent ? ` agent=${spec.agent}` : ""}`);
       if (dryRun || !gate) { console.log("dry-run: nothing created, nothing sent"); return; }
       await client.request("createSession", createParams as never);
       const { result } = await client.subscribe(sessionUri);
@@ -384,7 +394,7 @@ async function cmdSpawnSend(rest: string[]): Promise<void> {
         console.log(`created chat=${chatUri} (session had none)`);
       }
       await client.unsubscribe(sessionUri).catch(() => {});
-      const planned = await planPrompt(client, { sessionUri, text, ...(loaded ? { attachments: [loaded.attachment] } : {}), model: loadModelSelection(rest), agent: spec.agent });
+      const planned = await planPrompt(client, { sessionUri, text, ...(loaded ? { attachments: [loaded.attachment] } : {}), model, agent: spec.agent });
       gate.channels.add(planned.plan.chatUri);
       const dispatched = await dispatchPrompt(client, planned);
       console.log(`created session=${sessionUri} chat=${planned.plan.chatUri} turnId=${dispatched.turnId} verified=${dispatched.verified}`);
@@ -543,6 +553,12 @@ async function cmdHealth(): Promise<void> {
  *  guard paths in-process; the module itself has no side effects on import. */
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
   const [cmd, ...rest] = argv;
+  // Flag validation first: before gates, tokens, or any network I/O.
+  try { validateFlags(cmd ?? "", rest); }
+  catch (e) {
+    if (e instanceof FlagError) { console.error(`${e.message}\nUsage: ${e.usage}`); process.exitCode = 1; return; }
+    throw e;
+  }
   const tunnelArg = rest.includes("--tunnel") ? rest[rest.indexOf("--tunnel") + 1] : undefined;
   if (cmd === "auth") return cmdAuth();
   if (cmd === "hosts") {
