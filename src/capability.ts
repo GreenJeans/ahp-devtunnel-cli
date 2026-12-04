@@ -40,34 +40,56 @@ export class CapabilityDeniedError extends Error {
   }
 }
 
-interface ParsedMessage { method?: string; params?: { channel?: string; action?: { type?: string } } }
-function parseMessage(message: unknown): ParsedMessage | undefined {
+interface ParsedMessage { method?: unknown; id?: unknown; result?: unknown; error?: unknown; params?: { channel?: string; action?: { type?: string } } }
+
+/** Fail-closed frame parse (brief B5): unparseable strings, non-objects
+ *  (null, primitives) and array batches are all rejected — the policy below
+ *  can only reason about a single JSON-RPC object. */
+function parseMessage(message: unknown): ParsedMessage {
+  let value: unknown = message;
   if (typeof message === "string") {
-    try { return JSON.parse(message) as ParsedMessage; } catch { return undefined; }
+    try { value = JSON.parse(message); } catch { throw new CapabilityDeniedError("(unparseable)", "frame is not valid JSON"); }
   }
-  if (message && typeof message === "object") return message as ParsedMessage;
-  return undefined;
+  if (Array.isArray(value)) throw new CapabilityDeniedError("(batch)", "JSON-RPC batch frames are not allowed");
+  if (value === null || typeof value !== "object") throw new CapabilityDeniedError("(non-object)", "frame is not a JSON-RPC object");
+  return value as ParsedMessage;
+}
+
+const has = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
+
+/** A JSON-RPC 2.0 response: no `method`, an `id` (string | number | null),
+ *  and exactly one of `result` / `error`. These are the only method-less
+ *  frames the client may legitimately send (replies to server requests). */
+function isJsonRpcResponse(m: ParsedMessage): boolean {
+  if (has(m, "method") || !has(m, "id")) return false;
+  const id = m.id;
+  if (!(id === null || typeof id === "string" || typeof id === "number")) return false;
+  return has(m, "result") !== has(m, "error");
 }
 
 export function assertAllowed(message: unknown, gate?: WriteGate): void {
   const parsed = parseMessage(message);
-  const method = parsed?.method;
-  if (method === undefined) return;
+  if (!has(parsed, "method")) {
+    if (isJsonRpcResponse(parsed)) return;
+    throw new CapabilityDeniedError("(no method)", "method-less frame is not a valid JSON-RPC response");
+  }
+  const method = parsed.method;
+  if (typeof method !== "string") throw new CapabilityDeniedError(String(method), "method is not a string");
   if (READ_METHODS.has(method)) return;
   if (WRITE_METHODS.has(method)) {
     if (!gate?.enabled) throw new CapabilityDeniedError(method, "WRITE tier disabled");
-    const channel = parsed?.params?.channel;
+    const channel = parsed.params?.channel;
     if (!channel || !gate.channels.has(channel)) throw new CapabilityDeniedError(method, `channel not in write allowlist: ${channel ?? "(none)"}`);
-    const actionType = parsed?.params?.action?.type;
+    const actionType = parsed.params?.action?.type;
     if (!actionType || !WRITE_ACTION_TYPES.has(actionType)) throw new CapabilityDeniedError(method, `action type not allowed: ${actionType ?? "(none)"}`);
     return;
   }
   if (SPAWN_METHODS.has(method)) {
     if (!gate?.enabled) throw new CapabilityDeniedError(method, "spawn tier disabled");
-    const channel = parsed?.params?.channel;
+    const channel = parsed.params?.channel;
     if (!channel || !gate.channels.has(channel)) throw new CapabilityDeniedError(method, `session URI not in spawn allowlist: ${channel ?? "(none)"}`);
     if (method === "createChat") {
-      const chat = (parsed?.params as { chat?: string } | undefined)?.chat;
+      const chat = (parsed.params as { chat?: string } | undefined)?.chat;
       if (!chat || !gate.channels.has(chat)) throw new CapabilityDeniedError(method, `chat URI not in spawn allowlist: ${chat ?? "(none)"}`);
     }
     return;
