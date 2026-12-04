@@ -1,11 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
-// B6 hygiene: shipped sources/docs must not carry internal project names,
-// environment notes, or references to documents that do not ship.
+// Hygiene guard: sources, tests and docs must not carry internal project names,
+// environment notes, build-tracking tags, or references to documents that do not ship.
 const ROOT = join(import.meta.dirname, "..");
+const SELF = join("test", "hygiene.test.ts"); // holds the patterns themselves
 const FORBIDDEN: [string, RegExp][] = [
   ["internal client id", /muse-ahp/i],
   ["internal project name", /hostline/i],
@@ -15,19 +16,23 @@ const FORBIDDEN: [string, RegExp][] = [
   ["internal host name", /\bahpd\b/i],
   ["internal section ref", /§/],
   ["internal build note", /brief-passing/i],
+  ["build-tracking tag", /\bB[2-7]\b/],
 ];
 
 function files(): string[] {
   const out = ["README.md", "package.json"];
-  for (const dir of ["src", "docs"]) {
+  for (const dir of ["src", "docs", "test", ".github"]) {
+    if (!existsSync(join(ROOT, dir))) continue;
     for (const f of readdirSync(join(ROOT, dir), { recursive: true }) as string[]) {
-      if (/\.(ts|md|json)$/.test(f)) out.push(join(dir, f));
+      const rel = join(dir, f);
+      if (rel === SELF) continue;
+      if (/\.(ts|md|json|ya?ml)$/.test(f)) out.push(rel);
     }
   }
   return out;
 }
 
-test("shipped sources and docs are grep-clean for internal strings", () => {
+test("sources, tests and docs are grep-clean for internal strings", () => {
   const hits: string[] = [];
   for (const f of files()) {
     const lines = readFileSync(join(ROOT, f), "utf8").split("\n");

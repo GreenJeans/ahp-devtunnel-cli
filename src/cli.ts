@@ -303,9 +303,10 @@ async function cmdSend(rest: string[]): Promise<void> {
 }
 /** Create one session from a ticketed spec file. Spec JSON:
  *  {provider?, workingDirectories?: string[]}. Ticket = sha256 of the spec
- *  file read as a UTF-8 string (the operator approves the exact spec). Single attempt, never
- *  blind-retry. VS Code host acceptance proven 2026-12-03 (spawn probe on
- *  live-verified against a VS Code host: accepted, provider copilotcli, status idle). */
+ *  file's text (read as UTF-8, hashed as its UTF-8 encoding; equals the
+ *  raw file bytes for valid UTF-8), so the operator approves the exact
+ *  spec. Single attempt, never blind-retry. Verified against a VS Code
+ *  host (session accepted, provider copilotcli, status idle). */
 async function cmdSpawn(rest: string[]): Promise<void> {
   const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
   const tunnelSel = arg("--tunnel"), specFile = arg("--spec-file"), ticketSha = arg("--ticket-sha256");
