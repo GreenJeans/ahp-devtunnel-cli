@@ -49,7 +49,7 @@ test("upstream-compat workflow: weekly + dispatch, non-blocking, builds upstream
   assert.match(up, /schedule:/);
   assert.match(up, /workflow_dispatch:/);
   assert.doesNotMatch(up, /pull_request:/);
-  assert.match(up, /continue-on-error: true/);
+  assert.doesNotMatch(up, /^\s*continue-on-error:/m); // failures must be visible (decision #163)
   assert.match(up, /microsoft\/agent-host-protocol/);
   assert.match(up, /npm run typecheck/);
   assert.match(up, /npm test/);

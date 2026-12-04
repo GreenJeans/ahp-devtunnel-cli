@@ -1,7 +1,8 @@
 # Non-blocking skew canary (B7): build @microsoft/agent-host-protocol from
 # upstream main, install it over the pinned version, and run typecheck +
 # tests. A red run here is an early warning about upstream drift, not a
-# merge gate — the job is continue-on-error and is not triggered by PRs.
+# merge gate: it is not triggered by PRs. Failures are left visible (no
+# continue-on-error) so a red weekly run gets noticed.
 name: upstream-compat
 
 on:
@@ -15,7 +16,6 @@ permissions:
 jobs:
   upstream-main:
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
