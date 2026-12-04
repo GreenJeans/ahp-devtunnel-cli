@@ -1,7 +1,7 @@
 /** Full-turn read (READ tier): fetch a session's chat turns and render
  *  complete user/agent text for grading. Unlike enrich (signals +
  *  excerpts), this returns whole turns. Callers own retention: grade,
- *  then delete the capture (2026-12-03, brief-passing build). */
+ *  then delete the capture. */
 import { chatReducer, sessionReducer } from "@microsoft/agent-host-protocol";
 import type { ChatState, SessionState, StateAction } from "@microsoft/agent-host-protocol";
 import type { AhpClient, Subscription } from "@microsoft/agent-host-protocol/client";

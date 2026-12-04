@@ -442,7 +442,7 @@ async function cmdModels(rest: string[]): Promise<void> {
 /** List custom agents from a session's customizations (read-only).
  *  Custom agents live on session state, not root — without --session the
  *  most recently modified session is used. Selection is per-message
- *  (Message.agent = {uri}); see AGENT-SELECTION-DESIGN-2026-12-03.md. */
+ *  (Message.agent = {uri}); see docs/agent-selection.md. */
 async function cmdAgents(rest: string[]): Promise<void> {
   const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
   const tunnelSel = arg("--tunnel");
