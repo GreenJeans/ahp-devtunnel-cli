@@ -1,10 +1,10 @@
 /** Tier 3 direct-drive: send one exact-text prompt to one existing session.
  *
- *  Flow (all reads until the single dispatch):
+ *  Flow (all reads until dispatch):
  *    subscribe session -> resolve chat URI (defaultChat ?? chats[0])
- *    subscribe chat -> canary (no active turn)
+ *    subscribe chat -> canary (mode gate on activeTurn; see SendMode)
  *    caller adds chat URI to the transport WriteGate
- *    dispatch chat/turnStarted -> verify the turn lands in chat state
+ *    dispatch per mode -> verify it lands in chat state
  *
  *  Dispatch is fire-and-forget write-ahead: NEVER blind-retry. A verify
  *  timeout means outcome unknown, reported as such. */
@@ -107,6 +107,49 @@ export function buildTurnStartedAction(text: string, turnId: string = randomUUID
   return { type: "chat/turnStarted", turnId, startedAt, message: { text, origin: { kind: "user" }, ...(attachments?.length ? { attachments } : {}), ...(model ? { model } : {}), ...(agent ? { agent } : {}) } };
 }
 
+/** Send modes: immediate = turnStarted now (canary requires no turn in
+ *  flight; the default and the pre-modes behavior); queue/steer =
+ *  chat/pendingMessageSet (queued runs after the current turn — or
+ *  immediately if the chat is idle — steering is injected into the running
+ *  turn); stop-and-send = chat/turnCancelled on the active turn, wait for
+ *  it to clear, then turnStarted. stop-and-send cancels running work: the
+ *  ticket must name the session and the turn being cancelled. */
+export type SendMode = "immediate" | "queue" | "steer" | "stop-and-send";
+export const SEND_MODES: readonly SendMode[] = ["immediate", "queue", "steer", "stop-and-send"];
+
+export function isSendMode(v: unknown): v is SendMode {
+  return typeof v === "string" && (SEND_MODES as readonly string[]).includes(v);
+}
+
+export interface PendingMessageSetAction {
+  type: "chat/pendingMessageSet";
+  kind: "queued" | "steering";
+  id: string;
+  message: { text: string; origin: { kind: "user" }; attachments?: SimpleAttachment[]; model?: ModelSelection; agent?: AgentSelection };
+}
+
+export function buildPendingMessageSetAction(kind: "queued" | "steering", id: string, text: string, attachments?: SimpleAttachment[], model?: ModelSelection, agent?: AgentSelection): PendingMessageSetAction {
+  return { type: "chat/pendingMessageSet", kind, id, message: { text, origin: { kind: "user" }, ...(attachments?.length ? { attachments } : {}), ...(model ? { model } : {}), ...(agent ? { agent } : {}) } };
+}
+
+export interface TurnCancelledAction {
+  type: "chat/turnCancelled";
+  turnId: string;
+  duration: number;
+}
+
+export function buildTurnCancelledAction(turnId: string, duration: number): TurnCancelledAction {
+  return { type: "chat/turnCancelled", turnId, duration };
+}
+
+/** Pure mode gate: may this mode proceed given turn-in-flight state?
+ *  Returns an abort reason, or undefined to proceed. */
+export function modeGateReason(mode: SendMode, hasActiveTurn: boolean): string | undefined {
+  if (mode === "immediate" && hasActiveTurn) return "chat has a turn in flight; immediate mode aborts (use --mode queue|steer|stop-and-send)";
+  if (mode === "stop-and-send" && !hasActiveTurn) return "stop-and-send needs a turn in flight to cancel; chat is idle (use immediate)";
+  return undefined;
+}
+
 export function resolveChatUri(state: SessionState): string | undefined {
   return state.defaultChat ?? state.chats?.[0]?.resource;
 }
@@ -154,10 +197,16 @@ async function subscribeTracker<S>(client: AhpClient, uri: string, reduce: Reduc
 export interface PromptPlan {
   sessionUri: string;
   chatUri: string;
-  action: TurnStartedAction;
+  action: TurnStartedAction | PendingMessageSetAction;
   textSha256: string;
   /** Resolved custom agent, when one was requested. */
   agent?: CustomAgent;
+  mode: SendMode;
+  /** Pending message id (queue/steer modes). */
+  pendingId?: string;
+  /** Active turn to cancel first (stop-and-send mode). */
+  cancelTurnId?: string;
+  cancelDurationMs?: number;
 }
 
 export class CanaryError extends Error {
@@ -168,8 +217,10 @@ export class CanaryError extends Error {
  *  Throws CanaryError on any mismatch (caller aborts). */
 export async function planPrompt(
   client: AhpClient,
-  args: { sessionUri: string; text: string; expectTitle?: string; turnId?: string; startedAt?: string; attachments?: SimpleAttachment[]; model?: ModelSelection; agent?: string },
+  args: { sessionUri: string; text: string; expectTitle?: string; turnId?: string; startedAt?: string; attachments?: SimpleAttachment[]; model?: ModelSelection; agent?: string; mode?: SendMode },
 ): Promise<{ plan: PromptPlan; chatTracker: ChannelTracker<ChatState>; sessionTracker: ChannelTracker<SessionState> }> {
+  const mode: SendMode = args.mode ?? "immediate";
+  if (!isSendMode(mode)) throw new CanaryError(`invalid send mode: ${String(mode)}`);
   const sessionTracker = await subscribeTracker<SessionState>(client, args.sessionUri, (s, a) => sessionReducer(s, a as never));
   if (!sessionTracker) throw new CanaryError(`no session snapshot for ${args.sessionUri}`);
   const sessionState = sessionTracker.state;
@@ -192,27 +243,97 @@ export async function planPrompt(
   if (!chatUri) { await sessionTracker.close(); throw new CanaryError(`session ${args.sessionUri} has no chat`); }
   const chatTracker = await subscribeTracker<ChatState>(client, chatUri, (s, a) => chatReducer(s, a as never));
   if (!chatTracker) { await sessionTracker.close(); throw new CanaryError(`no chat snapshot for ${chatUri}`); }
-  if (chatTracker.state.activeTurn) {
+  const activeTurn = chatTracker.state.activeTurn as { id: string; startedAt?: string } | undefined;
+  const gateReason = modeGateReason(mode, Boolean(activeTurn));
+  if (gateReason) {
     await chatTracker.close(); await sessionTracker.close();
-    throw new CanaryError(`chat ${chatUri} has a turn in flight; aborting (queue/steer semantics unproven)`);
+    throw new CanaryError(`chat ${chatUri}: ${gateReason}`);
   }
-  const action = buildTurnStartedAction(args.text, args.turnId, args.startedAt, args.attachments, args.model, agentSelection);
-  return { plan: { sessionUri: args.sessionUri, chatUri, action, textSha256: sha256Hex(args.text), ...(resolvedAgent ? { agent: resolvedAgent } : {}) }, chatTracker, sessionTracker };
+  let action: TurnStartedAction | PendingMessageSetAction;
+  let pendingId: string | undefined;
+  if (mode === "queue" || mode === "steer") {
+    pendingId = randomUUID();
+    action = buildPendingMessageSetAction(mode === "queue" ? "queued" : "steering", pendingId, args.text, args.attachments, args.model, agentSelection);
+  } else {
+    action = buildTurnStartedAction(args.text, args.turnId, args.startedAt, args.attachments, args.model, agentSelection);
+  }
+  const startedMs = activeTurn?.startedAt ? Date.parse(activeTurn.startedAt) : NaN;
+  const cancelDurationMs = Number.isFinite(startedMs) ? Math.max(0, Date.now() - startedMs) : 0;
+  return {
+    plan: {
+      sessionUri: args.sessionUri, chatUri, action, textSha256: sha256Hex(args.text), mode,
+      ...(resolvedAgent ? { agent: resolvedAgent } : {}),
+      ...(pendingId ? { pendingId } : {}),
+      ...(mode === "stop-and-send" && activeTurn ? { cancelTurnId: activeTurn.id, cancelDurationMs } : {}),
+    },
+    chatTracker, sessionTracker,
+  };
 }
 
-/** Dispatch the planned turnStarted and verify it lands in chat state.
+export interface DispatchResult {
+  mode: SendMode;
+  /** turnStarted turnId (immediate / stop-and-send) or pending id (queue/steer). */
+  turnId: string;
+  /** clientSeq of the message dispatch; -1 when it was never sent. */
+  clientSeq: number;
+  verified: boolean;
+  /** False only when stop-and-send's cancel did not clear the active turn
+   *  in time: the message was NOT dispatched. */
+  sent: boolean;
+  /** stop-and-send: the turn the cancel targeted, and whether it cleared. */
+  cancelledTurnId?: string;
+  cancelCleared?: boolean;
+}
+
+/** Dispatch the planned send per mode and verify it lands in chat state.
  *  Caller MUST have added plan.chatUri to the transport WriteGate first.
+ *    immediate: turnStarted; verify the turn appears.
+ *    queue/steer: pendingMessageSet; verify the id appears in
+ *      queuedMessages / steeringMessage, or a new turn carrying our text
+ *      starts (the host may consume a queued message on an idle chat
+ *      before we observe the pending entry).
+ *    stop-and-send: turnCancelled; wait (bounded) for activeTurn to clear;
+ *      then turnStarted + immediate verify. If the cancel does not clear,
+ *      stop and report — the message is NOT sent.
  *  Returns verified=false on timeout (outcome unknown; do not retry). */
 export async function dispatchPrompt(
   client: AhpClient,
   planned: { plan: PromptPlan; chatTracker: ChannelTracker<ChatState> },
   verifyTimeoutMs = 15000,
-): Promise<{ turnId: string; clientSeq: number; verified: boolean }> {
+): Promise<DispatchResult> {
   const { plan, chatTracker } = planned;
+  const mode = plan.mode ?? "immediate";
+  let cancel: { cancelledTurnId: string; cancelCleared: boolean } | undefined;
+  if (mode === "stop-and-send") {
+    if (!plan.cancelTurnId) throw new CanaryError("stop-and-send plan has no turn to cancel");
+    client.dispatch(plan.chatUri, buildTurnCancelledAction(plan.cancelTurnId, plan.cancelDurationMs ?? 0) as never);
+    const cleared = await chatTracker.waitFor((s) => !s.activeTurn, verifyTimeoutMs);
+    cancel = { cancelledTurnId: plan.cancelTurnId, cancelCleared: cleared };
+    const turnId = (plan.action as TurnStartedAction).turnId;
+    if (!cleared) return { mode, turnId, clientSeq: -1, verified: false, sent: false, ...cancel };
+  }
+  if (mode === "queue" || mode === "steer") {
+    const action = plan.action as PendingMessageSetAction;
+    const pid = action.id;
+    // Baseline: turns that existed before dispatch can't count as ours.
+    const before = new Set((chatTracker.state.turns ?? []).map((t) => t.id));
+    if (chatTracker.state.activeTurn) before.add(chatTracker.state.activeTurn.id);
+    const isOurTurn = (t: { id: string; message?: { text?: string } } | undefined) => Boolean(t && !before.has(t.id) && t.message?.text === action.message.text);
+    const handle = client.dispatch(plan.chatUri, action as never);
+    const verified = await chatTracker.waitFor(
+      (s) => (s.queuedMessages ?? []).some((m) => m.id === pid)
+        || s.steeringMessage?.id === pid
+        || (s.turns ?? []).some((t) => isOurTurn(t))
+        || isOurTurn(s.activeTurn),
+      verifyTimeoutMs,
+    );
+    return { mode, turnId: pid, clientSeq: handle.clientSeq, verified, sent: true };
+  }
+  const turnId = (plan.action as TurnStartedAction).turnId;
   const handle = client.dispatch(plan.chatUri, plan.action as never);
   const verified = await chatTracker.waitFor(
-    (s) => (s.turns ?? []).some((t) => t.id === plan.action.turnId) || s.activeTurn?.id === plan.action.turnId,
+    (s) => (s.turns ?? []).some((t) => t.id === turnId) || s.activeTurn?.id === turnId,
     verifyTimeoutMs,
   );
-  return { turnId: plan.action.turnId, clientSeq: handle.clientSeq, verified };
+  return { mode, turnId, clientSeq: handle.clientSeq, verified, sent: true, ...(cancel ?? {}) };
 }

@@ -4,7 +4,7 @@
  *
  *  READ tier (default, always on): the allowlist below.
  *  WRITE tier (gated direct-drive): `dispatchAction`
- *  carrying only `chat/turnStarted`, and only when a WriteGate is supplied
+ *  carrying only the WRITE_ACTION_TYPES below, and only when a WriteGate is supplied
  *  with enabled=true and the exact chat channel in its channel set. The
  *  gate is constructed per-connection by the prompt command after canary
  *  checks; with no gate (every other command) writes stay denied. */
@@ -16,8 +16,12 @@ export const READ_METHODS = new Set([
   "listSessions", "fetchTurns", "resourceRead",
 ]);
 export const WRITE_METHODS = new Set(["dispatchAction"]);
-export const WRITE_ACTION_TYPES = new Set(["chat/turnStarted"]);
-/** Spawn tier: `createSession` and
+/** Client-dispatchable chat actions the WRITE tier permits: turnStarted
+ *  (immediate send), pendingMessageSet (queue/steer send modes) and
+ *  turnCancelled (stop-and-send). Same gate for all three: flag + exact
+ *  chat channel allowlist, per connection. */
+export const WRITE_ACTION_TYPES = new Set(["chat/turnStarted", "chat/pendingMessageSet", "chat/turnCancelled"]);
+/** Spawn tier (2026-12-03, a one-off probe approval): `createSession` and
  *  `createChat`, only when the gate is enabled and the exact client-minted
  *  URIs are in the gate's channel set (createSession: params.channel;
  *  createChat: params.channel AND params.chat). Same per-connection,
