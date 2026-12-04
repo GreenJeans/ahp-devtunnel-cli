@@ -1,4 +1,4 @@
-/** CLI-level guard paths (B4): drive the exported main() in-process and
+/** CLI-level guard paths: drive the exported main() in-process and
  *  prove each refusal happens before any network I/O or gate-file write.
  *
  *  Hermetic: the connector-dir flag files (.disconnected, .write-enabled,

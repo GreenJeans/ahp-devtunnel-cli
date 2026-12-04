@@ -1,4 +1,4 @@
-/** Module-level write-path guards (B4): verify-timeout reporting,
+/** Module-level write-path guards: verify-timeout reporting,
  *  withWriteFlag lifecycle, ambiguous custom-agent abort, token file 0600. */
 import { test } from "node:test"; import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, statSync, writeFileSync, chmodSync } from "node:fs"; import { tmpdir } from "node:os"; import { join } from "node:path";
