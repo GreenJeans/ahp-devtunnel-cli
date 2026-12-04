@@ -39,7 +39,7 @@ test("gate files: refuses to stomp an existing .write-enabled", async () => {
   assert.equal(existsSync(join(dir, ".write-enabled")), true, "pre-existing flag untouched");
 });
 
-// B2: signal restore + dry-run opens no gates.
+// Gate lifecycle: signal-triggered restore, and dry-run opens no gates.
 const listenerCounts = () => [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
 
 for (const [sig, code] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
