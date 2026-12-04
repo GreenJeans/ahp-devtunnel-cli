@@ -7,7 +7,11 @@
  *  success or failure. SIGINT/SIGTERM during the call restore the same
  *  prior state before exiting nonzero (130/143). SIGKILL or a hard crash
  *  cannot be caught: the refuse-if-exists rail below then blocks the next
- *  send until the stale flag is removed by hand.
+ *  send until the stale flag is removed by hand. Also delete the stray
+ *  session line the killed send appended to `.write-sessions` — otherwise
+ *  the next gated send for that session sees it as already listed, never
+ *  appends, and restores it back afterwards, making it a permanent
+ *  allowlist entry.
  *
  *  Safety rails:
  *  - Refuses if `.write-enabled` already exists: another send's gate is up
@@ -81,14 +85,18 @@ export async function withWriteGateFiles<T>(
       `${WRITE_FLAG_FILE} already present — another send's gate is up (or a crashed send left one). Refusing to stomp it; remove it manually if it's stale.`,
     );
   }
-  const priorSessions = existsSync(sessionsPath) ? readFileSync(sessionsPath, "utf8") : null;
+  // Snapshot as raw bytes so restore is byte-for-byte even for content
+  // that isn't valid UTF-8 (a utf8 string round-trip would replace it).
+  const priorSessions = existsSync(sessionsPath) ? readFileSync(sessionsPath) : null;
   const alreadyListed = priorSessions
-    ?.split(/\r?\n/)
+    ?.toString("utf8")
+    .split(/\r?\n/)
     .some((line) => line.trim() === sessionUri) ?? false;
   writeFileSync(flagPath, "");
   if (!alreadyListed) {
-    const sep = priorSessions && !priorSessions.endsWith("\n") ? "\n" : "";
-    writeFileSync(sessionsPath, (priorSessions ?? "") + sep + sessionUri + "\n");
+    const prior = priorSessions ?? Buffer.alloc(0);
+    const sep = prior.length > 0 && prior[prior.length - 1] !== 0x0a ? "\n" : "";
+    writeFileSync(sessionsPath, Buffer.concat([prior, Buffer.from(sep + sessionUri + "\n", "utf8")]));
   }
   return withSignalRestore(() => {
     rmSync(flagPath, { force: true });

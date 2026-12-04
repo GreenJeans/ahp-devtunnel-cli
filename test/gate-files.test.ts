@@ -136,3 +136,23 @@ test("non-dry-run: send/spawn gates open during fn with an enabled gate, closed 
   assert.equal(existsSync(join(dir, ".write-enabled")), false);
   assert.equal(existsSync(join(dir, ".write-sessions")), false);
 });
+
+test("gate files: invalid-UTF-8 .write-sessions restored byte-for-byte (normal + signal)", async () => {
+  const prior = Buffer.concat([Buffer.from(`# keep\n${OTHER_URI}\n`), Buffer.from([0xff, 0xfe, 0xc3, 0x28, 0x80])]); // no trailing newline
+  for (const viaSignal of [false, true]) {
+    const dir = mkdtempSync(join(tmpdir(), "ahp-send-"));
+    writeFileSync(join(dir, ".write-sessions"), prior);
+    const exits: number[] = [];
+    await withWriteGateFiles(dir, SESSION_URI, async () => {
+      const during = readFileSync(join(dir, ".write-sessions"));
+      assert.ok(during.subarray(0, prior.length).equals(prior), "prior bytes preserved while appended");
+      assert.ok(loadWriteGate(dir).sessionUris.has(SESSION_URI));
+      if (viaSignal) {
+        process.emit("SIGTERM", "SIGTERM");
+        assert.ok(readFileSync(join(dir, ".write-sessions")).equals(prior));
+      }
+    }, { exit: (c) => exits.push(c) });
+    assert.ok(readFileSync(join(dir, ".write-sessions")).equals(prior), `byte-exact restore (viaSignal=${viaSignal})`);
+    assert.deepEqual(exits, viaSignal ? [143] : []);
+  }
+});

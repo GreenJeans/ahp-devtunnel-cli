@@ -44,7 +44,10 @@ Three tiers, enforced in the transport `send` path:
   gate files in `finally`**, success or failure — and on SIGINT/SIGTERM
   (restore, then exit 130/143). Gates are off after every call. SIGKILL or
   a hard crash can't be caught; a stale `.write-enabled` then makes the
-  next send refuse until you remove it by hand.
+  next send refuse until you remove it by hand. Also delete the stray
+  session line the killed send appended to `.write-sessions`: otherwise the
+  next gated send for that session sees it as already listed, never
+  appends, and restores it back afterwards — a permanent allowlist entry.
 - `--dry-run` on `send` / `spawn` / `spawn-send` never touches gate files
   and connects with no write gate, so every write is denied in transport.
 - Dispatch is fire-and-forget write-ahead: **never blind-retry**. A verify
