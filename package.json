@@ -1,0 +1,26 @@
+{
+  "name": "ahp-devtunnel-cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Headless CLI for Agent Host Protocol (AHP) hosts over VS Code Dev Tunnels \u2014 read-tier by default, writes gated by flag + allowlist + sha256 ticket",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts",
+    "cli": "node --import tsx src/cli.ts"
+  },
+  "dependencies": {
+    "@microsoft/agent-host-protocol": "1.1.0",
+    "https-proxy-agent": "^7.0.6",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.5.13",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

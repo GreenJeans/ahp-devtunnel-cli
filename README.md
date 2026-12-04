@@ -1,0 +1,130 @@
+# ahp-devtunnel-cli
+
+A command-line client for [Agent Host Protocol (AHP)](https://github.com/microsoft/agent-host-protocol)
+hosts reachable over **VS Code Dev Tunnels** — built for automation:
+scripts and agents that need to read sessions, wait on them, and send
+prompts **without ever writing by accident**.
+
+Node 24 / TypeScript. Uses the official
+[`@microsoft/agent-host-protocol`](https://www.npmjs.com/package/@microsoft/agent-host-protocol)
+client types and reducers.
+
+## Why this exists
+
+The official TypeScript client's `WebSocketTransport` uses the global
+`WebSocket`, which cannot set the `X-Tunnel-Authorization` header Dev
+Tunnels require. This project supplies the missing pieces:
+
+- GitHub device-flow sign-in for the Dev Tunnels GitHub App (no client secret)
+- Dev Tunnels REST discovery (agent-host tunnels, connect targets)
+- The tunnel gateway inventory/select handshake on a raw socket, then AHP
+  frames over the same socket with the auth header
+- A **capability-tiered transport**: reads are allowlisted; writes are
+  refused before any bytes reach the socket unless explicitly gated
+
+If you just want an interactive terminal client, see
+[ahpc](https://github.com/softov/ahpc) or
+[AHPX](https://github.com/TylerLeonhardt/ahpx). This tool is for the
+opposite end: headless, scriptable, paranoid.
+
+## Safety model (the point of the tool)
+
+Three tiers, enforced in the transport `send` path:
+
+| Tier | Methods | Gate |
+|---|---|---|
+| READ (default) | `initialize`, `reconnect`, `ping`, `subscribe`, `unsubscribe`, `listSessions`, `fetchTurns`, `resourceRead` | none |
+| WRITE | `dispatchAction` carrying only `chat/turnStarted` | flag file + session allowlist + per-connection exact chat URI + canary + sha256 of exact text |
+| SPAWN | `createSession`, `createChat` | flag file + exact client-minted URIs + sha256 of spawn spec |
+
+- `send` folds the whole dance into one call: opens the gate files, runs a
+  dry-run canary (resolve chat, no active turn, optional title check),
+  verifies the sha256 of the text file against the ticket you pass in,
+  dispatches once, verify-reads that the turn landed — and **restores the
+  gate files in `finally`**, success or failure. Gates are off after
+  every call; there is nothing to forget.
+- Dispatch is fire-and-forget write-ahead: **never blind-retry**. A verify
+  timeout is reported as "outcome unknown", not retried.
+- A kill-switch (`.disconnected` flag) makes host commands refuse before
+  any network I/O.
+- Tokens live in `.tokens.json` (mode 0600, gitignored) and are never
+  printed. Commands print hashes, counts, and status — not transcripts.
+
+## Quickstart
+
+Prerequisite: VS Code running with **Remote Tunnel Access** on, signed in
+with the GitHub account you will authorize below.
+
+```sh
+git clone https://github.com/GreenJeans/ahp-devtunnel-cli.git
+cd ahp-devtunnel-cli
+npm install
+npm run cli -- auth        # one-time: approve the device code in your browser
+npm run cli -- hosts       # list agent-host tunnels + online state
+npm run cli -- health      # one table: every host, version, session counts
+npm run cli -- probe --tunnel <name|id>
+```
+
+## Commands
+
+```
+auth | hosts | health | probe [--tunnel <name|id>]
+sync --dry-run [--tunnel <name|id>]          # mapped session JSON (no writes)
+enrich [--tunnel <name|id>]                  # per-session digests -> JSON file
+read --tunnel <id> --session <uri> [--turns <n>] [--out <path>]
+fanout --tunnel <id> --anchor <uri> [--json] # anchor -> spawned children -> PR refs
+wait --tunnel <id> --session <uri> [--until idle|input-needed|any] [--timeout <secs>]
+models --tunnel <id>                         # model ids + config schemas
+agents --tunnel <id> [--session <uri>] [--json]  # custom agents on the host
+prompt --tunnel <id> --session <uri> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <t>] [--model <id>] [--effort <level>] [--agent <name|id|uri>]
+send --tunnel <id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--expect-title <t>] [--dry-run] [--model …] [--agent …]
+spawn --tunnel <id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]
+spawn-send --tunnel <id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--dry-run]
+connect | disconnect | connection            # kill-switch
+```
+
+`--model`/`--effort` and `--agent` select per message (protocol
+`ModelSelection` / `AgentSelection`). Agent names resolve against the
+target session's customizations at plan time; an unknown agent aborts —
+the tool never silently sends with the wrong agent. The dry-run prints
+the resolved model/agent so you see exactly what will be sent before
+approving the hash.
+
+`spawn-send` exists because some hosts delete a remote-created session
+with no chat/turn when the creating client disconnects: it does
+createSession → createChat → first turn → stay connected until settled,
+all in one connection.
+
+## Enrichment digests
+
+`enrich` subscribes to each unarchived session's chat + changeset
+channels and distills deterministic signals (open question, unaddressed
+items, PR/work-item refs, uncommitted files) into a JSON file keyed by
+`<tunnelId>::<session URI>`. Stdout carries counts only. AHP has no PR
+model — a ref's state is only what the turn text states.
+
+## Tests
+
+```sh
+npm run typecheck
+npm test
+```
+
+Unit tests cover gateway inventory/ack validation, connection-token
+vectors, device-auth branches and Dev Tunnels REST against local mock
+servers, status-mask decoding, capability refusal, gate-file restore,
+and end-to-end mocks (local `ws` server serving gateway + canned AHP
+frames through the real client).
+
+## Notes
+
+- AHP 1.1.0 quirk: `SUPPORTED_PROTOCOL_VERSIONS` is still
+  `["1.0.0", "0.9.0"]` while `PROTOCOL_VERSION` is `"1.1.0"`.
+- `SessionStatus` is a `const enum` (erased at runtime); the mapper
+  re-declares bit values and tests with masks.
+- Branch lives in `_meta` git keys, not on `SessionSummary`.
+
+## License
+
+MIT — see LICENSE.
+

@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.tokens.json
+tokens.json
+*.tokens.json
+.write-enabled
+.write-sessions
+.disconnected
+captures/
+*.jsonl
+.DS_Store
