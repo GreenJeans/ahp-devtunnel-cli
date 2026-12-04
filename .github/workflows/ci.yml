@@ -1,4 +1,4 @@
-# Blocking CI (B7): typecheck + tests on Node 22 and 24, plus a gitleaks
+# Blocking CI: typecheck + tests on Node 22 and 24, plus a gitleaks
 # secret scan over full history. Runs on every PR and on pushes to main.
 name: ci
 
