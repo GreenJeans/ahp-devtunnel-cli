@@ -303,7 +303,7 @@ async function cmdSend(rest: string[]): Promise<void> {
 }
 /** Create one session from a ticketed spec file. Spec JSON:
  *  {provider?, workingDirectories?: string[]}. Ticket = sha256 of the spec
- *  file bytes (the operator approves the exact spec). Single attempt, never
+ *  file read as a UTF-8 string (the operator approves the exact spec). Single attempt, never
  *  blind-retry. VS Code host acceptance proven 2026-12-03 (spawn probe on
  *  live-verified against a VS Code host: accepted, provider copilotcli, status idle). */
 async function cmdSpawn(rest: string[]): Promise<void> {
@@ -346,7 +346,7 @@ async function cmdSpawn(rest: string[]): Promise<void> {
 /** One-connection spawn + first turn (2026-12-03, mesh-room finding: the VS
  *  Code host deletes remote-created sessions with no chat/turn when the
  *  creating client disconnects — spawn and send must share a connection).
- *  Ticket = sha256(spec bytes + "\n" + text bytes). Flow: createSession →
+ *  Ticket = sha256 of specText + "\n" + text (both files read as UTF-8 strings, not raw bytes). Flow: createSession →
  *  createChat if the session has none → planPrompt/dispatchPrompt → wait
  *  on the same connection until the turn settles (idle/input-needed/error
  *  after in-progress) or --timeout-ms (default 600s). Single attempt. */

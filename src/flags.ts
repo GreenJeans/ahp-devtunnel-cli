@@ -1,4 +1,4 @@
-/** Per-command flag validation (B3). Runs before any gate, token, or network
+/** Per-command flag validation. Runs before any gate, token, or network
  *  work: a valueless value-flag (`--model` at the end, or followed by another
  *  `--flag`), an unknown/unsupported flag (e.g. `--agent` on spawn-send,
  *  whose agent rides in the ticketed spec), a repeated flag, a stray
