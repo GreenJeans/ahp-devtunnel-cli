@@ -105,23 +105,28 @@ command's usage line. Nothing is silently dropped or defaulted.
 
 ### What the ticket hash covers
 
-The hash covers **only** the bytes listed here. Everything else is
+The hash covers **only** the inputs listed here. Each input is the file
+read as a UTF-8 string and hashed as that UTF-8 string (`sha256Hex` in
+`src/prompt.ts`), not the raw file bytes. Everything else is
 approved by reading the dry-run print, not by the hash.
 
 | Command | Ticket flag | Hash input |
 |---|---|---|
-| `prompt` | `--confirm-sha256` | text file bytes |
-| `send` | `--ticket-sha256` | text file bytes |
-| `spawn` | `--ticket-sha256` | spec file bytes |
-| `spawn-send` | `--ticket-sha256` | spec file bytes + `"\n"` + text file bytes (the spec carries `provider`, `workingDirectories`, and `agent`) |
-| any of the above | `--attach-sha256` | attachment file bytes (separate hash, checked on live sends) |
+| `prompt` | `--confirm-sha256` | text file UTF-8 string |
+| `send` | `--ticket-sha256` | text file UTF-8 string |
+| `spawn` | `--ticket-sha256` | spec file UTF-8 string |
+| `spawn-send` | `--ticket-sha256` | spec file UTF-8 string + `"\n"` + text file UTF-8 string (the spec carries `provider`, `workingDirectories`, and `agent`) |
+| any of the above | `--attach-sha256` | attachment file UTF-8 string (separate hash, checked on live sends) |
 
 **Not covered by any hash:** `--model`, `--effort`, `--agent` on
 `prompt`/`send`, `--tunnel`, `--session`, `--expect-title`,
 `--timeout-ms`. `--model`/`--effort` (or `model=(host default)`) and
 the resolved agent are printed on the dry-run header line — that print
-is what the operator approves. `send`/`prompt` sessions are further
-constrained by the `.write-sessions` allowlist.
+is what the operator approves. `prompt` sessions are further
+constrained by the `.write-sessions` allowlist (a pre-existing,
+independent check). `send` is not: it adds the `--session` URI to
+`.write-sessions` itself for the duration of the call (and restores
+the file afterward), so the allowlist adds no independent check there.
 
 `spawn-send` exists because some hosts delete a remote-created session
 with no chat/turn when the creating client disconnects: it does

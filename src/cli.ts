@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** CLI: auth | hosts | health | probe [--tunnel <name|id>] | sync --dry-run | enrich [--tunnel <name|id>] | prompt … | send --tunnel <name|id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--dry-run] | wait --tunnel <name|id> --session <uri> [--until …] | connect | disconnect | connection */
+/** CLI entry point. Commands, their flags, and usage lines are defined in src/flags.ts (COMMANDS); flags are validated there before dispatch. */
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -22,7 +22,7 @@ import { waitForSessionStatus, type WaitTarget } from "./wait.js";
 import { collectFanout, formatFanout } from "./fanout.js";
 import { formatProbeLine } from "./probe.js";
 import WebSocket from "ws";
-import { FlagError, validateFlags } from "./flags.js";
+import { COMMANDS, FlagError, validateFlags } from "./flags.js";
 
 const TOKEN_PATH = join(dirname(fileURLToPath(import.meta.url)), "..", ".tokens.json");
 const auth = new GitHubDeviceAuth(); const tunnels = new DevTunnelsClient();
@@ -287,7 +287,7 @@ async function cmdSend(rest: string[]): Promise<void> {
   const ticketSha = arg("--ticket-sha256"), expectTitle = arg("--expect-title");
   const dryRun = rest.includes("--dry-run");
   if (!tunnelSel || !sessionUri || !textFile || !ticketSha) {
-    console.error("Usage: cli send --tunnel <name|id> --session <ahp-session:/…> --text-file <path> --ticket-sha256 <hex> [--expect-title <title>] [--dry-run]");
+    console.error(`Usage: ${COMMANDS["send"].usage}`);
     process.exitCode = 1; return;
   }
   const text = await readFile(textFile, "utf8");
@@ -311,7 +311,7 @@ async function cmdSpawn(rest: string[]): Promise<void> {
   const tunnelSel = arg("--tunnel"), specFile = arg("--spec-file"), ticketSha = arg("--ticket-sha256");
   const dryRun = rest.includes("--dry-run");
   if (!tunnelSel || !specFile || !ticketSha) {
-    console.error("Usage: cli spawn --tunnel <name|id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]");
+    console.error(`Usage: ${COMMANDS["spawn"].usage}`);
     process.exitCode = 1; return;
   }
   const specText = await readFile(specFile, "utf8");
@@ -356,7 +356,7 @@ async function cmdSpawnSend(rest: string[]): Promise<void> {
   const timeoutMs = Number(arg("--timeout-ms") ?? 600_000);
   const dryRun = rest.includes("--dry-run");
   if (!tunnelSel || !specFile || !textFile || !ticketSha) {
-    console.error("Usage: cli spawn-send --tunnel <name|id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--dry-run]");
+    console.error(`Usage: ${COMMANDS["spawn-send"].usage}`);
     process.exitCode = 1; return;
   }
   const specText = await readFile(specFile, "utf8");
