@@ -103,6 +103,30 @@ items, PR/work-item refs, uncommitted files) into a JSON file keyed by
 `<tunnelId>::<session URI>`. Stdout carries counts only. AHP has no PR
 model — a ref's state is only what the turn text states.
 
+## Compatibility
+
+The client pins `@microsoft/agent-host-protocol` 1.1.0 and offers
+`protocolVersions: ["1.0.0", "0.9.0"]` at `initialize` (the package's
+`SUPPORTED_PROTOCOL_VERSIONS`); the host picks one. `probe` (and
+`sync`) print the negotiated version on the `Host:` line —
+`AHP protocolVersion 1.0.0` — so skew is visible on every run.
+
+| Host speaks | Negotiated | Status | Notes |
+|---|---|---|---|
+| AHP 1.0.x | `1.0.0` | Supported (primary target) | Everything in this README is exercised here. |
+| AHP 0.9.x | `0.9.0` | Supported, legacy | Read tier works; write-tier features newer than 0.9 may be refused by the host. |
+| AHP 1.1 / 1.2-dev (newer than the client) | `1.0.0` | Expected to work, unverified | The client never declares `deferredTurns` or other post-1.0 capabilities, so the host must serve the 1.0 surface. Needs a live 1.2-dev host to confirm. |
+| Only versions outside `["1.0.0", "0.9.0"]` | — | Unsupported | `initialize` fails; `probe` exits nonzero with the host's error. |
+
+Dev Tunnels side: tunnels with tunnel-protocol < 5 are ignored; >= 6
+connect through the tunnel gateway, 5 connects directly.
+
+CI: `.github/workflows/ci.yml` (blocking: Node 22 + 24, typecheck,
+tests, gitleaks) runs on PRs and pushes to `main`.
+`.github/workflows/upstream-compat.yml` (weekly + manual,
+non-blocking) builds the AHP client from upstream `main` and runs the
+same typecheck + tests against it as an early skew warning.
+
 ## Tests
 
 ```sh

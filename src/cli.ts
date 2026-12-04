@@ -19,6 +19,7 @@ import { fetchSessionTurns, formatTurns } from "./read.js";
 import { withWriteFlag, withWriteGateFiles } from "./gate-files.js";
 import { waitForSessionStatus, type WaitTarget } from "./wait.js";
 import { collectFanout, formatFanout } from "./fanout.js";
+import { formatProbeLine } from "./probe.js";
 import WebSocket from "ws";
 
 const TOKEN_PATH = join(dirname(fileURLToPath(import.meta.url)), "..", ".tokens.json");
@@ -49,7 +50,7 @@ function pick(list: TunnelInfo[], sel?: string): TunnelInfo {
   if (!t) throw new Error(sel ? `No tunnel matching '${sel}'` : "No agent-host tunnels found");
   return t;
 }
-async function fetchSessions(sel?: string): Promise<{ tunnel: TunnelInfo; sessions: MappedSession[] }> {
+async function fetchSessions(sel?: string): Promise<{ tunnel: TunnelInfo; sessions: MappedSession[]; protocolVersion: string | undefined }> {
   const token = await access();
   const list = await tunnels.listAgentHostTunnels(token);
   const tunnel = pick(list, sel);
@@ -58,13 +59,14 @@ async function fetchSessions(sel?: string): Promise<{ tunnel: TunnelInfo; sessio
   const client = new AhpClient(transport);
   try {
     client.connect();
-    await client.initialize({ clientId: `muse-ahp-connector-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+    const init = await client.initialize({ clientId: `muse-ahp-connector-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+    const protocolVersion = (init as { protocolVersion?: string } | undefined)?.protocolVersion;
     const items: AhpTypes.SessionSummary[] = []; let cursor: string | undefined;
     do {
       const page = await client.request("listSessions", { channel: "ahp-root://", limit: 100, ...(cursor ? { cursor } : {}) } as never);
       items.push(...(page.items as AhpTypes.SessionSummary[])); cursor = (page as { nextCursor?: string }).nextCursor;
     } while (cursor);
-    return { tunnel, sessions: items.map((s) => mapSession({ tunnelId: tunnel.tunnelId, name: tunnel.name }, s)) };
+    return { tunnel, sessions: items.map((s) => mapSession({ tunnelId: tunnel.tunnelId, name: tunnel.name }, s)), protocolVersion };
   } finally { await client.shutdown().catch(() => {}); }
 }
 /** Enrich every unarchived session on each online tunnel (or one selected
@@ -569,9 +571,8 @@ async function main(): Promise<void> {
   }
   if (cmd === "probe" || cmd === "sync") {
     if (!gateHostCommands()) return;
-    const { tunnel, sessions } = await fetchSessions(tunnelArg);
-    const b = statusBreakdown(sessions);
-    console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) — ${sessions.length} sessions: ${b.input_needed} input-needed, ${b.in_progress} in-progress, ${b.idle} idle, ${b.error} error, ${b.unknown} unknown; ${sessions.filter((s) => s.isArchived).length} archived (AHP flag)`);
+    const { tunnel, sessions, protocolVersion } = await fetchSessions(tunnelArg);
+    console.log(formatProbeLine(tunnel, sessions, protocolVersion));
     if (cmd === "sync") {
       if (!rest.includes("--dry-run")) { console.error("sync currently supports --dry-run only (no artifact calls yet)"); process.exitCode = 1; return; }
       console.log(JSON.stringify(sessions.map((s) => ({ externalKey: s.externalKey, isArchived: s.isArchived, sessionRecord: toSessionRecordArgs(s, null) })), null, 2));

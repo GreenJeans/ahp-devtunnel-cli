@@ -1,0 +1,47 @@
+# Non-blocking skew canary (B7): build @microsoft/agent-host-protocol from
+# upstream main, install it over the pinned version, and run typecheck +
+# tests. A red run here is an early warning about upstream drift, not a
+# merge gate — the job is continue-on-error and is not triggered by PRs.
+name: upstream-compat
+
+on:
+  schedule:
+    - cron: "17 6 * * 1" # weekly, Monday 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upstream-main:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Build agent-host-protocol client from upstream main
+        run: |
+          git clone --depth 1 https://github.com/microsoft/agent-host-protocol.git "$RUNNER_TEMP/ahp"
+          cd "$RUNNER_TEMP/ahp"
+          git log -1 --format='upstream main @ %H (%cs)'
+          # clients/typescript/src/types is gitignored and generated from
+          # the root types/ — same order as upstream's publish pipeline.
+          npm ci --no-audit --no-fund
+          npm run generate:typescript
+          cd clients/typescript
+          npm install --no-audit --no-fund
+          npm run build
+          npm pack --pack-destination "$RUNNER_TEMP"
+      - name: Install upstream build over the pinned version
+        run: |
+          npm install --no-save --no-audit --no-fund "$RUNNER_TEMP"/microsoft-agent-host-protocol-*.tgz
+          grep '"version"' node_modules/@microsoft/agent-host-protocol/package.json
+      - run: npm run typecheck
+      # Run tests even when typecheck fails: type-only drift and runtime
+      # drift are separate signals.
+      - run: npm test
+        if: ${{ !cancelled() }}
