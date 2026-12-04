@@ -347,7 +347,8 @@ async function cmdSpawn(rest: string[]): Promise<void> {
 /** One-connection spawn + first turn (observed host behaviour: the VS
  *  Code host deletes remote-created sessions with no chat/turn when the
  *  creating client disconnects — spawn and send must share a connection).
- *  Ticket = sha256 of specText + "\n" + text (both files read as UTF-8 strings, not raw bytes). Flow: createSession →
+ *  Ticket = sha256(specText + "\n" + text), both files read as UTF-8 and
+ *  the joined string hashed as UTF-8. Flow: createSession →
  *  createChat if the session has none → planPrompt/dispatchPrompt → wait
  *  on the same connection until the turn settles (idle/input-needed/error
  *  after in-progress) or --timeout-ms (default 600s). Single attempt. */
