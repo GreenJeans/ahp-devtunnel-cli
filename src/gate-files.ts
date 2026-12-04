@@ -4,7 +4,10 @@
  *  append the session URI to `.write-sessions`, run prompt, remember to
  *  remove both. `withWriteGateFiles` folds that into one call and restores
  *  the exact prior state in `finally` — gates are off after every send,
- *  success or failure, with nothing left to forget.
+ *  success or failure. SIGINT/SIGTERM during the call restore the same
+ *  prior state before exiting nonzero (130/143). SIGKILL or a hard crash
+ *  cannot be caught: the refuse-if-exists rail below then blocks the next
+ *  send until the stale flag is removed by hand.
  *
  *  Safety rails:
  *  - Refuses if `.write-enabled` already exists: another send's gate is up
@@ -15,15 +18,46 @@
  *    allowlist + canary + ticket-hash checks in prompt.ts are unchanged. */
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { WRITE_FLAG_FILE, WRITE_SESSIONS_FILE } from "./capability.js";
+import { loadWriteGate, WRITE_FLAG_FILE, WRITE_SESSIONS_FILE, type WriteGate } from "./capability.js";
 
 export class GateFilesError extends Error {}
+
+export interface GateOptions {
+  /** Called after a signal-triggered restore; defaults to process.exit.
+   *  Injectable so tests can observe the restore without dying. */
+  exit?: (code: number) => void;
+}
+
+const SIGNAL_EXIT: Record<"SIGINT" | "SIGTERM", number> = { SIGINT: 130, SIGTERM: 143 };
+
+/** Run fn with SIGINT/SIGTERM handlers that call `restore` (once, sync) and
+ *  then exit nonzero. Normal completion/throw also restores via finally.
+ *  Handlers are removed afterwards so the process's default signal
+ *  behaviour returns. */
+async function withSignalRestore<T>(restore: () => void, fn: () => Promise<T>, opts: GateOptions): Promise<T> {
+  let done = false;
+  const restoreOnce = () => { if (done) return; done = true; restore(); };
+  const handlers = (Object.keys(SIGNAL_EXIT) as (keyof typeof SIGNAL_EXIT)[]).map((sig) => {
+    const h = () => {
+      try { restoreOnce(); }
+      finally { (opts.exit ?? ((c: number) => process.exit(c)))(SIGNAL_EXIT[sig]); }
+    };
+    process.on(sig, h);
+    return [sig, h] as const;
+  });
+  try {
+    return await fn();
+  } finally {
+    for (const [sig, h] of handlers) process.removeListener(sig, h);
+    restoreOnce();
+  }
+}
 
 /** Flag-only variant for spawn: `.write-enabled` up during fn, removed in
  *  finally, refuse-if-exists. The per-connection gate (exact minted URI)
  *  is constructed in code by the caller; `.write-sessions` is prompt's
  *  list and stays untouched. */
-export async function withWriteFlag<T>(dir: string, fn: () => Promise<T>): Promise<T> {
+export async function withWriteFlag<T>(dir: string, fn: () => Promise<T>, opts: GateOptions = {}): Promise<T> {
   const flagPath = join(dir, WRITE_FLAG_FILE);
   if (existsSync(flagPath)) {
     throw new GateFilesError(
@@ -31,17 +65,14 @@ export async function withWriteFlag<T>(dir: string, fn: () => Promise<T>): Promi
     );
   }
   writeFileSync(flagPath, "");
-  try {
-    return await fn();
-  } finally {
-    rmSync(flagPath, { force: true });
-  }
+  return withSignalRestore(() => rmSync(flagPath, { force: true }), fn, opts);
 }
 
 export async function withWriteGateFiles<T>(
   dir: string,
   sessionUri: string,
   fn: () => Promise<T>,
+  opts: GateOptions = {},
 ): Promise<T> {
   const flagPath = join(dir, WRITE_FLAG_FILE);
   const sessionsPath = join(dir, WRITE_SESSIONS_FILE);
@@ -59,11 +90,31 @@ export async function withWriteGateFiles<T>(
     const sep = priorSessions && !priorSessions.endsWith("\n") ? "\n" : "";
     writeFileSync(sessionsPath, (priorSessions ?? "") + sep + sessionUri + "\n");
   }
-  try {
-    return await fn();
-  } finally {
+  return withSignalRestore(() => {
     rmSync(flagPath, { force: true });
     if (priorSessions === null) rmSync(sessionsPath, { force: true });
     else writeFileSync(sessionsPath, priorSessions);
-  }
+  }, fn, opts);
+}
+
+/** send's gate: with --dry-run, fn runs with NO gate files touched and no
+ *  writeGate (undefined → every write denied at the transport). Otherwise
+ *  withWriteGateFiles is up and fn gets the gate loaded from those files. */
+export function withSendGate<T>(
+  dir: string, sessionUri: string, dryRun: boolean,
+  fn: (gate: WriteGate | undefined) => Promise<T>, opts: GateOptions = {},
+): Promise<T> {
+  if (dryRun) return fn(undefined);
+  return withWriteGateFiles(dir, sessionUri, async () => fn(loadWriteGate(dir).gate), opts);
+}
+
+/** spawn / spawn-send gate: with --dry-run, no flag file and no writeGate.
+ *  Otherwise `.write-enabled` is up and fn gets an enabled gate scoped to
+ *  exactly the client-minted `channels`. */
+export function withSpawnGate<T>(
+  dir: string, channels: string[], dryRun: boolean,
+  fn: (gate: WriteGate | undefined) => Promise<T>, opts: GateOptions = {},
+): Promise<T> {
+  if (dryRun) return fn(undefined);
+  return withWriteFlag(dir, async () => fn({ enabled: true, channels: new Set(channels) }), opts);
 }

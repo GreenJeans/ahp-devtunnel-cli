@@ -41,8 +41,12 @@ Three tiers, enforced in the transport `send` path:
   dry-run canary (resolve chat, no active turn, optional title check),
   verifies the sha256 of the text file against the ticket you pass in,
   dispatches once, verify-reads that the turn landed — and **restores the
-  gate files in `finally`**, success or failure. Gates are off after
-  every call; there is nothing to forget.
+  gate files in `finally`**, success or failure — and on SIGINT/SIGTERM
+  (restore, then exit 130/143). Gates are off after every call. SIGKILL or
+  a hard crash can't be caught; a stale `.write-enabled` then makes the
+  next send refuse until you remove it by hand.
+- `--dry-run` on `send` / `spawn` / `spawn-send` never touches gate files
+  and connects with no write gate, so every write is denied in transport.
 - Dispatch is fire-and-forget write-ahead: **never blind-retry**. A verify
   timeout is reported as "outcome unknown", not retried.
 - A kill-switch (`.disconnected` flag) makes host commands refuse before
@@ -136,7 +140,8 @@ npm test
 
 Unit tests cover gateway inventory/ack validation, connection-token
 vectors, device-auth branches and Dev Tunnels REST against local mock
-servers, status-mask decoding, capability refusal, gate-file restore,
+servers, status-mask decoding, capability refusal, gate-file restore (incl. SIGINT/SIGTERM and
+dry-run opening no gates),
 and end-to-end mocks (local `ws` server serving gateway + canned AHP
 frames through the real client).
 
