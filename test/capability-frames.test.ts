@@ -5,31 +5,31 @@ import { assertAllowed, CapabilityDeniedError } from "../src/capability.js";
 const denied = (m: unknown) => assert.throws(() => assertAllowed(m), CapabilityDeniedError);
 const READ = { jsonrpc: "2.0", id: 1, method: "listSessions", params: {} };
 
-test("B5: unparseable string frames are rejected", () => {
+test("unparseable string frames are rejected", () => {
   denied("not json");
   denied('{"jsonrpc":"2.0","method":"listSessions"');
   denied("");
 });
 
-test("B5: non-object frames are rejected", () => {
+test("non-object frames are rejected", () => {
   for (const m of [null, undefined, 42, true, "42", "null", '"listSessions"', "true"]) denied(m);
 });
 
-test("B5: array batch frames are rejected (even if every entry is allowed)", () => {
+test("array batch frames are rejected (even if every entry is allowed)", () => {
   denied([READ]);
   denied([]);
   denied(JSON.stringify([READ]));
   denied(JSON.stringify([READ, { jsonrpc: "2.0", id: 2, method: "dispatchAction", params: {} }]));
 });
 
-test("B5: valid JSON-RPC responses (id + result|error, no method) are allowed", () => {
+test("valid JSON-RPC responses (id + result|error, no method) are allowed", () => {
   assertAllowed({ jsonrpc: "2.0", id: 1, result: {} });
   assertAllowed({ jsonrpc: "2.0", id: "abc", result: null });
   assertAllowed({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "x" } });
   assertAllowed(JSON.stringify({ jsonrpc: "2.0", id: 7, error: { code: -32601, message: "nope" } }));
 });
 
-test("B5: other method-less frames are rejected", () => {
+test("other method-less frames are rejected", () => {
   denied({});
   denied("{}");
   denied({ jsonrpc: "2.0", id: 1 });                              // no result/error
@@ -39,14 +39,14 @@ test("B5: other method-less frames are rejected", () => {
   denied({ jsonrpc: "2.0", params: { channel: "ahp-chat:/c" } });  // stray params
 });
 
-test("B5: frames with a present but non-string method are rejected", () => {
+test("frames with a present but non-string method are rejected", () => {
   denied({ jsonrpc: "2.0", id: 1, method: undefined, result: {} });
   denied({ jsonrpc: "2.0", id: 1, method: null });
   denied({ jsonrpc: "2.0", id: 1, method: 5 });
   denied({ jsonrpc: "2.0", id: 1, method: ["listSessions"] });
 });
 
-test("B5: well-formed READ requests and notifications still pass; unknown methods denied", () => {
+test("well-formed READ requests and notifications still pass; unknown methods denied", () => {
   assertAllowed(READ);
   assertAllowed(JSON.stringify(READ));
   assertAllowed({ jsonrpc: "2.0", method: "ping" });

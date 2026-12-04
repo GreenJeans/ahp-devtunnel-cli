@@ -42,7 +42,7 @@ export class CapabilityDeniedError extends Error {
 
 interface ParsedMessage { method?: unknown; id?: unknown; result?: unknown; error?: unknown; params?: { channel?: string; action?: { type?: string } } }
 
-/** Fail-closed frame parse (brief B5): unparseable strings, non-objects
+/** Fail-closed frame parse: unparseable strings, non-objects
  *  (null, primitives) and array batches are all rejected — the policy below
  *  can only reason about a single JSON-RPC object. */
 function parseMessage(message: unknown): ParsedMessage {
