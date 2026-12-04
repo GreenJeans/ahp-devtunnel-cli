@@ -172,7 +172,7 @@ async function cmdFanout(rest: string[]): Promise<void> {
     console.log(asJson ? JSON.stringify(tree, null, 2) : formatFanout(tree));
   } finally { await client.shutdown().catch(() => {}); }
 }
-/** Optional brief attachment for prompt/send: --attach-file <path> with
+/** Optional document attachment for prompt/send: --attach-file <path> with
  *  --attach-sha256 <hex> (both or neither; live sends verify the hash,
  *  dry-run prints it). The file text rides as a simple attachment's
  *  modelRepresentation. Returns undefined when not attaching; throws
@@ -343,7 +343,7 @@ async function cmdSpawn(rest: string[]): Promise<void> {
   });
   if (!dryRun) console.log("gates off (.write-enabled removed)");
 }
-/** One-connection spawn + first turn (2026-12-03, mesh-room finding: the VS
+/** One-connection spawn + first turn (observed host behaviour: the VS
  *  Code host deletes remote-created sessions with no chat/turn when the
  *  creating client disconnects — spawn and send must share a connection).
  *  Ticket = sha256 of specText + "\n" + text (both files read as UTF-8 strings, not raw bytes). Flow: createSession →
@@ -516,7 +516,7 @@ async function cmdWait(rest: string[]): Promise<void> {
   } finally { await client.shutdown().catch(() => {}); }
 }
 /** One table: every tunnel host (online?, session counts) + any direct-ws
- *  rigs listed in AHP_HEALTH_RIGS (comma-separated ws:// URLs). */
+ *  WebSocket hosts listed in AHP_HEALTH_RIGS (comma-separated ws:// URLs). */
 async function cmdHealth(): Promise<void> {
   const token = await access();
   const list = await tunnels.listAgentHostTunnels(token);
@@ -547,7 +547,7 @@ async function cmdHealth(): Promise<void> {
     });
     console.log(line);
   }
-  if (!rigs.length) console.log("(no direct-ws rigs configured — set AHP_HEALTH_RIGS=ws://host:port[,…] to include ahpd rigs)");
+  if (!rigs.length) console.log("(no direct-ws rigs configured — set AHP_HEALTH_RIGS=ws://host:port[,…] to include direct-WebSocket hosts)");
 }
 /** Entry point. Exported (with argv injectable) so tests can drive the
  *  guard paths in-process; the module itself has no side effects on import. */

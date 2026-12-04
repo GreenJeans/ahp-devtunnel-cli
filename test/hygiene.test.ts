@@ -1,0 +1,62 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+
+// B6 hygiene: shipped sources/docs must not carry internal project names,
+// environment notes, or references to documents that do not ship.
+const ROOT = join(import.meta.dirname, "..");
+const FORBIDDEN: [string, RegExp][] = [
+  ["internal client id", /muse-ahp/i],
+  ["internal project name", /hostline/i],
+  ["environment-specific note", /this vm/i],
+  ["unshipped design doc", /AGENT-SELECTION-DESIGN/],
+  ["internal room reference", /mesh-room/i],
+  ["internal host name", /\bahpd\b/i],
+  ["internal section ref", /§/],
+  ["internal build note", /brief-passing/i],
+];
+
+function files(): string[] {
+  const out = ["README.md", "package.json"];
+  for (const dir of ["src", "docs"]) {
+    for (const f of readdirSync(join(ROOT, dir), { recursive: true }) as string[]) {
+      if (/\.(ts|md|json)$/.test(f)) out.push(join(dir, f));
+    }
+  }
+  return out;
+}
+
+test("shipped sources and docs are grep-clean for internal strings", () => {
+  const hits: string[] = [];
+  for (const f of files()) {
+    const lines = readFileSync(join(ROOT, f), "utf8").split("\n");
+    lines.forEach((line, i) => {
+      for (const [label, re] of FORBIDDEN) if (re.test(line)) hits.push(`${f}:${i + 1} ${label}: ${line.trim()}`);
+    });
+  }
+  assert.deepEqual(hits, []);
+});
+
+test("AHP clientId uses the tool's own prefix", () => {
+  const cli = readFileSync(join(ROOT, "src/cli.ts"), "utf8");
+  assert.match(cli, /const CLIENT_ID_PREFIX = "ahp-devtunnel-cli";/);
+  const ids = [...cli.matchAll(/clientId: ([^,]+),/g)].map((m) => m[1]);
+  assert.ok(ids.length > 0);
+  for (const id of ids) assert.match(id, /^`\$\{CLIENT_ID_PREFIX\}-/);
+});
+
+test("README Node version agrees with package.json engines", () => {
+  const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { engines: { node: string } };
+  const floor = /^>=(\d+)$/.exec(pkg.engines.node)?.[1];
+  assert.ok(floor, `unexpected engines.node ${pkg.engines.node}`);
+  const readme = readFileSync(join(ROOT, "README.md"), "utf8");
+  assert.match(readme, new RegExp(`Node ${floor}\\+`));
+  assert.match(readme, new RegExp(`engines: >=${floor}`));
+});
+
+test("README documents the deliberate Dev Tunnels GitHub app id reuse", () => {
+  const readme = readFileSync(join(ROOT, "README.md"), "utf8");
+  assert.match(readme, /Iv1\.e7b89e013f801f03/);
+  assert.match(readme, /reused deliberately/);
+});

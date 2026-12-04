@@ -31,7 +31,7 @@ export function fileUriToPath(uri: string): string {
   if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1); // /C:/work -> C:/work
   return p;
 }
-/** Branch lives in _meta git keys, not on SessionSummary (mirrors Hostline HostExtras.session). */
+/** Branch lives in _meta git keys, not on SessionSummary. */
 export function branchFromMeta(meta: Record<string, unknown> | undefined): string {
   if (!meta) return "";
   const flat = (prefix: string): string | null => {

@@ -1,4 +1,4 @@
-/** Capability tiers, mirroring Hostline's CapabilityPolicy. The transport
+/** Capability tiers. The transport
  *  send path is the only way out, so the check lives there: a method outside
  *  the allowed set is refused before any bytes reach the socket.
  *

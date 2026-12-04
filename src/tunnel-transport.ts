@@ -59,7 +59,7 @@ export async function openTunnelTransport(target: ConnectTarget, opts: OpenOptio
   assertConnected(opts.flagPath);
   const timeoutMs = opts.timeoutMs ?? 30000;
   const { url, headers, usesGateway } = gatewayOpenRequest(target, opts.agentHostPort ?? AGENT_HOST_PORT);
-  // This VM's egress is proxied: direct TCP is intercepted (plain-HTTP response to a TLS
+  // Behind an egress proxy, direct TCP may be intercepted (plain-HTTP response to a TLS
   // ClientHello surfaces as EPROTO "wrong version number"). Node's fetch honours the env
   // proxy, but `ws` does not — route the socket through HTTPS_PROXY when it is set.
   // The proxy URL may carry credentials: read it from the env at runtime, never log it.

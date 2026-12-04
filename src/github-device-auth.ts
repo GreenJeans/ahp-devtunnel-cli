@@ -1,5 +1,5 @@
 /** GitHub OAuth device flow for the Dev Tunnels GitHub App.
- *  Port of Hostline's GitHubDeviceAuth.kt. No client secret (device flow).
+ *  No client secret (device flow).
  *  Token values are never logged; Secret.toString() redacts. */
 export const DEV_TUNNELS_GITHUB_APP_CLIENT_ID = "Iv1.e7b89e013f801f03";
 const GRANT_DEVICE = "urn:ietf:params:oauth:grant-type:device_code";
