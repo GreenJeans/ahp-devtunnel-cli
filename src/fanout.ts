@@ -3,9 +3,9 @@
  *  Research finding (live anchor captures): the
  *  VS Code host records NO machine-readable parent pointer on a child
  *  session. Child-side signals are `_meta["vscode.session.initiator"]`
- *  (name "agent-mesh" for mesh-spawned sessions), title conventions
+ *  (the spawning tool's name for orchestrator-spawned sessions), title conventions
  *  ("work: AB#… · slug"), and `_meta.git.branchName`. The parent→child
- *  link lives in the ANCHOR's transcript: agent-mesh tool results mention
+ *  link lives in the ANCHOR's transcript: spawn tool results mention
  *  child `ahp-session:/…` URIs. So fanout scans the anchor's chat state
  *  (all turns, tool payloads included) for session URIs, then reads each
  *  child live. PR refs reuse enrich's extractors. Nothing is written. */

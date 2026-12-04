@@ -13,8 +13,8 @@ test("extractSessionUris finds unique URIs, excludes anchor", () => {
 });
 
 test("initiatorOf / branchOf read _meta, null when absent", () => {
-  const child = { _meta: { "vscode.session.initiator": { name: "agent-mesh", version: "1.58.0" }, git: { branchName: "users/example/x" } } } as unknown as SessionState;
-  assert.equal(initiatorOf(child), "agent-mesh");
+  const child = { _meta: { "vscode.session.initiator": { name: "example-orchestrator", version: "1.58.0" }, git: { branchName: "users/example/x" } } } as unknown as SessionState;
+  assert.equal(initiatorOf(child), "example-orchestrator");
   assert.equal(branchOf(child), "users/example/x");
   const bare = {} as unknown as SessionState;
   assert.equal(initiatorOf(bare), null);
@@ -24,9 +24,9 @@ test("initiatorOf / branchOf read _meta, null when absent", () => {
 test("formatFanout renders anchor + children lines", () => {
   const out = formatFanout({
     anchor: { uri: A, title: "example anchor session", status: "idle" },
-    children: [{ uri: B, title: "example child session", status: "idle", archived: true, initiator: "agent-mesh", branch: null, prs: [{ ref: "PR #123", statedState: "merged" }], reachable: true }],
+    children: [{ uri: B, title: "example child session", status: "idle", archived: true, initiator: "example-orchestrator", branch: null, prs: [{ ref: "PR #123", statedState: "merged" }], reachable: true }],
   });
   assert.match(out, /anchor .*example anchor session/);
   assert.match(out, /children: 1/);
-  assert.match(out, /example child session.*archived.*via=agent-mesh.*PR #123/);
+  assert.match(out, /example child session.*archived.*via=example-orchestrator.*PR #123/);
 });

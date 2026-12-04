@@ -13,6 +13,7 @@ const FORBIDDEN: [string, RegExp][] = [
   ["environment-specific note", /this vm/i],
   ["unshipped design doc", /AGENT-SELECTION-DESIGN/],
   ["internal room reference", /mesh-room/i],
+  ["private repo name", /agent-mesh/i],
   ["internal host name", /\bahpd\b/i],
   ["internal section ref", /§/],
   ["internal build note", /brief-passing/i],

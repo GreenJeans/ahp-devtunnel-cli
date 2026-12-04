@@ -143,7 +143,7 @@ async function cmdRead(rest: string[]): Promise<void> {
 }
 
 /** Anchor → children → PRs tree (READ tier). Children are found from the
- *  anchor's transcript (agent-mesh tool results carry child URIs; the host
+ *  anchor's transcript (spawn tool results carry child URIs; the host
  *  records no parent pointer on children — see src/fanout.ts). */
 async function cmdFanout(rest: string[]): Promise<void> {
   const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
