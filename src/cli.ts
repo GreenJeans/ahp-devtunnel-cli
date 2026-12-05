@@ -15,7 +15,7 @@ import { enrichSessions, type EnrichmentEntry } from "./enrich.js";
 import { loadTokens, saveTokens, freshAccessToken } from "./token-store.js";
 import { assertConnected, isDisconnected, setConnected, setDisconnected } from "./connection.js";
 import { loadWriteGate, type WriteGate } from "./capability.js";
-import { buildSimpleAttachment, CanaryError, dispatchPrompt, listCustomAgents, planPrompt, sha256Hex, type ModelSelection, type SimpleAttachment } from "./prompt.js";
+import { buildSimpleAttachment, CanaryError, dispatchPrompt, isSendMode, listCustomAgents, planPrompt, SEND_MODES, sha256Hex, type ModelSelection, type SendMode, type SimpleAttachment } from "./prompt.js";
 import { fetchSessionTurns, formatTurns } from "./read.js";
 import { withSendGate, withSpawnGate } from "./gate-files.js";
 import { waitForSessionStatus, type WaitTarget } from "./wait.js";
@@ -198,9 +198,11 @@ async function cmdPrompt(rest: string[]): Promise<void> {
   const tunnelSel = arg("--tunnel"), sessionUri = arg("--session"), textFile = arg("--text-file");
   const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256"), expectTitle = arg("--expect-title");
   if (!tunnelSel || !sessionUri || !textFile || (dryRun === (confirmSha !== undefined))) {
-    console.error("Usage: cli prompt --tunnel <name|id> --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>]");
+    console.error("Usage: cli prompt --tunnel <name|id> --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--mode immediate|queue|steer|stop-and-send]");
     process.exitCode = 1; return;
   }
+  const mode = parseModeArg(rest);
+  if (mode instanceof Error) { console.error(mode.message); process.exitCode = 1; return; }
   const connectorDir = join(dirname(fileURLToPath(import.meta.url)), "..");
   const { gate, sessionUris } = loadWriteGate(connectorDir);
   if (!sessionUris.has(sessionUri)) { console.error(`session not in .write-sessions allowlist: ${sessionUri}`); process.exitCode = 1; return; }
@@ -210,7 +212,17 @@ async function cmdPrompt(rest: string[]): Promise<void> {
   if (!dryRun && confirmSha !== textSha) { console.error(`sha256 mismatch: ticket ${confirmSha} vs file ${textSha} — aborting, nothing sent`); process.exitCode = 1; return; }
   let loaded: Awaited<ReturnType<typeof loadAttachment>>;
   try { loaded = await loadAttachment(rest, !dryRun); } catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exitCode = 1; return; }
-  await runPromptFlow({ tunnelSel, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest) });
+  await runPromptFlow({ tunnelSel, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest), mode });
+}
+/** Parse --mode immediate|queue|steer|stop-and-send (default immediate).
+ *  Invalid values are an error (never silently fall back to immediate).
+ *  The mode is part of the approved ticket surface and is printed in the
+ *  dry-run envelope; stop-and-send cancels the session's running turn. */
+function parseModeArg(rest: string[]): SendMode | Error {
+  if (!rest.includes("--mode")) return "immediate";
+  const v = rest[rest.indexOf("--mode") + 1];
+  if (isSendMode(v)) return v;
+  return new Error(`invalid --mode: ${v ?? "(missing)"} (expected ${SEND_MODES.join("|")})`);
 }
 /** Parse --model <id> [--effort <level>] into a ModelSelection. Effort maps
  *  to both thinkingLevel and reasoningEffort (schemas carry both keys;
@@ -242,8 +254,8 @@ function loadAgentArg(rest: string[]): string | undefined {
 /** Shared network half of prompt/send: connect, canary (planPrompt), then
  *  dry-run print or gated dispatch + verify. Gate files are the caller's
  *  job (cmdPrompt: pre-existing files; cmdSend: withWriteGateFiles). */
-async function runPromptFlow(opts: { tunnelSel: string; sessionUri: string; text: string; textSha: string; expectTitle?: string; dryRun: boolean; gate?: WriteGate; attachments?: SimpleAttachment[]; attachSha?: string; model?: ModelSelection; agent?: string }): Promise<void> {
-  const { tunnelSel, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments, attachSha, model, agent } = opts;
+async function runPromptFlow(opts: { tunnelSel: string; sessionUri: string; text: string; textSha: string; expectTitle?: string; dryRun: boolean; gate?: WriteGate; attachments?: SimpleAttachment[]; attachSha?: string; model?: ModelSelection; agent?: string; mode?: SendMode }): Promise<void> {
+  const { tunnelSel, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments, attachSha, model, agent, mode } = opts;
   const token = await access();
   const list = await tunnels.listAgentHostTunnels(token);
   const tunnel = pick(list, tunnelSel);
@@ -254,13 +266,20 @@ async function runPromptFlow(opts: { tunnelSel: string; sessionUri: string; text
   try {
     client.connect();
     await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
-    const planned = await planPrompt(client, { sessionUri, text, expectTitle, attachments, model, agent });
+    const planned = await planPrompt(client, { sessionUri, text, expectTitle, attachments, model, agent, mode });
     const agentNote = planned.plan.agent ? ` agent=${planned.plan.agent.name} (${planned.plan.agent.uri})${planned.plan.agent.model ? ` agentModelPin=${planned.plan.agent.model}` : ""}` : "";
-    console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} chat=${planned.plan.chatUri} textSha256=${textSha} chars=${text.length}${modelNote(model)}${agentNote}${attachSha ? ` attachSha256=${attachSha} attachChars=${attachments?.[0]?.modelRepresentation.length ?? 0}` : ""}`);
+    const { plan } = planned;
+    const modeNote = ` mode=${plan.mode}${plan.pendingId ? ` pendingId=${plan.pendingId}` : ""}${plan.cancelTurnId ? ` cancelsTurn=${plan.cancelTurnId}` : ""}`;
+    console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} chat=${planned.plan.chatUri} textSha256=${textSha} chars=${text.length}${modeNote}${modelNote(model)}${agentNote}${attachSha ? ` attachSha256=${attachSha} attachChars=${attachments?.[0]?.modelRepresentation.length ?? 0}` : ""}`);
     if (dryRun) {
       const action = planned.plan.action;
       const redacted = attachments?.length ? { ...action, message: { ...action.message, attachments: action.message.attachments?.map((a) => ({ ...a, modelRepresentation: `<redacted sha256=${attachSha} chars=${a.modelRepresentation.length}>` })) } } : action;
-      console.log(JSON.stringify({ channel: planned.plan.chatUri, action: redacted }, null, 2));
+      console.log(JSON.stringify({
+        channel: plan.chatUri, mode: plan.mode,
+        ...(plan.pendingId ? { pendingId: plan.pendingId } : {}),
+        ...(plan.cancelTurnId ? { cancelsTurn: plan.cancelTurnId, preAction: { type: "chat/turnCancelled", turnId: plan.cancelTurnId } } : {}),
+        action: redacted,
+      }, null, 2));
       console.log("dry-run: nothing dispatched");
       await planned.chatTracker.close(); await planned.sessionTracker.close();
       return;
@@ -268,8 +287,15 @@ async function runPromptFlow(opts: { tunnelSel: string; sessionUri: string; text
     if (!gate) throw new Error("internal: dispatch requested without a write gate");
     gate.channels.add(planned.plan.chatUri); // canary passed: allow exactly this chat, this connection
     const result = await dispatchPrompt(client, planned);
-    console.log(`dispatched turnId=${result.turnId} clientSeq=${result.clientSeq} verified=${result.verified}`);
-    if (!result.verified) { console.error("verify timeout: outcome UNKNOWN — do not retry without explicit approval"); process.exitCode = 1; }
+    if (result.cancelledTurnId) console.log(`cancel turnId=${result.cancelledTurnId} cleared=${result.cancelCleared}`);
+    if (!result.sent) {
+      console.error(`stop-and-send: cancel of turn ${result.cancelledTurnId} did not clear in time — message NOT sent; cancel outcome UNKNOWN, do not retry without explicit approval`);
+      process.exitCode = 1;
+    } else {
+      const idLabel = result.mode === "queue" || result.mode === "steer" ? "pendingId" : "turnId";
+      console.log(`dispatched mode=${result.mode} ${idLabel}=${result.turnId} clientSeq=${result.clientSeq} verified=${result.verified}`);
+      if (!result.verified) { console.error("verify timeout: outcome UNKNOWN — do not retry without explicit approval"); process.exitCode = 1; }
+    }
     await planned.chatTracker.close(); await planned.sessionTracker.close();
   } catch (e) {
     if (e instanceof CanaryError) { console.error(`canary abort: ${e.message}`); process.exitCode = 1; return; }
@@ -290,6 +316,8 @@ async function cmdSend(rest: string[]): Promise<void> {
     console.error(`Usage: ${COMMANDS["send"].usage}`);
     process.exitCode = 1; return;
   }
+  const mode = parseModeArg(rest);
+  if (mode instanceof Error) { console.error(`${mode.message} — aborting, nothing sent, no gate files touched`); process.exitCode = 1; return; }
   const text = await readFile(textFile, "utf8");
   const textSha = sha256Hex(text);
   if (ticketSha !== textSha) { console.error(`sha256 mismatch: ticket ${ticketSha} vs file ${textSha} — aborting, nothing sent, no gate files touched`); process.exitCode = 1; return; }
@@ -297,7 +325,7 @@ async function cmdSend(rest: string[]): Promise<void> {
   try { loaded = await loadAttachment(rest, !dryRun); } catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exitCode = 1; return; }
   const connectorDir = join(dirname(fileURLToPath(import.meta.url)), "..");
   await withSendGate(connectorDir, sessionUri, dryRun, async (gate) => {
-    await runPromptFlow({ tunnelSel, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest) });
+    await runPromptFlow({ tunnelSel, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest), mode });
   });
   if (!dryRun) console.log("gates off (.write-enabled removed, .write-sessions restored)");
 }
@@ -618,7 +646,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   if (cmd === "read") { if (!gateHostCommands()) return; return cmdRead(rest); }
   if (cmd === "wait") { if (!gateHostCommands()) return; return cmdWait(rest); }
   if (cmd === "health") { if (!gateHostCommands()) return; return cmdHealth(); }
-  console.log("Usage: cli <auth|hosts|health|probe [--tunnel <name|id>]|sync --dry-run [--tunnel <name|id>]|enrich [--tunnel <name|id>]|prompt --tunnel <name|id> --session <uri> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>]|send --tunnel <name|id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--expect-title <title>] [--dry-run]|spawn --tunnel <name|id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]|spawn-send --tunnel <name|id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--dry-run]|models --tunnel <name|id>|agents --tunnel <name|id> [--session <uri>] [--json]|wait --tunnel <name|id> --session <uri> [--until idle|input-needed|any] [--timeout <secs>]|connect|disconnect|connection>");
+  console.log("Usage: cli <auth|hosts|health|probe [--tunnel <name|id>]|sync --dry-run [--tunnel <name|id>]|enrich [--tunnel <name|id>]|prompt --tunnel <name|id> --session <uri> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--mode <m>]|send --tunnel <name|id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--expect-title <title>] [--mode <m>] [--dry-run]|spawn --tunnel <name|id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]|spawn-send --tunnel <name|id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--dry-run]|models --tunnel <name|id>|agents --tunnel <name|id> [--session <uri>] [--json]|wait --tunnel <name|id> --session <uri> [--until idle|input-needed|any] [--timeout <secs>]|connect|disconnect|connection>");
   if (cmd) process.exitCode = 1;
 }
 /** True when this module is the process entry (node/tsx src/cli.ts, or a

@@ -34,11 +34,11 @@ Three tiers, enforced in the transport `send` path:
 | Tier | Methods | Gate |
 |---|---|---|
 | READ (default) | `initialize`, `reconnect`, `ping`, `subscribe`, `unsubscribe`, `listSessions`, `fetchTurns`, `resourceRead` | none |
-| WRITE | `dispatchAction` carrying only `chat/turnStarted` | flag file + session allowlist + per-connection exact chat URI + canary + sha256 of exact text |
+| WRITE | `dispatchAction` carrying only `chat/turnStarted`, `chat/pendingMessageSet` (queue/steer) or `chat/turnCancelled` (stop-and-send) | flag file + session allowlist + per-connection exact chat URI + canary + sha256 of exact text |
 | SPAWN | `createSession`, `createChat` | flag file + exact client-minted URIs + sha256 of spawn spec |
 
 - `send` folds the whole dance into one call: opens the gate files, runs a
-  dry-run canary (resolve chat, no active turn, optional title check),
+  dry-run canary (resolve chat, turn-in-flight check per `--mode`, optional title check),
   verifies the sha256 of the text file against the ticket you pass in,
   dispatches once, verify-reads that the turn landed — and **restores the
   gate files in `finally`**, success or failure — and on SIGINT/SIGTERM
@@ -83,8 +83,8 @@ fanout --tunnel <id> --anchor <uri> [--json] # anchor -> spawned children -> PR 
 wait --tunnel <id> --session <uri> [--until idle|input-needed|any] [--timeout <secs>]
 models --tunnel <id>                         # model ids + config schemas
 agents --tunnel <id> [--session <uri>] [--json]  # custom agents on the host
-prompt --tunnel <id> --session <uri> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <t>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>]
-send --tunnel <id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--expect-title <t>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--dry-run]
+prompt --tunnel <id> --session <uri> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <t>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send]
+send --tunnel <id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--expect-title <t>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--dry-run]
 spawn --tunnel <id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]
 spawn-send --tunnel <id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run]
 connect | disconnect | connection            # kill-switch
@@ -132,6 +132,38 @@ the file afterward), so the allowlist adds no independent check there.
 with no chat/turn when the creating client disconnects: it does
 createSession → createChat → first turn → stay connected until settled,
 all in one connection.
+
+## Send modes
+
+`prompt` and `send` take `--mode immediate|queue|steer|stop-and-send`
+(default `immediate`). The mode mirrors VS Code's send options and is part
+of the approved surface: the dry-run prints `mode=`, plus `pendingId=` for
+queue/steer or `cancelsTurn=` for stop-and-send, in both the header line
+and the JSON envelope.
+
+| Mode | Dispatches | Turn in flight? | Use when |
+|---|---|---|---|
+| `immediate` | `chat/turnStarted` | must be idle — aborts otherwise | the session is idle and you want a new turn now (the original behavior) |
+| `queue` | `chat/pendingMessageSet` kind `queued` | either | the agent is busy and your message should run after the current turn (on an idle chat the host may start it right away) |
+| `steer` | `chat/pendingMessageSet` kind `steering` | either | you want to nudge the running turn mid-flight without stopping it |
+| `stop-and-send` | `chat/turnCancelled`, then `chat/turnStarted` | required — aborts if idle | the running turn is going the wrong way and should be replaced |
+
+Verification: queue/steer verify that the pending id shows up in the
+chat's `queuedMessages` / `steeringMessage`, or that a new turn carrying
+your text starts (the host can consume a queued message before it is
+observed). stop-and-send waits (bounded) for the active turn to clear
+after the cancel; **if it does not clear, the tool stops and reports and
+does not send the message.** As everywhere else, a verify timeout means
+outcome unknown — never blind-retry.
+
+> **stop-and-send cancels running work.** Never infer it from a plain
+> send approval. The ticket for a stop-and-send must name the session
+> **and** the turn being cancelled (the `cancelsTurn=` id from the
+> dry-run). The sha256 ticket still covers the exact text only, so the
+> mode and cancelled turn have to be approved explicitly alongside it.
+
+`spawn-send` is unchanged: a freshly created session has no turn in
+flight, so it always sends `immediate`.
 
 ## Enrichment digests
 
