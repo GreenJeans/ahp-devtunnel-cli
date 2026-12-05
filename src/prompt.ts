@@ -17,7 +17,7 @@ export function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-/** Simple attachment (protocol MessageAttachmentKind.Simple): the brief
+/** Simple attachment (protocol MessageAttachmentKind.Simple): the document
  *  text rides in modelRepresentation; label is display-only. Host support
  *  at negotiated 1.0.0 is unverified until a live send (2026-12-03). */
 export interface SimpleAttachment {

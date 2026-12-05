@@ -143,7 +143,7 @@ async function cmdRead(rest: string[]): Promise<void> {
 }
 
 /** Anchor → children → PRs tree (READ tier). Children are found from the
- *  anchor's transcript (agent-mesh tool results carry child URIs; the host
+ *  anchor's transcript (spawn tool results carry child URIs; the host
  *  records no parent pointer on children — see src/fanout.ts). */
 async function cmdFanout(rest: string[]): Promise<void> {
   const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
@@ -172,7 +172,7 @@ async function cmdFanout(rest: string[]): Promise<void> {
     console.log(asJson ? JSON.stringify(tree, null, 2) : formatFanout(tree));
   } finally { await client.shutdown().catch(() => {}); }
 }
-/** Optional brief attachment for prompt/send: --attach-file <path> with
+/** Optional document attachment for prompt/send: --attach-file <path> with
  *  --attach-sha256 <hex> (both or neither; live sends verify the hash,
  *  dry-run prints it). The file text rides as a simple attachment's
  *  modelRepresentation. Returns undefined when not attaching; throws
@@ -303,9 +303,10 @@ async function cmdSend(rest: string[]): Promise<void> {
 }
 /** Create one session from a ticketed spec file. Spec JSON:
  *  {provider?, workingDirectories?: string[]}. Ticket = sha256 of the spec
- *  file read as a UTF-8 string (the operator approves the exact spec). Single attempt, never
- *  blind-retry. VS Code host acceptance proven 2026-12-03 (spawn probe on
- *  live-verified against a VS Code host: accepted, provider copilotcli, status idle). */
+ *  file's text (read as UTF-8, hashed as its UTF-8 encoding; equals the
+ *  raw file bytes for valid UTF-8), so the operator approves the exact
+ *  spec. Single attempt, never blind-retry. Verified against a VS Code
+ *  host (session accepted, provider copilotcli, status idle). */
 async function cmdSpawn(rest: string[]): Promise<void> {
   const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
   const tunnelSel = arg("--tunnel"), specFile = arg("--spec-file"), ticketSha = arg("--ticket-sha256");
@@ -343,10 +344,11 @@ async function cmdSpawn(rest: string[]): Promise<void> {
   });
   if (!dryRun) console.log("gates off (.write-enabled removed)");
 }
-/** One-connection spawn + first turn (2026-12-03, mesh-room finding: the VS
+/** One-connection spawn + first turn (observed host behaviour: the VS
  *  Code host deletes remote-created sessions with no chat/turn when the
  *  creating client disconnects — spawn and send must share a connection).
- *  Ticket = sha256 of specText + "\n" + text (both files read as UTF-8 strings, not raw bytes). Flow: createSession →
+ *  Ticket = sha256(specText + "\n" + text), both files read as UTF-8 and
+ *  the joined string hashed as UTF-8. Flow: createSession →
  *  createChat if the session has none → planPrompt/dispatchPrompt → wait
  *  on the same connection until the turn settles (idle/input-needed/error
  *  after in-progress) or --timeout-ms (default 600s). Single attempt. */
@@ -516,7 +518,7 @@ async function cmdWait(rest: string[]): Promise<void> {
   } finally { await client.shutdown().catch(() => {}); }
 }
 /** One table: every tunnel host (online?, session counts) + any direct-ws
- *  rigs listed in AHP_HEALTH_RIGS (comma-separated ws:// URLs). */
+ *  WebSocket hosts listed in AHP_HEALTH_RIGS (comma-separated ws:// URLs). */
 async function cmdHealth(): Promise<void> {
   const token = await access();
   const list = await tunnels.listAgentHostTunnels(token);
@@ -547,7 +549,7 @@ async function cmdHealth(): Promise<void> {
     });
     console.log(line);
   }
-  if (!rigs.length) console.log("(no direct-ws rigs configured — set AHP_HEALTH_RIGS=ws://host:port[,…] to include ahpd rigs)");
+  if (!rigs.length) console.log("(no direct-ws rigs configured — set AHP_HEALTH_RIGS=ws://host:port[,…] to include direct-WebSocket hosts)");
 }
 /** Entry point. Exported (with argv injectable) so tests can drive the
  *  guard paths in-process; the module itself has no side effects on import. */

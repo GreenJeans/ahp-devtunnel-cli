@@ -1,4 +1,4 @@
-/** Capability tiers, mirroring Hostline's CapabilityPolicy. The transport
+/** Capability tiers. The transport
  *  send path is the only way out, so the check lives there: a method outside
  *  the allowed set is refused before any bytes reach the socket.
  *
@@ -17,7 +17,7 @@ export const READ_METHODS = new Set([
 ]);
 export const WRITE_METHODS = new Set(["dispatchAction"]);
 export const WRITE_ACTION_TYPES = new Set(["chat/turnStarted"]);
-/** Spawn tier (2026-12-03, a one-off probe approval): `createSession` and
+/** Spawn tier: `createSession` and
  *  `createChat`, only when the gate is enabled and the exact client-minted
  *  URIs are in the gate's channel set (createSession: params.channel;
  *  createChat: params.channel AND params.chat). Same per-connection,

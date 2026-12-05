@@ -5,7 +5,7 @@ hosts reachable over **VS Code Dev Tunnels** — built for automation:
 scripts and agents that need to read sessions, wait on them, and send
 prompts **without ever writing by accident**.
 
-Node 24 / TypeScript. Uses the official
+Node 22+ (`engines: >=22`; developed on Node 24) / TypeScript. Uses the official
 [`@microsoft/agent-host-protocol`](https://www.npmjs.com/package/@microsoft/agent-host-protocol)
 client types and reducers.
 
@@ -186,6 +186,10 @@ frames through the real client).
 - `SessionStatus` is a `const enum` (erased at runtime); the mapper
   re-declares bit values and tests with masks.
 - Branch lives in `_meta` git keys, not on `SessionSummary`.
+- The device-flow client id (`Iv1.e7b89e013f801f03`) is the **VS Code Dev
+  Tunnels GitHub App**, reused deliberately: the tool authenticates as
+  that app (the same one VS Code uses for tunnels) rather than registering
+  its own, so its tokens are accepted by the Dev Tunnels service.
 
 ## License
 
