@@ -1,0 +1,80 @@
+/** Per-command flag validation. Runs before any gate, token, or network
+ *  work: a valueless value-flag (`--model` at the end, or followed by another
+ *  `--flag`), an unknown/unsupported flag (e.g. `--agent` on spawn-send,
+ *  whose agent rides in the ticketed spec), a repeated flag, a stray
+ *  positional, or `--effort` without `--model` aborts with the command's
+ *  usage line instead of being silently dropped or defaulted. */
+
+export interface CommandFlags {
+  /** Flags that take exactly one value. */
+  values: readonly string[];
+  /** Boolean switches (no value). */
+  bools: readonly string[];
+  usage: string;
+}
+
+const T = "--tunnel";
+const ATTACH = ["--attach-file", "--attach-sha256"] as const;
+const MODEL = ["--model", "--effort"] as const;
+
+export const COMMANDS: Record<string, CommandFlags> = {
+  auth: { values: [], bools: [], usage: "cli auth" },
+  hosts: { values: [], bools: [], usage: "cli hosts" },
+  health: { values: [], bools: [], usage: "cli health" },
+  connect: { values: [], bools: [], usage: "cli connect" },
+  disconnect: { values: [], bools: [], usage: "cli disconnect" },
+  connection: { values: [], bools: [], usage: "cli connection" },
+  probe: { values: [T], bools: [], usage: "cli probe [--tunnel <name|id>]" },
+  sync: { values: [T], bools: ["--dry-run"], usage: "cli sync --dry-run [--tunnel <name|id>]" },
+  enrich: { values: [T, "--sessions-file", "--out"], bools: [], usage: "cli enrich [--tunnel <name|id>] [--sessions-file <path>] [--out <path>]" },
+  read: { values: [T, "--session", "--turns", "--out"], bools: [], usage: "cli read --tunnel <name|id> --session <ahp-session:/…> [--turns <n>] [--out <path>]" },
+  fanout: { values: [T, "--anchor"], bools: ["--json"], usage: "cli fanout --tunnel <name|id> --anchor <ahp-session:/…> [--json]" },
+  models: { values: [T], bools: [], usage: "cli models --tunnel <name|id>" },
+  agents: { values: [T, "--session"], bools: ["--json"], usage: "cli agents --tunnel <name|id> [--session <uri>] [--json]" },
+  wait: { values: [T, "--session", "--until", "--timeout"], bools: [], usage: "cli wait --tunnel <name|id> --session <ahp-session:/…> [--until idle|input-needed|any] [--timeout <secs>]" },
+  prompt: {
+    values: [T, "--session", "--text-file", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run"],
+    usage: "cli prompt --tunnel <name|id> --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send]",
+  },
+  send: {
+    values: [T, "--session", "--text-file", "--ticket-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run"],
+    usage: "cli send --tunnel <name|id> --session <ahp-session:/…> --text-file <path> --ticket-sha256 <hex> [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--dry-run]",
+  },
+  spawn: { values: [T, "--spec-file", "--ticket-sha256"], bools: ["--dry-run"], usage: "cli spawn --tunnel <name|id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]" },
+  "spawn-send": {
+    // No --agent: spawn-send takes the agent from the spec JSON so the ticket hash covers it.
+    values: [T, "--spec-file", "--text-file", "--ticket-sha256", "--timeout-ms", ...ATTACH, ...MODEL], bools: ["--dry-run"],
+    usage: "cli spawn-send --tunnel <name|id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run]  (agent: set \"agent\" in the spec JSON)",
+  },
+};
+
+export class FlagError extends Error {
+  constructor(message: string, readonly usage: string) { super(message); this.name = "FlagError"; }
+}
+
+const isFlag = (s: string | undefined): boolean => s !== undefined && s.startsWith("--");
+
+/** Validate `rest` (argv after the command) against the command's flag
+ *  spec. Throws FlagError on the first problem. Unknown commands are not
+ *  validated here (main prints the general usage for those). */
+export function validateFlags(cmd: string, rest: readonly string[]): void {
+  const spec = COMMANDS[cmd];
+  if (!spec) return;
+  const seen = new Set<string>();
+  for (let i = 0; i < rest.length; i++) {
+    const tok = rest[i];
+    if (!isFlag(tok)) throw new FlagError(`unexpected argument: ${JSON.stringify(tok)}`, spec.usage);
+    const name = tok.includes("=") ? tok.slice(0, tok.indexOf("=")) : tok;
+    if (tok.includes("=")) throw new FlagError(`use "${name} <value>", not "${tok}"`, spec.usage);
+    if (seen.has(name)) throw new FlagError(`${name} given more than once`, spec.usage);
+    seen.add(name);
+    if (spec.values.includes(name)) {
+      const v = rest[i + 1];
+      if (v === undefined || isFlag(v)) throw new FlagError(`${name} requires a value`, spec.usage);
+      i++;
+    } else if (!spec.bools.includes(name)) {
+      throw new FlagError(`unknown or unsupported flag for ${cmd}: ${name}`, spec.usage);
+    }
+  }
+  if (seen.has("--effort") && !seen.has("--model")) throw new FlagError("--effort requires --model", spec.usage);
+}

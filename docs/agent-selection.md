@@ -16,13 +16,15 @@ first turn of a spawned session; no createSession/createChat change.
 - `cli agents --tunnel <id> [--session <uri>] [--json]` (READ tier):
   subscribes a session (given, else most recently modified) and prints
   custom agents (name, id, uri, first description line).
-- `--agent <name|id|uri>` on `send`, `prompt`, `spawn-send`: resolved
-  against the target session's customizations at plan time (match on id
-  or name — they can differ). **Unknown agent aborts** — the tool never
-  silently sends with the wrong agent. The dry-run prints the resolved
-  agent alongside model/effort, so you see exactly what will be sent
-  before approving the hash. For `spawn-send`, the agent goes in the
-  spec JSON (`{"agent": "my-agent"}`) so the ticket hash covers it.
+- `--agent <name|id|uri>` on `send` and `prompt` only: resolved against
+  the target session's customizations at plan time (match on id or
+  name — they can differ). **Unknown agent aborts** — the tool never
+  silently sends with the wrong agent. The ticket hash covers the text
+  only, not `--agent`; the dry-run prints the resolved agent alongside
+  model/effort, and that print is what you approve.
+- `spawn-send` does **not** accept `--agent` (passing it aborts with a
+  usage line). The agent goes in the spec JSON
+  (`{"agent": "my-agent"}`), so the ticket hash covers it.
 
 Pick agents intentionally per task, the same way you pick `--model`.
 This tool ships no default task→agent map; `--agent` is explicit per

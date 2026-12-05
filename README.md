@@ -83,10 +83,10 @@ fanout --tunnel <id> --anchor <uri> [--json] # anchor -> spawned children -> PR 
 wait --tunnel <id> --session <uri> [--until idle|input-needed|any] [--timeout <secs>]
 models --tunnel <id>                         # model ids + config schemas
 agents --tunnel <id> [--session <uri>] [--json]  # custom agents on the host
-prompt --tunnel <id> --session <uri> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <t>] [--model <id>] [--effort <level>] [--agent <name|id|uri>]
-send --tunnel <id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--expect-title <t>] [--dry-run] [--model …] [--agent …]
+prompt --tunnel <id> --session <uri> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <t>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>]
+send --tunnel <id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--expect-title <t>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--dry-run]
 spawn --tunnel <id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]
-spawn-send --tunnel <id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--dry-run]
+spawn-send --tunnel <id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run]
 connect | disconnect | connection            # kill-switch
 ```
 
@@ -96,6 +96,37 @@ target session's customizations at plan time; an unknown agent aborts —
 the tool never silently sends with the wrong agent. The dry-run prints
 the resolved model/agent so you see exactly what will be sent before
 approving the hash.
+
+Flags are validated per command before any gate file, token, or network
+I/O: a value flag with no value (e.g. a trailing `--model`), an unknown
+or unsupported flag (e.g. `--agent` on `spawn-send`), a repeated flag, a
+stray argument, or `--effort` without `--model` exits nonzero with the
+command's usage line. Nothing is silently dropped or defaulted.
+
+### What the ticket hash covers
+
+The hash covers **only** the inputs listed here. Each input is the file
+read as a UTF-8 string and hashed as that UTF-8 string (`sha256Hex` in
+`src/prompt.ts`), not the raw file bytes. Everything else is
+approved by reading the dry-run print, not by the hash.
+
+| Command | Ticket flag | Hash input |
+|---|---|---|
+| `prompt` | `--confirm-sha256` | text file UTF-8 string |
+| `send` | `--ticket-sha256` | text file UTF-8 string |
+| `spawn` | `--ticket-sha256` | spec file UTF-8 string |
+| `spawn-send` | `--ticket-sha256` | spec file UTF-8 string + `"\n"` + text file UTF-8 string (the spec carries `provider`, `workingDirectories`, and `agent`) |
+| any of the above | `--attach-sha256` | attachment file UTF-8 string (separate hash, checked on live sends) |
+
+**Not covered by any hash:** `--model`, `--effort`, `--agent` on
+`prompt`/`send`, `--tunnel`, `--session`, `--expect-title`,
+`--timeout-ms`. `--model`/`--effort` (or `model=(host default)`) and
+the resolved agent are printed on the dry-run header line — that print
+is what the operator approves. `prompt` sessions are further
+constrained by the `.write-sessions` allowlist (a pre-existing,
+independent check). `send` is not: it adds the `--session` URI to
+`.write-sessions` itself for the duration of the call (and restores
+the file afterward), so the allowlist adds no independent check there.
 
 `spawn-send` exists because some hosts delete a remote-created session
 with no chat/turn when the creating client disconnects: it does

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** CLI: auth | hosts | health | probe [--tunnel <name|id>] | sync --dry-run | enrich [--tunnel <name|id>] | prompt … | send --tunnel <name|id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--dry-run] | wait --tunnel <name|id> --session <uri> [--until …] | connect | disconnect | connection */
+/** CLI entry point. Commands, their flags, and usage lines are defined in src/flags.ts (COMMANDS); flags are validated there before dispatch. */
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -22,6 +22,7 @@ import { waitForSessionStatus, type WaitTarget } from "./wait.js";
 import { collectFanout, formatFanout } from "./fanout.js";
 import { formatProbeLine } from "./probe.js";
 import WebSocket from "ws";
+import { COMMANDS, FlagError, validateFlags } from "./flags.js";
 
 const TOKEN_PATH = join(dirname(fileURLToPath(import.meta.url)), "..", ".tokens.json");
 const auth = new GitHubDeviceAuth(); const tunnels = new DevTunnelsClient();
@@ -223,6 +224,14 @@ function loadModelSelection(rest: string[]): ModelSelection | undefined {
   const effort = arg("--effort");
   return { id, ...(effort ? { config: { thinkingLevel: effort, reasoningEffort: effort } } : {}) };
 }
+/** Dry-run/header fragment for the model selection. --model/--effort are
+ *  NOT covered by any ticket hash; printing them is how the operator sees
+ *  and approves them (see README "What the ticket hash covers"). */
+function modelNote(model?: ModelSelection): string {
+  if (!model) return " model=(host default)";
+  const effort = model.config?.reasoningEffort;
+  return ` model=${model.id}${effort ? ` effort=${effort}` : ""}`;
+}
 /** Parse --agent <name|id|uri> (custom agent selection, resolved against
  *  the target session's customizations at plan time; unknown aborts).
  *  Pick intentionally per task. List via
@@ -247,7 +256,7 @@ async function runPromptFlow(opts: { tunnelSel: string; sessionUri: string; text
     await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
     const planned = await planPrompt(client, { sessionUri, text, expectTitle, attachments, model, agent });
     const agentNote = planned.plan.agent ? ` agent=${planned.plan.agent.name} (${planned.plan.agent.uri})${planned.plan.agent.model ? ` agentModelPin=${planned.plan.agent.model}` : ""}` : "";
-    console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} chat=${planned.plan.chatUri} textSha256=${textSha} chars=${text.length}${agentNote}${attachSha ? ` attachSha256=${attachSha} attachChars=${attachments?.[0]?.modelRepresentation.length ?? 0}` : ""}`);
+    console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} chat=${planned.plan.chatUri} textSha256=${textSha} chars=${text.length}${modelNote(model)}${agentNote}${attachSha ? ` attachSha256=${attachSha} attachChars=${attachments?.[0]?.modelRepresentation.length ?? 0}` : ""}`);
     if (dryRun) {
       const action = planned.plan.action;
       const redacted = attachments?.length ? { ...action, message: { ...action.message, attachments: action.message.attachments?.map((a) => ({ ...a, modelRepresentation: `<redacted sha256=${attachSha} chars=${a.modelRepresentation.length}>` })) } } : action;
@@ -278,7 +287,7 @@ async function cmdSend(rest: string[]): Promise<void> {
   const ticketSha = arg("--ticket-sha256"), expectTitle = arg("--expect-title");
   const dryRun = rest.includes("--dry-run");
   if (!tunnelSel || !sessionUri || !textFile || !ticketSha) {
-    console.error("Usage: cli send --tunnel <name|id> --session <ahp-session:/…> --text-file <path> --ticket-sha256 <hex> [--expect-title <title>] [--dry-run]");
+    console.error(`Usage: ${COMMANDS["send"].usage}`);
     process.exitCode = 1; return;
   }
   const text = await readFile(textFile, "utf8");
@@ -294,7 +303,7 @@ async function cmdSend(rest: string[]): Promise<void> {
 }
 /** Create one session from a ticketed spec file. Spec JSON:
  *  {provider?, workingDirectories?: string[]}. Ticket = sha256 of the spec
- *  file bytes (the operator approves the exact spec). Single attempt, never
+ *  file read as a UTF-8 string (the operator approves the exact spec). Single attempt, never
  *  blind-retry. VS Code host acceptance proven 2026-12-03 (spawn probe on
  *  live-verified against a VS Code host: accepted, provider copilotcli, status idle). */
 async function cmdSpawn(rest: string[]): Promise<void> {
@@ -302,7 +311,7 @@ async function cmdSpawn(rest: string[]): Promise<void> {
   const tunnelSel = arg("--tunnel"), specFile = arg("--spec-file"), ticketSha = arg("--ticket-sha256");
   const dryRun = rest.includes("--dry-run");
   if (!tunnelSel || !specFile || !ticketSha) {
-    console.error("Usage: cli spawn --tunnel <name|id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]");
+    console.error(`Usage: ${COMMANDS["spawn"].usage}`);
     process.exitCode = 1; return;
   }
   const specText = await readFile(specFile, "utf8");
@@ -337,7 +346,7 @@ async function cmdSpawn(rest: string[]): Promise<void> {
 /** One-connection spawn + first turn (2026-12-03, mesh-room finding: the VS
  *  Code host deletes remote-created sessions with no chat/turn when the
  *  creating client disconnects — spawn and send must share a connection).
- *  Ticket = sha256(spec bytes + "\n" + text bytes). Flow: createSession →
+ *  Ticket = sha256 of specText + "\n" + text (both files read as UTF-8 strings, not raw bytes). Flow: createSession →
  *  createChat if the session has none → planPrompt/dispatchPrompt → wait
  *  on the same connection until the turn settles (idle/input-needed/error
  *  after in-progress) or --timeout-ms (default 600s). Single attempt. */
@@ -347,7 +356,7 @@ async function cmdSpawnSend(rest: string[]): Promise<void> {
   const timeoutMs = Number(arg("--timeout-ms") ?? 600_000);
   const dryRun = rest.includes("--dry-run");
   if (!tunnelSel || !specFile || !textFile || !ticketSha) {
-    console.error("Usage: cli spawn-send --tunnel <name|id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--dry-run]");
+    console.error(`Usage: ${COMMANDS["spawn-send"].usage}`);
     process.exitCode = 1; return;
   }
   const specText = await readFile(specFile, "utf8");
@@ -373,7 +382,8 @@ async function cmdSpawnSend(rest: string[]): Promise<void> {
       client.connect();
       await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
       const createParams = { channel: sessionUri, ...(spec.provider ? { provider: spec.provider } : {}), ...(spec.workingDirectories?.length ? { workingDirectories: spec.workingDirectories } : {}) };
-      console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(createParams)} then send textSha256=${sha256Hex(text)} chars=${text.length}${spec.agent ? ` agent=${spec.agent}` : ""}`);
+      const model = loadModelSelection(rest);
+      console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(createParams)} then send textSha256=${sha256Hex(text)} chars=${text.length}${modelNote(model)}${spec.agent ? ` agent=${spec.agent}` : ""}`);
       if (dryRun || !gate) { console.log("dry-run: nothing created, nothing sent"); return; }
       await client.request("createSession", createParams as never);
       const { result } = await client.subscribe(sessionUri);
@@ -384,7 +394,7 @@ async function cmdSpawnSend(rest: string[]): Promise<void> {
         console.log(`created chat=${chatUri} (session had none)`);
       }
       await client.unsubscribe(sessionUri).catch(() => {});
-      const planned = await planPrompt(client, { sessionUri, text, ...(loaded ? { attachments: [loaded.attachment] } : {}), model: loadModelSelection(rest), agent: spec.agent });
+      const planned = await planPrompt(client, { sessionUri, text, ...(loaded ? { attachments: [loaded.attachment] } : {}), model, agent: spec.agent });
       gate.channels.add(planned.plan.chatUri);
       const dispatched = await dispatchPrompt(client, planned);
       console.log(`created session=${sessionUri} chat=${planned.plan.chatUri} turnId=${dispatched.turnId} verified=${dispatched.verified}`);
@@ -543,6 +553,12 @@ async function cmdHealth(): Promise<void> {
  *  guard paths in-process; the module itself has no side effects on import. */
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
   const [cmd, ...rest] = argv;
+  // Flag validation first: before gates, tokens, or any network I/O.
+  try { validateFlags(cmd ?? "", rest); }
+  catch (e) {
+    if (e instanceof FlagError) { console.error(`${e.message}\nUsage: ${e.usage}`); process.exitCode = 1; return; }
+    throw e;
+  }
   const tunnelArg = rest.includes("--tunnel") ? rest[rest.indexOf("--tunnel") + 1] : undefined;
   if (cmd === "auth") return cmdAuth();
   if (cmd === "hosts") {
