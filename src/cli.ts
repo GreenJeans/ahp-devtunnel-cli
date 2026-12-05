@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /** CLI: auth | hosts | health | probe [--tunnel <name|id>] | sync --dry-run | enrich [--tunnel <name|id>] | prompt … | send --tunnel <name|id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--dry-run] | wait --tunnel <name|id> --session <uri> [--until …] | connect | disconnect | connection */
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url"; import { basename, dirname, join } from "node:path";
 import { AhpClient } from "@microsoft/agent-host-protocol/client";
@@ -538,8 +539,10 @@ async function cmdHealth(): Promise<void> {
   }
   if (!rigs.length) console.log("(no direct-ws rigs configured — set AHP_HEALTH_RIGS=ws://host:port[,…] to include ahpd rigs)");
 }
-async function main(): Promise<void> {
-  const [cmd, ...rest] = process.argv.slice(2);
+/** Entry point. Exported (with argv injectable) so tests can drive the
+ *  guard paths in-process; the module itself has no side effects on import. */
+export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
+  const [cmd, ...rest] = argv;
   const tunnelArg = rest.includes("--tunnel") ? rest[rest.indexOf("--tunnel") + 1] : undefined;
   if (cmd === "auth") return cmdAuth();
   if (cmd === "hosts") {
@@ -600,4 +603,11 @@ async function main(): Promise<void> {
   console.log("Usage: cli <auth|hosts|health|probe [--tunnel <name|id>]|sync --dry-run [--tunnel <name|id>]|enrich [--tunnel <name|id>]|prompt --tunnel <name|id> --session <uri> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>]|send --tunnel <name|id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--expect-title <title>] [--dry-run]|spawn --tunnel <name|id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]|spawn-send --tunnel <name|id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--dry-run]|models --tunnel <name|id>|agents --tunnel <name|id> [--session <uri>] [--json]|wait --tunnel <name|id> --session <uri> [--until idle|input-needed|any] [--timeout <secs>]|connect|disconnect|connection>");
   if (cmd) process.exitCode = 1;
 }
-main().catch((e: unknown) => { console.error(e instanceof Error ? e.message : String(e)); process.exitCode = 1; });
+/** True when this module is the process entry (node/tsx src/cli.ts, or a
+ *  symlinked bin), false when imported (tests). */
+function isEntry(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try { return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; }
+}
+if (isEntry()) main().catch((e: unknown) => { console.error(e instanceof Error ? e.message : String(e)); process.exitCode = 1; });
