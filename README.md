@@ -54,8 +54,19 @@ Three tiers, enforced in the transport `send` path:
   timeout is reported as "outcome unknown", not retried.
 - A kill-switch (`.disconnected` flag) makes host commands refuse before
   any network I/O.
-- Tokens live in `.tokens.json` (mode 0600, gitignored) and are never
-  printed. Commands print hashes, counts, and status — not transcripts.
+- Tokens live in `.tokens.json` in the state directory (mode 0600) and
+  are never printed. Commands print hashes, counts, and status — not transcripts.
+
+## Install
+
+```sh
+npm install -g ahp-devtunnel-cli
+ahp-devtunnel-cli --version
+```
+
+Version note: **0.1.0 is the first published release.** Requires Node 22+.
+The package ships compiled JavaScript (`dist/`), with no TypeScript
+runtime dependency.
 
 ## Quickstart
 
@@ -63,14 +74,38 @@ Prerequisite: VS Code running with **Remote Tunnel Access** on, signed in
 with the GitHub account you will authorize below.
 
 ```sh
-git clone https://github.com/GreenJeans/ahp-devtunnel-cli.git
-cd ahp-devtunnel-cli
-npm install
-npm run cli -- auth        # one-time: approve the device code in your browser
-npm run cli -- hosts       # list agent-host tunnels + online state
-npm run cli -- health      # one table: every host, version, session counts
-npm run cli -- probe --tunnel <name|id>
+ahp-devtunnel-cli auth        # one-time: approve the device code in your browser
+ahp-devtunnel-cli hosts       # list agent-host tunnels + online state
+ahp-devtunnel-cli health      # one table: every host, version, session counts
+ahp-devtunnel-cli probe --tunnel <name|id>
+ahp-devtunnel-cli --help      # every command and flag
 ```
+
+From a git checkout instead: `npm install`, then `npm run cli -- <command>`
+(runs `src/` via tsx), or `npm run build && node dist/cli.js <command>`.
+
+## State directory
+
+All on-disk state (`.tokens.json`, `.write-enabled`, `.write-sessions`,
+`.disconnected`, and `enrich`'s default `captures/`) lives in one
+per-user directory, so it survives `npm install -g` upgrades and
+reinstalls (the kill-switch stays off across an upgrade):
+
+1. `AHP_DEVTUNNEL_HOME`, if set — always wins.
+2. `$XDG_DATA_HOME/ahp-devtunnel-cli`, if `XDG_DATA_HOME` is set.
+3. Otherwise the platform default: macOS
+   `~/Library/Application Support/ahp-devtunnel-cli`, Windows
+   `%APPDATA%\ahp-devtunnel-cli`, Linux/other
+   `~/.local/share/ahp-devtunnel-cli`.
+
+The directory is created mode 0700; state files are written 0600.
+`ahp-devtunnel-cli --help` prints the resolved path.
+
+Upgrading a git checkout that kept state in the repo root: if the
+directory above does not exist yet and legacy files are in the package
+root, they are still used and a notice is printed on stderr. Move them
+into the new directory (or set `AHP_DEVTUNNEL_HOME`) to silence it.
+`AHP_DEVTUNNEL_HOME` never falls back to legacy files.
 
 ## Commands
 
@@ -89,6 +124,7 @@ archive --tunnel <id> --session <uri> [--unarchive] (--dry-run | --confirm-sha25
 spawn --tunnel <id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]
 spawn-send --tunnel <id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run]
 connect | disconnect | connection            # kill-switch
+help [command] | --help | -h | --version | -V  # exit 0
 ```
 
 `--model`/`--effort` and `--agent` select per message (protocol
@@ -204,7 +240,10 @@ Dev Tunnels side: tunnels with tunnel-protocol < 5 are ignored; >= 6
 connect through the tunnel gateway, 5 connects directly.
 
 CI: `.github/workflows/ci.yml` (blocking: Node 22 + 24, typecheck,
-tests, gitleaks) runs on PRs and pushes to `main`.
+tests, `dist/` build, gitleaks) runs on PRs and pushes to `main`.
+`.github/workflows/publish.yml` publishes to npm (with provenance) on a
+`vX.Y.Z` tag, and fails closed unless the tag equals `package.json`'s
+`version`. The npm token comes from the `NPM_TOKEN` repo secret.
 `.github/workflows/upstream-compat.yml` (weekly + manual,
 non-blocking) builds the AHP client from upstream `main` and runs the
 same typecheck + tests against it as an early skew warning.

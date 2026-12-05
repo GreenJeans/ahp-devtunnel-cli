@@ -14,11 +14,32 @@ test("probe line prints the negotiated AHP protocolVersion", () => {
   assert.match(formatProbeLine({ name: "x", tunnelId: "y" }, [], undefined), /AHP protocolVersion \?/);
 });
 
-test("package.json carries license, files, repository", () => {
-  const pkg = JSON.parse(read("package.json")) as { license?: string; files?: string[]; repository?: { url?: string } };
+test("package.json: publishable, ships built dist (not src), bin -> dist/cli.js", () => {
+  const pkg = JSON.parse(read("package.json")) as {
+    license?: string; files?: string[]; repository?: { url?: string }; private?: boolean;
+    bin?: Record<string, string>; scripts?: Record<string, string>; engines?: { node?: string }; version?: string;
+  };
   assert.equal(pkg.license, "MIT");
-  assert.ok(pkg.files?.includes("src"));
+  assert.ok(!pkg.private, "private must be dropped to publish");
+  assert.ok(pkg.files?.includes("dist"));
+  assert.ok(!pkg.files?.includes("src"), "raw TS must not ship");
+  assert.ok(pkg.files?.includes("README.md") && pkg.files?.includes("LICENSE"));
+  assert.deepEqual(pkg.bin, { "ahp-devtunnel-cli": "dist/cli.js" });
+  assert.match(pkg.scripts?.prepack ?? "", /npm run build/);
+  assert.match(pkg.scripts?.build ?? "", /tsc -p tsconfig\.build\.json/);
+  assert.equal(pkg.engines?.node, ">=22");
+  assert.equal(pkg.version, "0.1.0");
   assert.match(pkg.repository?.url ?? "", /GreenJeans\/ahp-devtunnel-cli/);
+});
+
+test("tsconfig.build.json: rootDir src -> outDir dist, src only; dist gitignored", () => {
+  const b = JSON.parse(read("tsconfig.build.json")) as { compilerOptions?: { rootDir?: string; outDir?: string; noEmit?: boolean }; include?: string[] };
+  assert.equal(b.compilerOptions?.rootDir, "src");
+  assert.equal(b.compilerOptions?.outDir, "dist");
+  assert.notEqual(b.compilerOptions?.noEmit, true);
+  assert.deepEqual(b.include, ["src"]);
+  assert.match(read(".gitignore"), /^dist\/$/m);
+  assert.match(read("src/cli.ts"), /^#!\/usr\/bin\/env node\n/);
 });
 
 test("README has the 4-row compatibility table", () => {
@@ -33,13 +54,13 @@ test("README has the 4-row compatibility table", () => {
   assert.match(lines.slice(0, first).join("\n"), /negotiated/);
 });
 
-test("CI workflow: blocking Node 22+24 matrix, npm ci -> typecheck -> test, gitleaks", () => {
+test("CI workflow: blocking Node 22+24 matrix, npm ci -> typecheck -> test -> build, gitleaks", () => {
   const ci = read(".github/workflows/ci.yml");
   assert.match(ci, /pull_request:/);
   assert.match(ci, /push:\s*\n\s*branches: \[main\]/);
   assert.match(ci, /node: \[22, 24\]/);
-  const order = ["npm ci", "npm run typecheck", "npm test"].map((c) => ci.indexOf(`run: ${c}`));
-  assert.ok(order.every((i) => i > 0) && order[0] < order[1] && order[1] < order[2], "steps in order");
+  const order = ["npm ci", "npm run typecheck", "npm test", "npm run build"].map((c) => ci.indexOf(`run: ${c}`));
+  assert.ok(order.every((i) => i > 0) && order.every((v, i) => i === 0 || order[i - 1] < v), "steps in order");
   assert.match(ci, /gitleaks/);
   assert.doesNotMatch(ci, /continue-on-error/);
 });
@@ -53,4 +74,19 @@ test("upstream-compat workflow: weekly + dispatch, non-blocking, builds upstream
   assert.match(up, /microsoft\/agent-host-protocol/);
   assert.match(up, /npm run typecheck/);
   assert.match(up, /npm test/);
+});
+
+test("publish workflow: v-tag only, tag == package.json version, provenance, token from secret", () => {
+  const pub = read(".github/workflows/publish.yml");
+  assert.match(pub, /push:\s*\n\s*tags: \["v\*"\]/);
+  assert.doesNotMatch(pub, /pull_request:|branches:/);
+  assert.match(pub, /permissions:\s*\n\s*contents: read\s*\n\s*id-token: write/);
+  assert.match(pub, /\[ "\$TAG" != "v\$VERSION" \]/);
+  assert.match(pub, /\^v\[0-9\]\+\\\.\[0-9\]\+\\\.\[0-9\]\+\$/);
+  assert.match(pub, /npm publish --provenance --access public/);
+  assert.match(pub, /NODE_AUTH_TOKEN: \$\{\{ secrets\.NPM_TOKEN \}\}/);
+  // Version check runs before install/build/publish.
+  assert.ok(pub.indexOf("v$VERSION") < pub.indexOf("run: npm ci"));
+  assert.ok(pub.indexOf("run: npm test") < pub.indexOf("npm publish"));
+  assert.doesNotMatch(pub, /npm_[A-Za-z0-9]{20,}/); // no literal token
 });

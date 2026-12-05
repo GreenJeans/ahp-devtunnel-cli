@@ -54,7 +54,7 @@ test("cli: valueless --model aborts nonzero with usage, before any I/O", () => {
   const r = cli("send", ...SEND, "--model");
   assert.equal(r.status, 1);
   assert.match(r.stderr, /--model requires a value/);
-  assert.match(r.stderr, /Usage: cli send /);
+  assert.match(r.stderr, /Usage: ahp-devtunnel-cli send /);
   assert.equal(r.stdout, "");
 });
 
@@ -62,14 +62,14 @@ test("cli: --agent on spawn-send aborts nonzero with usage", () => {
   const r = cli("spawn-send", ...SPAWN_SEND, "--agent", "builder");
   assert.equal(r.status, 1);
   assert.match(r.stderr, /unsupported flag for spawn-send: --agent/);
-  assert.match(r.stderr, /Usage: cli spawn-send /);
+  assert.match(r.stderr, /Usage: ahp-devtunnel-cli spawn-send /);
 });
 
 test("cli: unknown flag aborts nonzero with usage", () => {
   const r = cli("probe", "--bogus");
   assert.equal(r.status, 1);
   assert.match(r.stderr, /unknown or unsupported flag for probe: --bogus/);
-  assert.match(r.stderr, /Usage: cli probe/);
+  assert.match(r.stderr, /Usage: ahp-devtunnel-cli probe/);
 });
 
 test("flags: --mode accepted on send/prompt, rejected on spawn-send", () => {

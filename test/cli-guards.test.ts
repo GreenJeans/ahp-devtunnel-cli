@@ -1,7 +1,8 @@
 /** CLI-level guard paths: drive the exported main() in-process and
  *  prove each refusal happens before any network I/O or gate-file write.
  *
- *  Hermetic: the connector-dir flag files (.disconnected, .write-enabled,
+ *  Hermetic: AHP_DEVTUNNEL_HOME points stateDir() at a fresh temp dir, and
+ *  the state-dir flag files (.disconnected, .write-enabled,
  *  .write-sessions) are faked by stubbing node:fs in-process (ESM bindings
  *  re-synced via syncBuiltinESMExports), so the real repo-root files are
  *  never read or written and parallel test files are unaffected. fetch is
@@ -9,12 +10,14 @@
 import { test, mock } from "node:test"; import assert from "node:assert/strict";
 import fs, { mkdtempSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os"; import { dirname, join } from "node:path"; import { fileURLToPath } from "node:url";
+import { tmpdir } from "node:os"; import { join } from "node:path";
 import { main } from "../src/cli.js";
 import { sha256Hex } from "../src/prompt.js";
 import { DISCONNECTED_MESSAGE } from "../src/connection.js";
 
-const CONNECTOR_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
+// Set before any stateDir() call; node --test runs each file in its own process.
+const CONNECTOR_DIR = mkdtempSync(join(tmpdir(), "ahp-cli-guard-state-"));
+process.env.AHP_DEVTUNNEL_HOME = CONNECTOR_DIR;
 const FLAG = { disconnected: join(CONNECTOR_DIR, ".disconnected"), writeEnabled: join(CONNECTOR_DIR, ".write-enabled"), writeSessions: join(CONNECTOR_DIR, ".write-sessions") };
 const CONNECTOR_FILES = new Set(Object.values(FLAG));
 const SESSION_URI = "ahp-session:/b4b4b4b4-0000-4000-8000-000000000001";

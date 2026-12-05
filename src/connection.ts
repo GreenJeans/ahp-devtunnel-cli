@@ -1,33 +1,36 @@
 /** Connection kill-switch. The connector is one-shot — it connects to an
  *  AHP host only while a command runs, with no daemon — so the switch gates
  *  FUTURE connections: the presence of a `.disconnected` flag file in the
- *  connector directory means "do not connect". Absent = connected, which
+ *  state directory (see state-dir.ts — survives reinstalls) means "do not
+ *  connect". Absent = connected, which
  *  keeps the pre-toggle behaviour the default. The flag path is a parameter
  *  everywhere so tests can point it at a temp directory. */
 import { existsSync, rmSync, writeFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { STATE_FILE_MODE, stateDir, stateReadPath } from "./state-dir.js";
 
 export const FLAG_FILENAME = ".disconnected";
-export const DEFAULT_FLAG_PATH = join(dirname(fileURLToPath(import.meta.url)), "..", FLAG_FILENAME);
-export const DISCONNECTED_MESSAGE = "Connector is disconnected (connection toggle is off). Run `cli connect` to re-enable.";
+/** Resolved per call so AHP_DEVTUNNEL_HOME changes (tests) are honoured.
+ *  Read-only resolution: checking the switch never creates the state dir. */
+export function defaultFlagPath(): string { return stateReadPath(FLAG_FILENAME); }
+export const DISCONNECTED_MESSAGE = "Connector is disconnected (connection toggle is off). Run `ahp-devtunnel-cli connect` to re-enable.";
 
 export class DisconnectedError extends Error {
   constructor() { super(DISCONNECTED_MESSAGE); this.name = "DisconnectedError"; }
 }
 /** True when the kill-switch is off (flag file present). Sync and cheap: safe on hot paths. */
-export function isDisconnected(flagPath: string = DEFAULT_FLAG_PATH): boolean {
+export function isDisconnected(flagPath: string = defaultFlagPath()): boolean {
   return existsSync(flagPath);
 }
 /** Throws DisconnectedError when the kill-switch is off. Call before any network work. */
-export function assertConnected(flagPath: string = DEFAULT_FLAG_PATH): void {
+export function assertConnected(flagPath: string = defaultFlagPath()): void {
   if (isDisconnected(flagPath)) throw new DisconnectedError();
 }
 /** Flip the switch off: create the flag file. Idempotent. */
-export function setDisconnected(flagPath: string = DEFAULT_FLAG_PATH): void {
-  writeFileSync(flagPath, `disconnected at ${new Date().toISOString()} — delete this file or run \`cli connect\` to re-enable\n`);
+export function setDisconnected(flagPath: string = defaultFlagPath()): void {
+  if (flagPath === defaultFlagPath()) stateDir(); // create the default dir (0700) on first write
+  writeFileSync(flagPath, `disconnected at ${new Date().toISOString()} — delete this file or run \`ahp-devtunnel-cli connect\` to re-enable\n`, { mode: STATE_FILE_MODE });
 }
 /** Flip the switch on: remove the flag file. Idempotent. */
-export function setConnected(flagPath: string = DEFAULT_FLAG_PATH): void {
+export function setConnected(flagPath: string = defaultFlagPath()): void {
   rmSync(flagPath, { force: true });
 }

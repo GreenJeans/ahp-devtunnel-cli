@@ -1,0 +1,48 @@
+# Publish to npm on a version tag (vX.Y.Z). Fails closed unless the tag
+# equals "v" + package.json version. Needs the NPM_TOKEN repo secret
+# (provisioned by the maintainer — not by CI or any build agent).
+# Provenance via GitHub OIDC (id-token: write).
+name: publish
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Tag must equal v<package.json version>
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::tag '$TAG' is not vX.Y.Z"; exit 1
+          fi
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::tag '$TAG' != package.json version 'v$VERSION'"; exit 1
+          fi
+          if [ "$(node -p "Boolean(require('./package.json').private)")" = "true" ]; then
+            echo "::error::package.json is private"; exit 1
+          fi
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      # prepack runs the build; --provenance attests this workflow run.
+      - run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

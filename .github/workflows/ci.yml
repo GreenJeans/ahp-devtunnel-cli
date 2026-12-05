@@ -1,4 +1,4 @@
-# Blocking CI: typecheck + tests on Node 22 and 24, plus a gitleaks
+# Blocking CI: typecheck + tests + dist build on Node 22 and 24, plus a gitleaks
 # secret scan over full history. Runs on every PR and on pushes to main.
 name: ci
 
@@ -31,6 +31,9 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      # Gate the published artifact: tsc -> dist/ must emit, the bin must run.
+      - run: npm run build
+      - run: node dist/cli.js --version
 
   gitleaks:
     runs-on: ubuntu-latest
