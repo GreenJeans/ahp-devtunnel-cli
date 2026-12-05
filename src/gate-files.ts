@@ -22,6 +22,7 @@
  *    allowlist + canary + ticket-hash checks in prompt.ts are unchanged. */
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { STATE_FILE_MODE } from "./state-dir.js";
 import { loadWriteGate, WRITE_FLAG_FILE, WRITE_SESSIONS_FILE, type WriteGate } from "./capability.js";
 
 export class GateFilesError extends Error {}
@@ -68,7 +69,7 @@ export async function withWriteFlag<T>(dir: string, fn: () => Promise<T>, opts: 
       `${WRITE_FLAG_FILE} already present — another send's gate is up (or a crashed send left one). Refusing to stomp it; remove it manually if it's stale.`,
     );
   }
-  writeFileSync(flagPath, "");
+  writeFileSync(flagPath, "", { mode: STATE_FILE_MODE });
   return withSignalRestore(() => rmSync(flagPath, { force: true }), fn, opts);
 }
 
@@ -92,11 +93,11 @@ export async function withWriteGateFiles<T>(
     ?.toString("utf8")
     .split(/\r?\n/)
     .some((line) => line.trim() === sessionUri) ?? false;
-  writeFileSync(flagPath, "");
+  writeFileSync(flagPath, "", { mode: STATE_FILE_MODE });
   if (!alreadyListed) {
     const prior = priorSessions ?? Buffer.alloc(0);
     const sep = prior.length > 0 && prior[prior.length - 1] !== 0x0a ? "\n" : "";
-    writeFileSync(sessionsPath, Buffer.concat([prior, Buffer.from(sep + sessionUri + "\n", "utf8")]));
+    writeFileSync(sessionsPath, Buffer.concat([prior, Buffer.from(sep + sessionUri + "\n", "utf8")]), { mode: STATE_FILE_MODE });
   }
   return withSignalRestore(() => {
     rmSync(flagPath, { force: true });

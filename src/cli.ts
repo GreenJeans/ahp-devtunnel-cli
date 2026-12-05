@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** CLI entry point. Commands, their flags, and usage lines are defined in src/flags.ts (COMMANDS); flags are validated there before dispatch. */
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url"; import { basename, dirname, join } from "node:path";
 import { AhpClient } from "@microsoft/agent-host-protocol/client";
@@ -24,23 +24,26 @@ import { collectFanout, formatFanout } from "./fanout.js";
 import { formatProbeLine } from "./probe.js";
 import WebSocket from "ws";
 import { COMMANDS, FlagError, validateFlags } from "./flags.js";
+import { resolveStateDir, stateDir, statePath } from "./state-dir.js";
 
-const TOKEN_PATH = join(dirname(fileURLToPath(import.meta.url)), "..", ".tokens.json");
 const auth = new GitHubDeviceAuth(); const tunnels = new DevTunnelsClient();
 const VERSIONS = (AhpTypes as { SUPPORTED_PROTOCOL_VERSIONS?: readonly string[] }).SUPPORTED_PROTOCOL_VERSIONS ?? ["1.0.0", "0.9.0"];
 /** AHP initialize clientId prefix (a UUID or role suffix is appended). */
 const CLIENT_ID_PREFIX = "ahp-devtunnel-cli";
 
 async function cmdAuth(): Promise<void> {
+  // Resolve (and create) the state dir before the device flow, so an
+  // unwritable location fails before the user approves anything.
+  const tokenPath = statePath(".tokens.json");
   const code = await auth.start();
   console.log(`\nGo to ${code.verificationUri} and enter code: ${code.userCode}\nWaiting for approval (expires in ${Math.round(code.expiresInSeconds / 60)} min)…`);
   const result = await auth.poll(code);
-  if (result.kind === "success") { await saveTokens(TOKEN_PATH, result.token); console.log("Signed in. Tokens stored (0600, gitignored)."); }
+  if (result.kind === "success") { await saveTokens(tokenPath, result.token); console.log(`Signed in. Tokens stored in ${tokenPath} (0600).`); }
   else if (result.kind === "expired") { console.error("Device code expired — run auth again."); process.exitCode = 1; }
   else if (result.kind === "denied") { console.error("Sign-in was denied."); process.exitCode = 1; }
   else { console.error(`Sign-in failed: ${result.error}`); process.exitCode = 1; }
 }
-async function access(): Promise<Secret> { return freshAccessToken(TOKEN_PATH, auth); }
+async function access(): Promise<Secret> { return freshAccessToken(statePath(".tokens.json"), auth); }
 /** Kill-switch gate for the commands that open a tunnel transport to an AHP
  *  host (probe / sync / enrich). Runs before access() and any Dev Tunnels
  *  REST call, so a disconnected run does zero network I/O: one stderr line,
@@ -108,7 +111,7 @@ async function cmdEnrich(sel?: string, sessionsFile?: string, outFile?: string):
       console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) — ${counts.enriched} sessions enriched: ${counts.openQuestions} open questions, ${counts.withPrLinks} with PRs/work items, ${counts.withUnaddressed} with unaddressed items${counts.failed ? `, ${counts.failed} summary-only (enrichment failed)` : ""}`);
     } finally { await client.shutdown().catch(() => {}); }
   }
-  const dir = join(dirname(fileURLToPath(import.meta.url)), "..", "captures");
+  const dir = join(stateDir(), "captures");
   await mkdir(dir, { recursive: true });
   const out = outFile ?? join(dir, "enrichment.json");
   await writeFile(out, JSON.stringify(record, null, 2) + "\n");
@@ -123,7 +126,7 @@ async function cmdRead(rest: string[]): Promise<void> {
   const turnsArg = arg("--turns");
   const lastN = turnsArg !== undefined ? Number.parseInt(turnsArg, 10) : undefined;
   if (!tunnelSel || !sessionUri || (turnsArg !== undefined && (!Number.isInteger(lastN) || (lastN as number) < 1))) {
-    console.error("Usage: cli read --tunnel <name|id> --session <ahp-session:/…> [--turns <n>] [--out <path>]");
+    console.error("Usage: ahp-devtunnel-cli read --tunnel <name|id> --session <ahp-session:/…> [--turns <n>] [--out <path>]");
     process.exitCode = 1; return;
   }
   const token = await access();
@@ -151,7 +154,7 @@ async function cmdFanout(rest: string[]): Promise<void> {
   const tunnelSel = arg("--tunnel"), anchorUri = arg("--anchor");
   const asJson = rest.includes("--json");
   if (!tunnelSel || !anchorUri) {
-    console.error("Usage: cli fanout --tunnel <name|id> --anchor <ahp-session:/…> [--json]");
+    console.error("Usage: ahp-devtunnel-cli fanout --tunnel <name|id> --anchor <ahp-session:/…> [--json]");
     process.exitCode = 1; return;
   }
   const token = await access();
@@ -199,12 +202,12 @@ async function cmdPrompt(rest: string[]): Promise<void> {
   const tunnelSel = arg("--tunnel"), sessionUri = arg("--session"), textFile = arg("--text-file");
   const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256"), expectTitle = arg("--expect-title");
   if (!tunnelSel || !sessionUri || !textFile || (dryRun === (confirmSha !== undefined))) {
-    console.error("Usage: cli prompt --tunnel <name|id> --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--mode immediate|queue|steer|stop-and-send]");
+    console.error("Usage: ahp-devtunnel-cli prompt --tunnel <name|id> --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--mode immediate|queue|steer|stop-and-send]");
     process.exitCode = 1; return;
   }
   const mode = parseModeArg(rest);
   if (mode instanceof Error) { console.error(mode.message); process.exitCode = 1; return; }
-  const connectorDir = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const connectorDir = stateDir();
   const { gate, sessionUris } = loadWriteGate(connectorDir);
   if (!sessionUris.has(sessionUri)) { console.error(`session not in .write-sessions allowlist: ${sessionUri}`); process.exitCode = 1; return; }
   if (!dryRun && !gate.enabled) { console.error("WRITE tier disabled: .write-enabled flag absent"); process.exitCode = 1; return; }
@@ -238,12 +241,12 @@ async function cmdArchive(rest: string[]): Promise<void> {
   const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256"), expectTitle = arg("--expect-title");
   const isArchived = !rest.includes("--unarchive");
   if (!tunnelSel || !sessionUri || (dryRun === (confirmSha !== undefined))) {
-    console.error("Usage: cli archive --tunnel <name|id> --session <ahp-session:/…> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>]");
+    console.error("Usage: ahp-devtunnel-cli archive --tunnel <name|id> --session <ahp-session:/…> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>]");
     process.exitCode = 1; return;
   }
   const direction = isArchived ? "archive" : "unarchive";
   const ticketSha = archiveTicketSha(sessionUri, isArchived);
-  const connectorDir = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const connectorDir = stateDir();
   const { gate, sessionUris } = loadWriteGate(connectorDir);
   if (!sessionUris.has(sessionUri)) { console.error(`session not in .write-sessions allowlist: ${sessionUri}`); process.exitCode = 1; return; }
   if (!dryRun && !gate.enabled) { console.error("WRITE tier disabled: .write-enabled flag absent"); process.exitCode = 1; return; }
@@ -375,7 +378,7 @@ async function cmdSend(rest: string[]): Promise<void> {
   if (ticketSha !== textSha) { console.error(`sha256 mismatch: ticket ${ticketSha} vs file ${textSha} — aborting, nothing sent, no gate files touched`); process.exitCode = 1; return; }
   let loaded: Awaited<ReturnType<typeof loadAttachment>>;
   try { loaded = await loadAttachment(rest, !dryRun); } catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exitCode = 1; return; }
-  const connectorDir = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const connectorDir = stateDir();
   await withSendGate(connectorDir, sessionUri, dryRun, async (gate) => {
     await runPromptFlow({ tunnelSel, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest), mode });
   });
@@ -401,7 +404,7 @@ async function cmdSpawn(rest: string[]): Promise<void> {
   let spec: { provider?: string; workingDirectories?: string[] };
   try { spec = JSON.parse(specText) as typeof spec; } catch { console.error(`spec file is not valid JSON: ${specFile}`); process.exitCode = 1; return; }
   const sessionUri = `ahp-session:/${randomUUID()}`;
-  const connectorDir = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const connectorDir = stateDir();
   await withSpawnGate(connectorDir, [sessionUri], dryRun, async (gate) => {
     const token = await access();
     const list = await tunnels.listAgentHostTunnels(token);
@@ -451,7 +454,7 @@ async function cmdSpawnSend(rest: string[]): Promise<void> {
   try { spec = JSON.parse(specText) as typeof spec; } catch { console.error(`spec file is not valid JSON: ${specFile}`); process.exitCode = 1; return; }
   const sessionUri = `ahp-session:/${randomUUID()}`;
   const chatUri = `ahp-chat:/${randomUUID()}`;
-  const connectorDir = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const connectorDir = stateDir();
   await withSpawnGate(connectorDir, [sessionUri, chatUri], dryRun, async (gate) => {
     const token = await access();
     const list = await tunnels.listAgentHostTunnels(token);
@@ -579,7 +582,7 @@ async function cmdWait(rest: string[]): Promise<void> {
   const untilArg = arg("--until") ?? "any";
   const timeoutSecs = Number(arg("--timeout") ?? "600");
   if (!tunnelSel || !sessionUri || !["idle", "input-needed", "any"].includes(untilArg) || !(timeoutSecs > 0)) {
-    console.error("Usage: cli wait --tunnel <name|id> --session <ahp-session:/…> [--until idle|input-needed|any] [--timeout <secs>]");
+    console.error("Usage: ahp-devtunnel-cli wait --tunnel <name|id> --session <ahp-session:/…> [--until idle|input-needed|any] [--timeout <secs>]");
     process.exitCode = 1; return;
   }
   const token = await access();
@@ -631,10 +634,40 @@ async function cmdHealth(): Promise<void> {
   }
   if (!rigs.length) console.log("(no direct-ws rigs configured — set AHP_HEALTH_RIGS=ws://host:port[,…] to include direct-WebSocket hosts)");
 }
+const HELP = new Set(["--help", "-h", "help"]);
+/** package.json version (one level up from src/ or dist/). */
+export function packageVersion(): string {
+  return (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
+}
+/** General help text, generated from the COMMANDS flag specs. Resolves the
+ *  state dir without creating it. */
+export function generalUsage(): string {
+  const { dir } = resolveStateDir();
+  return [
+    "Usage: ahp-devtunnel-cli <command> [flags]",
+    "",
+    "Commands:",
+    ...Object.values(COMMANDS).map((c) => `  ${c.usage.replace(/^ahp-devtunnel-cli /, "")}`),
+    "",
+    "  help [command] | --help | -h     show this help (or one command's usage)",
+    "  --version | -V                   print the version",
+    "",
+    `State directory: ${dir} (override with AHP_DEVTUNNEL_HOME)`,
+  ].join("\n");
+}
 /** Entry point. Exported (with argv injectable) so tests can drive the
  *  guard paths in-process; the module itself has no side effects on import. */
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
   const [cmd, ...rest] = argv;
+  // --help / --version: exit 0, no gates, no state dir created, no I/O.
+  if (cmd === undefined || HELP.has(cmd)) {
+    const sub = cmd === "help" ? rest[0] : undefined;
+    if (sub && Object.hasOwn(COMMANDS, sub)) console.log(`Usage: ${COMMANDS[sub].usage}`);
+    else console.log(generalUsage());
+    return;
+  }
+  if (cmd === "--version" || cmd === "-V") { console.log(packageVersion()); return; }
+  if (Object.hasOwn(COMMANDS, cmd) && rest.some((a) => a === "--help" || a === "-h")) { console.log(`Usage: ${COMMANDS[cmd].usage}`); return; }
   // Flag validation first: before gates, tokens, or any network I/O.
   try { validateFlags(cmd ?? "", rest); }
   catch (e) {
@@ -654,8 +687,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     setDisconnected();
     console.log(already
       ? "Already disconnected — the .disconnected flag is in place."
-      : "Disconnected — created the .disconnected flag in the connector directory.");
-    console.log("No connections to your AHP hosts will be made (probe/sync/enrich refuse before any network I/O, and the transport refuses too) until you run `cli connect`.");
+      : `Disconnected — created the .disconnected flag in ${stateDir()}.`);
+    console.log("No connections to your AHP hosts will be made (probe/sync/enrich refuse before any network I/O, and the transport refuses too) until you run `ahp-devtunnel-cli connect`.");
     return;
   }
   if (cmd === "connect") {
@@ -668,7 +701,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   }
   if (cmd === "connection") {
     console.log(isDisconnected()
-      ? "disconnected — the .disconnected flag is present; probe/sync/enrich will refuse to connect to any AHP host. Run `cli connect` to re-enable."
+      ? "disconnected — the .disconnected flag is present; probe/sync/enrich will refuse to connect to any AHP host. Run `ahp-devtunnel-cli connect` to re-enable."
       : "connected — no .disconnected flag; the connector may connect to your AHP hosts.");
     return;
   }
@@ -699,8 +732,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   if (cmd === "read") { if (!gateHostCommands()) return; return cmdRead(rest); }
   if (cmd === "wait") { if (!gateHostCommands()) return; return cmdWait(rest); }
   if (cmd === "health") { if (!gateHostCommands()) return; return cmdHealth(); }
-  console.log("Usage: cli <auth|hosts|health|probe [--tunnel <name|id>]|sync --dry-run [--tunnel <name|id>]|enrich [--tunnel <name|id>]|prompt --tunnel <name|id> --session <uri> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--mode <m>]|archive --tunnel <name|id> --session <uri> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>]|send --tunnel <name|id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--expect-title <title>] [--mode <m>] [--dry-run]|spawn --tunnel <name|id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]|spawn-send --tunnel <name|id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--dry-run]|models --tunnel <name|id>|agents --tunnel <name|id> [--session <uri>] [--json]|wait --tunnel <name|id> --session <uri> [--until idle|input-needed|any] [--timeout <secs>]|connect|disconnect|connection>");
-  if (cmd) process.exitCode = 1;
+  console.error(`unknown command: ${cmd}\n${generalUsage()}`);
+  process.exitCode = 1;
 }
 /** True when this module is the process entry (node/tsx src/cli.ts, or a
  *  symlinked bin), false when imported (tests). */

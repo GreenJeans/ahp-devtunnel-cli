@@ -18,37 +18,37 @@ const ATTACH = ["--attach-file", "--attach-sha256"] as const;
 const MODEL = ["--model", "--effort"] as const;
 
 export const COMMANDS: Record<string, CommandFlags> = {
-  auth: { values: [], bools: [], usage: "cli auth" },
-  hosts: { values: [], bools: [], usage: "cli hosts" },
-  health: { values: [], bools: [], usage: "cli health" },
-  connect: { values: [], bools: [], usage: "cli connect" },
-  disconnect: { values: [], bools: [], usage: "cli disconnect" },
-  connection: { values: [], bools: [], usage: "cli connection" },
-  probe: { values: [T], bools: [], usage: "cli probe [--tunnel <name|id>]" },
-  sync: { values: [T], bools: ["--dry-run"], usage: "cli sync --dry-run [--tunnel <name|id>]" },
-  enrich: { values: [T, "--sessions-file", "--out"], bools: [], usage: "cli enrich [--tunnel <name|id>] [--sessions-file <path>] [--out <path>]" },
-  read: { values: [T, "--session", "--turns", "--out"], bools: [], usage: "cli read --tunnel <name|id> --session <ahp-session:/…> [--turns <n>] [--out <path>]" },
-  fanout: { values: [T, "--anchor"], bools: ["--json"], usage: "cli fanout --tunnel <name|id> --anchor <ahp-session:/…> [--json]" },
-  models: { values: [T], bools: [], usage: "cli models --tunnel <name|id>" },
-  agents: { values: [T, "--session"], bools: ["--json"], usage: "cli agents --tunnel <name|id> [--session <uri>] [--json]" },
-  wait: { values: [T, "--session", "--until", "--timeout"], bools: [], usage: "cli wait --tunnel <name|id> --session <ahp-session:/…> [--until idle|input-needed|any] [--timeout <secs>]" },
+  auth: { values: [], bools: [], usage: "ahp-devtunnel-cli auth" },
+  hosts: { values: [], bools: [], usage: "ahp-devtunnel-cli hosts" },
+  health: { values: [], bools: [], usage: "ahp-devtunnel-cli health" },
+  connect: { values: [], bools: [], usage: "ahp-devtunnel-cli connect" },
+  disconnect: { values: [], bools: [], usage: "ahp-devtunnel-cli disconnect" },
+  connection: { values: [], bools: [], usage: "ahp-devtunnel-cli connection" },
+  probe: { values: [T], bools: [], usage: "ahp-devtunnel-cli probe [--tunnel <name|id>]" },
+  sync: { values: [T], bools: ["--dry-run"], usage: "ahp-devtunnel-cli sync --dry-run [--tunnel <name|id>]" },
+  enrich: { values: [T, "--sessions-file", "--out"], bools: [], usage: "ahp-devtunnel-cli enrich [--tunnel <name|id>] [--sessions-file <path>] [--out <path>]" },
+  read: { values: [T, "--session", "--turns", "--out"], bools: [], usage: "ahp-devtunnel-cli read --tunnel <name|id> --session <ahp-session:/…> [--turns <n>] [--out <path>]" },
+  fanout: { values: [T, "--anchor"], bools: ["--json"], usage: "ahp-devtunnel-cli fanout --tunnel <name|id> --anchor <ahp-session:/…> [--json]" },
+  models: { values: [T], bools: [], usage: "ahp-devtunnel-cli models --tunnel <name|id>" },
+  agents: { values: [T, "--session"], bools: ["--json"], usage: "ahp-devtunnel-cli agents --tunnel <name|id> [--session <uri>] [--json]" },
+  wait: { values: [T, "--session", "--until", "--timeout"], bools: [], usage: "ahp-devtunnel-cli wait --tunnel <name|id> --session <ahp-session:/…> [--until idle|input-needed|any] [--timeout <secs>]" },
   prompt: {
     values: [T, "--session", "--text-file", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run"],
-    usage: "cli prompt --tunnel <name|id> --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send]",
+    usage: "ahp-devtunnel-cli prompt --tunnel <name|id> --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send]",
   },
   send: {
     values: [T, "--session", "--text-file", "--ticket-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run"],
-    usage: "cli send --tunnel <name|id> --session <ahp-session:/…> --text-file <path> --ticket-sha256 <hex> [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--dry-run]",
+    usage: "ahp-devtunnel-cli send --tunnel <name|id> --session <ahp-session:/…> --text-file <path> --ticket-sha256 <hex> [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--dry-run]",
   },
   archive: {
     values: [T, "--session", "--confirm-sha256", "--expect-title"], bools: ["--dry-run", "--unarchive"],
-    usage: "cli archive --tunnel <name|id> --session <ahp-session:/…> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>]",
+    usage: "ahp-devtunnel-cli archive --tunnel <name|id> --session <ahp-session:/…> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>]",
   },
-  spawn: { values: [T, "--spec-file", "--ticket-sha256"], bools: ["--dry-run"], usage: "cli spawn --tunnel <name|id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]" },
+  spawn: { values: [T, "--spec-file", "--ticket-sha256"], bools: ["--dry-run"], usage: "ahp-devtunnel-cli spawn --tunnel <name|id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]" },
   "spawn-send": {
     // No --agent: spawn-send takes the agent from the spec JSON so the ticket hash covers it.
     values: [T, "--spec-file", "--text-file", "--ticket-sha256", "--timeout-ms", ...ATTACH, ...MODEL], bools: ["--dry-run"],
-    usage: "cli spawn-send --tunnel <name|id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run]  (agent: set \"agent\" in the spec JSON)",
+    usage: "ahp-devtunnel-cli spawn-send --tunnel <name|id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run]  (agent: set \"agent\" in the spec JSON)",
   },
 };
 
@@ -62,8 +62,8 @@ const isFlag = (s: string | undefined): boolean => s !== undefined && s.startsWi
  *  spec. Throws FlagError on the first problem. Unknown commands are not
  *  validated here (main prints the general usage for those). */
 export function validateFlags(cmd: string, rest: readonly string[]): void {
+  if (!Object.hasOwn(COMMANDS, cmd)) return;
   const spec = COMMANDS[cmd];
-  if (!spec) return;
   const seen = new Set<string>();
   for (let i = 0; i < rest.length; i++) {
     const tok = rest[i];

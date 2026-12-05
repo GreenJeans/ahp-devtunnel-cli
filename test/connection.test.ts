@@ -3,7 +3,7 @@ import { mkdtempSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocketServer } from "ws";
-import { assertConnected, isDisconnected, setConnected, setDisconnected, DisconnectedError, DISCONNECTED_MESSAGE, DEFAULT_FLAG_PATH } from "../src/connection.js";
+import { assertConnected, isDisconnected, setConnected, setDisconnected, DisconnectedError, DISCONNECTED_MESSAGE, defaultFlagPath } from "../src/connection.js";
 import { openTunnelTransport } from "../src/tunnel-transport.js";
 import { Secret } from "../src/github-device-auth.js";
 import type { ConnectTarget } from "../src/devtunnels-client.js";
@@ -18,7 +18,10 @@ test("connection flag: absent = connected (backwards-compatible default)", () =>
   try {
     assert.equal(isDisconnected(flag), false);
     assert.doesNotThrow(() => assertConnected(flag));
-    assert.match(DEFAULT_FLAG_PATH, /\.disconnected$/);
+    const prior = process.env.AHP_DEVTUNNEL_HOME;
+    process.env.AHP_DEVTUNNEL_HOME = join(flag, "..");
+    try { assert.equal(defaultFlagPath(), flag); } // default lives in stateDir()
+    finally { if (prior === undefined) delete process.env.AHP_DEVTUNNEL_HOME; else process.env.AHP_DEVTUNNEL_HOME = prior; }
   } finally { cleanup(); }
 });
 test("connection flag: setDisconnected creates it and assertConnected refuses with the re-enable hint", () => {
@@ -29,7 +32,7 @@ test("connection flag: setDisconnected creates it and assertConnected refuses wi
     assert.equal(isDisconnected(flag), true);
     assert.throws(() => assertConnected(flag), DisconnectedError);
     assert.equal(new DisconnectedError().message, DISCONNECTED_MESSAGE);
-    assert.match(DISCONNECTED_MESSAGE, /cli connect/);
+    assert.match(DISCONNECTED_MESSAGE, /ahp-devtunnel-cli connect/);
     setDisconnected(flag); // idempotent
     assert.equal(isDisconnected(flag), true);
   } finally { cleanup(); }
