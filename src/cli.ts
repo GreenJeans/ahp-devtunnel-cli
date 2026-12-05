@@ -18,6 +18,7 @@ import { loadWriteGate, type WriteGate } from "./capability.js";
 import { buildSimpleAttachment, CanaryError, dispatchPrompt, isSendMode, listCustomAgents, planPrompt, SEND_MODES, sha256Hex, type ModelSelection, type SendMode, type SimpleAttachment } from "./prompt.js";
 import { fetchSessionTurns, formatTurns } from "./read.js";
 import { withSendGate, withSpawnGate } from "./gate-files.js";
+import { archiveTicketSha, dispatchArchive, planArchive } from "./archive.js";
 import { waitForSessionStatus, type WaitTarget } from "./wait.js";
 import { collectFanout, formatFanout } from "./fanout.js";
 import { formatProbeLine } from "./probe.js";
@@ -223,6 +224,57 @@ function parseModeArg(rest: string[]): SendMode | Error {
   const v = rest[rest.indexOf("--mode") + 1];
   if (isSendMode(v)) return v;
   return new Error(`invalid --mode: ${v ?? "(missing)"} (expected ${SEND_MODES.join("|")})`);
+}
+/** Archive (or --unarchive) one existing session. Ticket hash =
+ *  sha256("<archive|unarchive>\n<sessionUri>"). --dry-run resolves +
+ *  canaries + prints the envelope, sends nothing. Live requires
+ *  --confirm-sha256 matching the ticket, the .write-enabled flag, and the
+ *  session URI in .write-sessions. Canary aborts if the session is already
+ *  in the target state. Verified by reading the IsArchived flag back; a
+ *  verify timeout is outcome UNKNOWN — never retried. */
+async function cmdArchive(rest: string[]): Promise<void> {
+  const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
+  const tunnelSel = arg("--tunnel"), sessionUri = arg("--session");
+  const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256"), expectTitle = arg("--expect-title");
+  const isArchived = !rest.includes("--unarchive");
+  if (!tunnelSel || !sessionUri || (dryRun === (confirmSha !== undefined))) {
+    console.error("Usage: cli archive --tunnel <name|id> --session <ahp-session:/…> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>]");
+    process.exitCode = 1; return;
+  }
+  const direction = isArchived ? "archive" : "unarchive";
+  const ticketSha = archiveTicketSha(sessionUri, isArchived);
+  const connectorDir = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const { gate, sessionUris } = loadWriteGate(connectorDir);
+  if (!sessionUris.has(sessionUri)) { console.error(`session not in .write-sessions allowlist: ${sessionUri}`); process.exitCode = 1; return; }
+  if (!dryRun && !gate.enabled) { console.error("WRITE tier disabled: .write-enabled flag absent"); process.exitCode = 1; return; }
+  if (!dryRun && confirmSha !== ticketSha) { console.error(`sha256 mismatch: confirm ${confirmSha} vs ticket ${ticketSha} (${direction}) — aborting, nothing sent`); process.exitCode = 1; return; }
+  const token = await access();
+  const list = await tunnels.listAgentHostTunnels(token);
+  const tunnel = pick(list, tunnelSel);
+  if (!isOnline(tunnel)) { console.error(`tunnel offline: ${tunnel.name}`); process.exitCode = 1; return; }
+  const target = await tunnels.resolveConnectTarget(token, tunnel);
+  const { transport } = await openTunnelTransport(target, { writeGate: gate });
+  const client = new AhpClient(transport);
+  try {
+    client.connect();
+    await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+    const planned = await planArchive(client, { sessionUri, isArchived, expectTitle });
+    console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} title=${JSON.stringify(planned.plan.title)} direction=${direction} ticketSha256=${ticketSha}`);
+    if (dryRun) {
+      console.log(JSON.stringify({ channel: planned.plan.sessionUri, action: planned.plan.action }, null, 2));
+      console.log("dry-run: nothing dispatched");
+      await planned.tracker.close();
+      return;
+    }
+    gate.channels.add(planned.plan.sessionUri); // canary passed: allow exactly this session, this connection
+    const result = await dispatchArchive(client, planned);
+    console.log(`dispatched ${direction} clientSeq=${result.clientSeq} verified=${result.verified}`);
+    if (!result.verified) { console.error("verify timeout: outcome UNKNOWN — do not retry without explicit approval"); process.exitCode = 1; }
+    await planned.tracker.close();
+  } catch (e) {
+    if (e instanceof CanaryError) { console.error(`canary abort: ${e.message}`); process.exitCode = 1; return; }
+    throw e;
+  } finally { await client.shutdown().catch(() => {}); }
 }
 /** Parse --model <id> [--effort <level>] into a ModelSelection. Effort maps
  *  to both thinkingLevel and reasoningEffort (schemas carry both keys;
@@ -637,6 +689,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     return cmdEnrich(tunnelArg, sf, of);
   }
   if (cmd === "prompt") { if (!gateHostCommands()) return; return cmdPrompt(rest); }
+  if (cmd === "archive") { if (!gateHostCommands()) return; return cmdArchive(rest); }
   if (cmd === "send") { if (!gateHostCommands()) return; return cmdSend(rest); }
   if (cmd === "spawn") { if (!gateHostCommands()) return; return cmdSpawn(rest); }
   if (cmd === "spawn-send") { if (!gateHostCommands()) return; return cmdSpawnSend(rest); }
@@ -646,7 +699,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   if (cmd === "read") { if (!gateHostCommands()) return; return cmdRead(rest); }
   if (cmd === "wait") { if (!gateHostCommands()) return; return cmdWait(rest); }
   if (cmd === "health") { if (!gateHostCommands()) return; return cmdHealth(); }
-  console.log("Usage: cli <auth|hosts|health|probe [--tunnel <name|id>]|sync --dry-run [--tunnel <name|id>]|enrich [--tunnel <name|id>]|prompt --tunnel <name|id> --session <uri> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--mode <m>]|send --tunnel <name|id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--expect-title <title>] [--mode <m>] [--dry-run]|spawn --tunnel <name|id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]|spawn-send --tunnel <name|id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--dry-run]|models --tunnel <name|id>|agents --tunnel <name|id> [--session <uri>] [--json]|wait --tunnel <name|id> --session <uri> [--until idle|input-needed|any] [--timeout <secs>]|connect|disconnect|connection>");
+  console.log("Usage: cli <auth|hosts|health|probe [--tunnel <name|id>]|sync --dry-run [--tunnel <name|id>]|enrich [--tunnel <name|id>]|prompt --tunnel <name|id> --session <uri> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--mode <m>]|archive --tunnel <name|id> --session <uri> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>]|send --tunnel <name|id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--expect-title <title>] [--mode <m>] [--dry-run]|spawn --tunnel <name|id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]|spawn-send --tunnel <name|id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--dry-run]|models --tunnel <name|id>|agents --tunnel <name|id> [--session <uri>] [--json]|wait --tunnel <name|id> --session <uri> [--until idle|input-needed|any] [--timeout <secs>]|connect|disconnect|connection>");
   if (cmd) process.exitCode = 1;
 }
 /** True when this module is the process entry (node/tsx src/cli.ts, or a

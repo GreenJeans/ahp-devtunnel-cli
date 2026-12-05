@@ -184,7 +184,7 @@ class ChannelTracker<S> {
   }
 }
 
-async function subscribeTracker<S>(client: AhpClient, uri: string, reduce: Reducer<S>): Promise<ChannelTracker<S> | null> {
+export async function subscribeTracker<S>(client: AhpClient, uri: string, reduce: Reducer<S>): Promise<ChannelTracker<S> | null> {
   const { result, subscription } = await client.subscribe(uri);
   const snap = result.snapshot?.state as S | undefined;
   if (!snap) {

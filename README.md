@@ -34,7 +34,7 @@ Three tiers, enforced in the transport `send` path:
 | Tier | Methods | Gate |
 |---|---|---|
 | READ (default) | `initialize`, `reconnect`, `ping`, `subscribe`, `unsubscribe`, `listSessions`, `fetchTurns`, `resourceRead` | none |
-| WRITE | `dispatchAction` carrying only `chat/turnStarted`, `chat/pendingMessageSet` (queue/steer) or `chat/turnCancelled` (stop-and-send) | flag file + session allowlist + per-connection exact chat URI + canary + sha256 of exact text |
+| WRITE | `dispatchAction` carrying only `chat/turnStarted`, `chat/pendingMessageSet` (queue/steer), `chat/turnCancelled` (stop-and-send) or `session/isArchivedChanged` (archive) | flag file + session allowlist + per-connection exact target URI + canary + sha256 ticket (exact text, or archive direction + session URI) |
 | SPAWN | `createSession`, `createChat` | flag file + exact client-minted URIs + sha256 of spawn spec |
 
 - `send` folds the whole dance into one call: opens the gate files, runs a
@@ -85,6 +85,7 @@ models --tunnel <id>                         # model ids + config schemas
 agents --tunnel <id> [--session <uri>] [--json]  # custom agents on the host
 prompt --tunnel <id> --session <uri> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <t>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send]
 send --tunnel <id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--expect-title <t>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--dry-run]
+archive --tunnel <id> --session <uri> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <t>]
 spawn --tunnel <id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]
 spawn-send --tunnel <id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run]
 connect | disconnect | connection            # kill-switch
@@ -116,6 +117,7 @@ approved by reading the dry-run print, not by the hash.
 | `send` | `--ticket-sha256` | text file UTF-8 string |
 | `spawn` | `--ticket-sha256` | spec file UTF-8 string |
 | `spawn-send` | `--ticket-sha256` | spec file UTF-8 string + `"\n"` + text file UTF-8 string (the spec carries `provider`, `workingDirectories`, and `agent`) |
+| `archive` | `--confirm-sha256` | `"<archive\|unarchive>\n<sessionUri>"` |
 | any of the above | `--attach-sha256` | attachment file UTF-8 string (separate hash, checked on live sends) |
 
 **Not covered by any hash:** `--model`, `--effort`, `--agent` on
@@ -127,6 +129,16 @@ constrained by the `.write-sessions` allowlist (a pre-existing,
 independent check). `send` is not: it adds the `--session` URI to
 `.write-sessions` itself for the duration of the call (and restores
 the file afterward), so the allowlist adds no independent check there.
+
+`archive` sets (or, with `--unarchive`, clears) the archived flag on one
+existing session via `session/isArchivedChanged` on the session channel.
+Same discipline as `prompt`: the session must be in `.write-sessions`,
+live runs need `.write-enabled`, and `--confirm-sha256` must equal
+`sha256("<archive|unarchive>\n<sessionUri>")` — the dry-run prints host,
+session, direction, and that ticket hash and dispatches nothing. The
+canary aborts if the session is already in the target state. After the
+single dispatch the tool reads the `IsArchived` status flag back; a
+verify timeout is reported as outcome unknown and never retried.
 
 `spawn-send` exists because some hosts delete a remote-created session
 with no chat/turn when the creating client disconnects: it does
