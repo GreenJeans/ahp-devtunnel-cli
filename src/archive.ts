@@ -9,7 +9,7 @@
 import type { AhpClient } from "@microsoft/agent-host-protocol/client";
 import { sessionReducer, type SessionState } from "@microsoft/agent-host-protocol";
 import { decodeStatus } from "./map-session.js";
-import { CanaryError, sha256Hex, subscribeTracker } from "./prompt.js";
+import { CanaryError, TitleMismatchError, sha256Hex, subscribeTracker } from "./prompt.js";
 
 export type SessionTracker = NonNullable<Awaited<ReturnType<typeof subscribeTracker<SessionState>>>>;
 
@@ -47,7 +47,7 @@ export async function planArchive(
   const title = state.title ?? "";
   if (args.expectTitle !== undefined && title !== args.expectTitle) {
     await tracker.close();
-    throw new CanaryError(`session title mismatch: expected "${args.expectTitle}", got "${title}"`);
+    throw new TitleMismatchError(`session title mismatch: expected "${args.expectTitle}", got "${title}"`);
   }
   const current = decodeStatus(state.status as unknown as number).isArchived;
   if (current === args.isArchived) {

@@ -212,6 +212,9 @@ export interface PromptPlan {
 export class CanaryError extends Error {
   constructor(message: string) { super(message); this.name = "CanaryError"; }
 }
+/** Canary abort because --expect-title did not match (its own --json error
+ *  code, `title-mismatch`). Still a CanaryError. */
+export class TitleMismatchError extends CanaryError {}
 
 /** Resolve + canary-check the target. Reads only; dispatches nothing.
  *  Throws CanaryError on any mismatch (caller aborts). */
@@ -237,7 +240,7 @@ export async function planPrompt(
   }
   if (args.expectTitle !== undefined && sessionState.title !== args.expectTitle) {
     await sessionTracker.close();
-    throw new CanaryError(`session title mismatch: expected "${args.expectTitle}", got "${sessionState.title ?? "(none)"}"`);
+    throw new TitleMismatchError(`session title mismatch: expected "${args.expectTitle}", got "${sessionState.title ?? "(none)"}"`);
   }
   const chatUri = resolveChatUri(sessionState);
   if (!chatUri) { await sessionTracker.close(); throw new CanaryError(`session ${args.sessionUri} has no chat`); }
