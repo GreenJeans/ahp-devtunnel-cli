@@ -91,8 +91,6 @@ export function classifyError(e: unknown): Classified {
   if (e instanceof GatewayTimeout) return { code: "timeout", message, exitCode: 1 };
   if (e instanceof TitleMismatchError) return { code: "title-mismatch", message: `canary abort: ${message}`, exitCode: 1 };
   if (e instanceof CanaryError) return { code: "host-error", message: `canary abort: ${message}`, exitCode: 1 };
-  const errno = (e as { code?: unknown } | null)?.code;
-  if (typeof errno === "string" && /^E[A-Z]+$/.test(errno) && (e as { path?: unknown }).path !== undefined) return { code: "usage", message, exitCode: 1 };
   return { code: "host-error", message, exitCode: 1 };
 }
 

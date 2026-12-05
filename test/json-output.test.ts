@@ -20,7 +20,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { main } from "../src/cli.js";
 import { sha256Hex } from "../src/prompt.js";
 import { archiveTicketSha } from "../src/archive.js";
-import { ERROR_CODES, emitJson, failJson, resetJsonWriter } from "../src/json-output.js";
+import { ERROR_CODES, classifyError, emitJson, failJson, resetJsonWriter } from "../src/json-output.js";
 import { COMMANDS } from "../src/flags.js";
 
 const HOME = mkdtempSync(join(tmpdir(), "ahp-cli-json-state-"));
@@ -380,6 +380,39 @@ test("errors: not-allowlisted, gate-disabled, sha-mismatch, title-mismatch", asy
 test("errors: host-error (unknown tunnel, missing session snapshot)", async () => {
   assertError(await run(["probe", "--tunnel", "nope", "--json"]), "host-error");
   assertError(await run(["read", ...T, "--session", "ahp-session:/99999999-9999-4999-8999-999999999999", "--json"]), "host-error");
+});
+
+test("errors: usage for bad caller-supplied paths (missing, directory, bad parent, invalid JSON)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ahp-cli-json-paths-"));
+  const missing = join(dir, "missing.md"), badParent = join(dir, "missing-dir", "x");
+  const f = tmpFiles({ "text.md": TEXT, "spec.json": "{}", "bad.json": "{not json", "obj.json": "{}" });
+  const sha = sha256Hex(TEXT);
+  // --text-file: ENOENT, EISDIR, ENOTDIR
+  for (const p of [missing, dir, join(f["text.md"], "x")]) {
+    const v = assertError(await run(["send", ...T, "--session", S1, "--text-file", p, "--ticket-sha256", sha, "--dry-run", "--json"]), "usage");
+    assert.match(v.message as string, /^--text-file /);
+  }
+  // --spec-file
+  assertError(await run(["spawn", ...T, "--spec-file", missing, "--ticket-sha256", sha, "--dry-run", "--json"]), "usage");
+  assertError(await run(["spawn-send", ...T, "--spec-file", dir, "--text-file", f["text.md"], "--ticket-sha256", sha, "--dry-run", "--json"]), "usage");
+  // --attach-file
+  const a = assertError(await run(["send", ...T, "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha, "--attach-file", missing, "--attach-sha256", sha, "--dry-run", "--json"]), "usage");
+  assert.match(a.message as string, /^--attach-file /);
+  // --sessions-file: missing, invalid JSON, not an array
+  assertError(await run(["enrich", ...T, "--sessions-file", missing, "--json"]), "usage");
+  assert.match(assertError(await run(["enrich", ...T, "--sessions-file", f["bad.json"], "--json"]), "usage").message as string, /not valid JSON/);
+  assert.match(assertError(await run(["enrich", ...T, "--sessions-file", f["obj.json"], "--json"]), "usage").message as string, /must be a JSON array/);
+  // --out: bad parent dir, or a directory
+  assert.match(assertError(await run(["read", ...T, "--session", S1, "--out", badParent, "--json"]), "usage").message as string, /^--out /);
+  assertError(await run(["read", ...T, "--session", S1, "--out", dir, "--json"]), "usage");
+  assertError(await run(["enrich", ...T, "--out", badParent, "--json"]), "usage");
+});
+
+test("classifyError: a bare errno+path (state dir, token file) is host-error, not usage", () => {
+  const e = Object.assign(new Error("ENOENT: no such file or directory, open '/state/.tokens.json'"), { code: "ENOENT", path: "/state/.tokens.json" });
+  assert.equal(classifyError(e).code, "host-error");
+  const d = Object.assign(new Error("EISDIR: illegal operation on a directory"), { code: "EISDIR", path: "/state/captures" });
+  assert.equal(classifyError(d).code, "host-error");
 });
 
 test("human mode unchanged on errors: message on stderr, nothing on stdout", async () => {

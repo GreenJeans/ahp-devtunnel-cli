@@ -65,6 +65,22 @@ const argOf = (rest: string[]) => (name: string): string | undefined => (rest.in
 function usageError(humanText: string, reason: string): CliError {
   return new CliError("usage", humanText, { jsonMessage: reason });
 }
+/** Caller-supplied paths (--text-file, --spec-file, --sessions-file,
+ *  --attach-file, --out): a missing file, a directory, or a bad parent path
+ *  is the caller's mistake, so it maps to `usage`. Any other errno (EACCES,
+ *  EIO, …) propagates unchanged and classifies as host-error. */
+const CALLER_PATH_ERRNOS = new Set(["ENOENT", "EISDIR", "ENOTDIR"]);
+function callerPathError(e: unknown, flag: string, path: string): unknown {
+  const errno = (e as { code?: unknown } | null)?.code;
+  if (typeof errno === "string" && CALLER_PATH_ERRNOS.has(errno)) return new CliError("usage", `${flag} ${path}: ${(e as Error).message}`);
+  return e;
+}
+async function readCallerFile(flag: string, path: string): Promise<string> {
+  try { return await readFile(path, "utf8"); } catch (e) { throw callerPathError(e, flag, path); }
+}
+async function writeCallerFile(flag: string, path: string, data: string): Promise<void> {
+  try { await writeFile(path, data); } catch (e) { throw callerPathError(e, flag, path); }
+}
 async function listAllSessions(client: AhpClient): Promise<AhpTypes.SessionSummary[]> {
   const items: AhpTypes.SessionSummary[] = []; let cursor: string | undefined;
   do {
@@ -137,8 +153,11 @@ async function cmdEnrich(rest: string[], out: Output): Promise<void> {
   const targets = sel ? [pick(list, sel)] : list.filter(isOnline);
   let onlyExternalKeys: Set<string> | undefined;
   if (sessionsFile) {
-    const rows = JSON.parse(await readFile(sessionsFile, "utf8")) as { externalKey?: string }[];
-    onlyExternalKeys = new Set(rows.map((r) => r.externalKey).filter((k): k is string => !!k));
+    const sessionsText = await readCallerFile("--sessions-file", sessionsFile);
+    let rows: unknown;
+    try { rows = JSON.parse(sessionsText); } catch { throw new CliError("usage", `sessions file is not valid JSON: ${sessionsFile}`); }
+    if (!Array.isArray(rows)) throw new CliError("usage", `sessions file must be a JSON array: ${sessionsFile}`);
+    onlyExternalKeys = new Set((rows as ({ externalKey?: unknown } | null)[]).map((r) => r?.externalKey).filter((k): k is string => typeof k === "string" && !!k));
     if (!onlyExternalKeys.size) throw usageError(`no externalKeys in ${sessionsFile}`, `no externalKeys in ${sessionsFile}`);
     out.line(`targeted enrich: ${onlyExternalKeys.size} sessions from ${sessionsFile}`);
   }
@@ -162,7 +181,9 @@ async function cmdEnrich(rest: string[], out: Output): Promise<void> {
   const dir = join(stateDir(), "captures");
   await mkdir(dir, { recursive: true });
   const outPath = outFile ?? join(dir, "enrichment.json");
-  await writeFile(outPath, JSON.stringify(record, null, 2) + "\n");
+  const enrichJson = JSON.stringify(record, null, 2) + "\n";
+  if (outFile) await writeCallerFile("--out", outFile, enrichJson); // caller path: bad path = usage
+  else await writeFile(outPath, enrichJson); // state dir: errors stay host-error
   out.line(`${outPath}: ${Object.keys(record).length} sessions total`);
   out.result({ ...(sessionsFile ? { targeted: { sessionsFile, sessions: onlyExternalKeys?.size ?? 0 } } : {}), hosts, out: outPath, total: Object.keys(record).length });
 }
@@ -186,7 +207,7 @@ async function cmdRead(rest: string[], out: Output): Promise<void> {
     const shown = lastN !== undefined && lastN > 0 ? read.turns.slice(-lastN) : read.turns;
     const summary = { session: read.sessionUri, title: read.title, chat: read.chatUri, totalTurns: read.turns.length, renderedTurns: shown.length };
     if (outFile) {
-      await writeFile(outFile, rendered);
+      await writeCallerFile("--out", outFile, rendered);
       out.line(`${outFile}: ${read.turns.length} turns total, ${lastN ?? read.turns.length} rendered`);
       out.result({ ...summary, out: outFile });
     } else if (out.json) {
@@ -222,7 +243,7 @@ async function loadAttachment(rest: string[], live: boolean): Promise<{ attachme
   const attachFile = arg("--attach-file"), attachShaArg = arg("--attach-sha256");
   if ((attachFile === undefined) !== (attachShaArg === undefined)) throw new CliError("usage", "--attach-file and --attach-sha256 must be given together");
   if (!attachFile || !attachShaArg) return undefined;
-  const attachText = await readFile(attachFile, "utf8");
+  const attachText = await readCallerFile("--attach-file", attachFile);
   const attachSha = sha256Hex(attachText);
   if (live && attachShaArg !== attachSha) throw new CliError("sha-mismatch", `attachment sha256 mismatch: ticket ${attachShaArg} vs file ${attachSha} — aborting, nothing sent`);
   return { attachment: buildSimpleAttachment(basename(attachFile), attachText), attachSha };
@@ -247,7 +268,7 @@ async function cmdPrompt(rest: string[], out: Output): Promise<void> {
   const { gate, sessionUris } = loadWriteGate(connectorDir);
   if (!sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
   if (!dryRun && !gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
-  const text = await readFile(textFile, "utf8");
+  const text = await readCallerFile("--text-file", textFile);
   const textSha = sha256Hex(text);
   if (!dryRun && confirmSha !== textSha) throw new CliError("sha-mismatch", `sha256 mismatch: ticket ${confirmSha} vs file ${textSha} — aborting, nothing sent`);
   const loaded = await loadAttachment(rest, !dryRun);
@@ -431,7 +452,7 @@ async function cmdSend(rest: string[], out: Output): Promise<void> {
   }
   const mode = parseModeArg(rest);
   if (mode instanceof Error) throw new CliError("usage", `${mode.message} — aborting, nothing sent, no gate files touched`);
-  const text = await readFile(textFile, "utf8");
+  const text = await readCallerFile("--text-file", textFile);
   const textSha = sha256Hex(text);
   if (ticketSha !== textSha) throw new CliError("sha-mismatch", `sha256 mismatch: ticket ${ticketSha} vs file ${textSha} — aborting, nothing sent, no gate files touched`);
   const loaded = await loadAttachment(rest, !dryRun);
@@ -454,7 +475,7 @@ async function cmdSpawn(rest: string[], out: Output): Promise<void> {
   if (!tunnelSel || !specFile || !ticketSha) {
     throw usageError(`Usage: ${COMMANDS["spawn"].usage}`, "spawn requires --tunnel, --spec-file and --ticket-sha256");
   }
-  const specText = await readFile(specFile, "utf8");
+  const specText = await readCallerFile("--spec-file", specFile);
   const specSha = sha256Hex(specText);
   if (ticketSha !== specSha) throw new CliError("sha-mismatch", `sha256 mismatch: ticket ${ticketSha} vs spec ${specSha} — aborting, nothing created, no gate files touched`);
   let spec: { provider?: string; workingDirectories?: string[] };
@@ -492,8 +513,8 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
   if (!tunnelSel || !specFile || !textFile || !ticketSha) {
     throw usageError(`Usage: ${COMMANDS["spawn-send"].usage}`, "spawn-send requires --tunnel, --spec-file, --text-file and --ticket-sha256");
   }
-  const specText = await readFile(specFile, "utf8");
-  const text = await readFile(textFile, "utf8");
+  const specText = await readCallerFile("--spec-file", specFile);
+  const text = await readCallerFile("--text-file", textFile);
   const loaded = await loadAttachment(rest, !dryRun);
   const combinedSha = sha256Hex(`${specText}\n${text}`);
   if (ticketSha !== combinedSha) throw new CliError("sha-mismatch", `sha256 mismatch: ticket ${ticketSha} vs spec+text ${combinedSha} — aborting, nothing created, no gate files touched`);
