@@ -1,6 +1,6 @@
 import { test } from "node:test"; import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"; import { tmpdir } from "node:os"; import { join } from "node:path";
-import { GateFilesError, withWriteGateFiles } from "../src/gate-files.js";
+import { GateFilesError, withSendGate, withSpawnGate, withWriteFlag, withWriteGateFiles } from "../src/gate-files.js";
 import { loadWriteGate } from "../src/capability.js";
 
 const SESSION_URI = "ahp-session:/3702c2a9-1071-4730-b12e-249236646373";
@@ -37,4 +37,122 @@ test("gate files: refuses to stomp an existing .write-enabled", async () => {
   writeFileSync(join(dir, ".write-enabled"), "");
   await assert.rejects(withWriteGateFiles(dir, SESSION_URI, async () => "never"), GateFilesError);
   assert.equal(existsSync(join(dir, ".write-enabled")), true, "pre-existing flag untouched");
+});
+
+// Gate lifecycle: signal-triggered restore, and dry-run opens no gates.
+const listenerCounts = () => [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
+
+for (const [sig, code] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
+  test(`gate files: ${sig} restores byte-for-byte, then exits ${code}`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ahp-send-"));
+    const prior = `# keep me\r\n${OTHER_URI}`; // no trailing newline, CRLF: exact bytes must survive
+    writeFileSync(join(dir, ".write-sessions"), prior);
+    const before = listenerCounts();
+    const exits: number[] = [];
+    await withWriteGateFiles(dir, SESSION_URI, async () => {
+      assert.equal(existsSync(join(dir, ".write-enabled")), true);
+      assert.notEqual(readFileSync(join(dir, ".write-sessions"), "utf8"), prior);
+      process.emit(sig, sig);
+      assert.deepEqual(exits, [code]);
+      assert.equal(existsSync(join(dir, ".write-enabled")), false);
+      assert.equal(readFileSync(join(dir, ".write-sessions"), "utf8"), prior);
+    }, { exit: (c) => exits.push(c) });
+    assert.deepEqual(exits, [code], "finally does not restore/exit twice");
+    assert.equal(readFileSync(join(dir, ".write-sessions"), "utf8"), prior);
+    assert.deepEqual(listenerCounts(), before, "signal handlers removed");
+  });
+}
+
+test("gate files: signal with no prior sessions file removes the created one", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ahp-send-"));
+  const exits: number[] = [];
+  await withWriteGateFiles(dir, SESSION_URI, async () => {
+    process.emit("SIGTERM", "SIGTERM");
+    assert.equal(existsSync(join(dir, ".write-enabled")), false);
+    assert.equal(existsSync(join(dir, ".write-sessions")), false);
+  }, { exit: (c) => exits.push(c) });
+  assert.deepEqual(exits, [143]);
+});
+
+test("write flag: SIGINT removes .write-enabled, exits 130, handlers removed", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ahp-spawn-"));
+  const before = listenerCounts();
+  const exits: number[] = [];
+  await withWriteFlag(dir, async () => {
+    assert.equal(existsSync(join(dir, ".write-enabled")), true);
+    process.emit("SIGINT", "SIGINT");
+    assert.equal(existsSync(join(dir, ".write-enabled")), false);
+  }, { exit: (c) => exits.push(c) });
+  assert.deepEqual(exits, [130]);
+  assert.deepEqual(listenerCounts(), before);
+});
+
+test("dry-run: send gate creates no gate files and passes no writeGate", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ahp-send-"));
+  const before = listenerCounts();
+  const gate = await withSendGate(dir, SESSION_URI, true, async (g) => {
+    assert.equal(existsSync(join(dir, ".write-enabled")), false);
+    assert.equal(existsSync(join(dir, ".write-sessions")), false);
+    assert.deepEqual(listenerCounts(), before, "no signal handlers in dry-run");
+    return g;
+  });
+  assert.equal(gate, undefined);
+  assert.equal(existsSync(join(dir, ".write-enabled")), false);
+  assert.equal(existsSync(join(dir, ".write-sessions")), false);
+});
+
+test("dry-run: send gate leaves a pre-existing .write-sessions untouched", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ahp-send-"));
+  writeFileSync(join(dir, ".write-sessions"), `${OTHER_URI}\n`);
+  await withSendGate(dir, SESSION_URI, true, async () => {
+    assert.equal(readFileSync(join(dir, ".write-sessions"), "utf8"), `${OTHER_URI}\n`);
+  });
+  assert.equal(readFileSync(join(dir, ".write-sessions"), "utf8"), `${OTHER_URI}\n`);
+});
+
+test("dry-run: spawn gate creates no flag file and passes no writeGate", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ahp-spawn-"));
+  const gate = await withSpawnGate(dir, [SESSION_URI], true, async (g) => {
+    assert.equal(existsSync(join(dir, ".write-enabled")), false);
+    return g;
+  });
+  assert.equal(gate, undefined);
+  assert.equal(existsSync(join(dir, ".write-enabled")), false);
+});
+
+test("non-dry-run: send/spawn gates open during fn with an enabled gate, closed after", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ahp-gate-"));
+  const sendGate = await withSendGate(dir, SESSION_URI, false, async (g) => {
+    assert.equal(existsSync(join(dir, ".write-enabled")), true);
+    return g;
+  });
+  assert.equal(sendGate?.enabled, true);
+  const spawnGate = await withSpawnGate(dir, [SESSION_URI], false, async (g) => {
+    assert.equal(existsSync(join(dir, ".write-enabled")), true);
+    return g;
+  });
+  assert.equal(spawnGate?.enabled, true);
+  assert.ok(spawnGate?.channels.has(SESSION_URI));
+  assert.equal(existsSync(join(dir, ".write-enabled")), false);
+  assert.equal(existsSync(join(dir, ".write-sessions")), false);
+});
+
+test("gate files: invalid-UTF-8 .write-sessions restored byte-for-byte (normal + signal)", async () => {
+  const prior = Buffer.concat([Buffer.from(`# keep\n${OTHER_URI}\n`), Buffer.from([0xff, 0xfe, 0xc3, 0x28, 0x80])]); // no trailing newline
+  for (const viaSignal of [false, true]) {
+    const dir = mkdtempSync(join(tmpdir(), "ahp-send-"));
+    writeFileSync(join(dir, ".write-sessions"), prior);
+    const exits: number[] = [];
+    await withWriteGateFiles(dir, SESSION_URI, async () => {
+      const during = readFileSync(join(dir, ".write-sessions"));
+      assert.ok(during.subarray(0, prior.length).equals(prior), "prior bytes preserved while appended");
+      assert.ok(loadWriteGate(dir).sessionUris.has(SESSION_URI));
+      if (viaSignal) {
+        process.emit("SIGTERM", "SIGTERM");
+        assert.ok(readFileSync(join(dir, ".write-sessions")).equals(prior));
+      }
+    }, { exit: (c) => exits.push(c) });
+    assert.ok(readFileSync(join(dir, ".write-sessions")).equals(prior), `byte-exact restore (viaSignal=${viaSignal})`);
+    assert.deepEqual(exits, viaSignal ? [143] : []);
+  }
 });

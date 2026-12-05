@@ -16,7 +16,7 @@ import { assertConnected, isDisconnected, setConnected, setDisconnected } from "
 import { loadWriteGate, type WriteGate } from "./capability.js";
 import { buildSimpleAttachment, CanaryError, dispatchPrompt, listCustomAgents, planPrompt, sha256Hex, type ModelSelection, type SimpleAttachment } from "./prompt.js";
 import { fetchSessionTurns, formatTurns } from "./read.js";
-import { withWriteFlag, withWriteGateFiles } from "./gate-files.js";
+import { withSendGate, withSpawnGate } from "./gate-files.js";
 import { waitForSessionStatus, type WaitTarget } from "./wait.js";
 import { collectFanout, formatFanout } from "./fanout.js";
 import { formatProbeLine } from "./probe.js";
@@ -232,7 +232,7 @@ function loadAgentArg(rest: string[]): string | undefined {
 /** Shared network half of prompt/send: connect, canary (planPrompt), then
  *  dry-run print or gated dispatch + verify. Gate files are the caller's
  *  job (cmdPrompt: pre-existing files; cmdSend: withWriteGateFiles). */
-async function runPromptFlow(opts: { tunnelSel: string; sessionUri: string; text: string; textSha: string; expectTitle?: string; dryRun: boolean; gate: WriteGate; attachments?: SimpleAttachment[]; attachSha?: string; model?: ModelSelection; agent?: string }): Promise<void> {
+async function runPromptFlow(opts: { tunnelSel: string; sessionUri: string; text: string; textSha: string; expectTitle?: string; dryRun: boolean; gate?: WriteGate; attachments?: SimpleAttachment[]; attachSha?: string; model?: ModelSelection; agent?: string }): Promise<void> {
   const { tunnelSel, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments, attachSha, model, agent } = opts;
   const token = await access();
   const list = await tunnels.listAgentHostTunnels(token);
@@ -255,6 +255,7 @@ async function runPromptFlow(opts: { tunnelSel: string; sessionUri: string; text
       await planned.chatTracker.close(); await planned.sessionTracker.close();
       return;
     }
+    if (!gate) throw new Error("internal: dispatch requested without a write gate");
     gate.channels.add(planned.plan.chatUri); // canary passed: allow exactly this chat, this connection
     const result = await dispatchPrompt(client, planned);
     console.log(`dispatched turnId=${result.turnId} clientSeq=${result.clientSeq} verified=${result.verified}`);
@@ -268,7 +269,8 @@ async function runPromptFlow(opts: { tunnelSel: string; sessionUri: string; text
 /** One-call ticketed send: gate files up → canary → hash check → dispatch →
  *  verify → gates off (always, via withWriteGateFiles finally). The ticket
  *  hash comes from the approved text; this command removes mechanics,
- *  not approval. --dry-run stops after the canary envelope. */
+ *  not approval. --dry-run stops after the canary envelope and never opens
+ *  gate files or a writeGate. */
 async function cmdSend(rest: string[]): Promise<void> {
   const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
   const tunnelSel = arg("--tunnel"), sessionUri = arg("--session"), textFile = arg("--text-file");
@@ -284,11 +286,10 @@ async function cmdSend(rest: string[]): Promise<void> {
   let loaded: Awaited<ReturnType<typeof loadAttachment>>;
   try { loaded = await loadAttachment(rest, !dryRun); } catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exitCode = 1; return; }
   const connectorDir = join(dirname(fileURLToPath(import.meta.url)), "..");
-  await withWriteGateFiles(connectorDir, sessionUri, async () => {
-    const { gate } = loadWriteGate(connectorDir);
+  await withSendGate(connectorDir, sessionUri, dryRun, async (gate) => {
     await runPromptFlow({ tunnelSel, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest) });
   });
-  console.log("gates off (.write-enabled removed, .write-sessions restored)");
+  if (!dryRun) console.log("gates off (.write-enabled removed, .write-sessions restored)");
 }
 /** Create one session from a ticketed spec file. Spec JSON:
  *  {provider?, workingDirectories?: string[]}. Ticket = sha256 of the spec
@@ -310,27 +311,27 @@ async function cmdSpawn(rest: string[]): Promise<void> {
   try { spec = JSON.parse(specText) as typeof spec; } catch { console.error(`spec file is not valid JSON: ${specFile}`); process.exitCode = 1; return; }
   const sessionUri = `ahp-session:/${randomUUID()}`;
   const connectorDir = join(dirname(fileURLToPath(import.meta.url)), "..");
-  await withWriteFlag(connectorDir, async () => {
+  await withSpawnGate(connectorDir, [sessionUri], dryRun, async (gate) => {
     const token = await access();
     const list = await tunnels.listAgentHostTunnels(token);
     const tunnel = pick(list, tunnelSel);
     if (!isOnline(tunnel)) { console.error(`tunnel offline: ${tunnel.name}`); process.exitCode = 1; return; }
     const target = await tunnels.resolveConnectTarget(token, tunnel);
-    const { transport } = await openTunnelTransport(target, { writeGate: { enabled: true, channels: new Set([sessionUri]) } });
+    const { transport } = await openTunnelTransport(target, { writeGate: gate });
     const client = new AhpClient(transport);
     try {
       client.connect();
       await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
       const params = { channel: sessionUri, ...(spec.provider ? { provider: spec.provider } : {}), ...(spec.workingDirectories?.length ? { workingDirectories: spec.workingDirectories } : {}) };
       console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(params)} specSha256=${specSha}`);
-      if (dryRun) { console.log("dry-run: nothing created"); return; }
+      if (dryRun || !gate) { console.log("dry-run: nothing created"); return; }
       await client.request("createSession", params as never);
       const { result } = await client.subscribe(sessionUri);
       const state = (result as { snapshot: { state: { status?: number; provider?: string } } }).snapshot.state;
       console.log(`created session=${sessionUri} provider=${state.provider ?? "?"} status=${state.status ?? "?"}`);
     } finally { await client.shutdown().catch(() => {}); }
   });
-  console.log("gates off (.write-enabled removed)");
+  if (!dryRun) console.log("gates off (.write-enabled removed)");
 }
 /** One-connection spawn + first turn (2026-12-03, mesh-room finding: the VS
  *  Code host deletes remote-created sessions with no chat/turn when the
@@ -359,13 +360,12 @@ async function cmdSpawnSend(rest: string[]): Promise<void> {
   const sessionUri = `ahp-session:/${randomUUID()}`;
   const chatUri = `ahp-chat:/${randomUUID()}`;
   const connectorDir = join(dirname(fileURLToPath(import.meta.url)), "..");
-  await withWriteFlag(connectorDir, async () => {
+  await withSpawnGate(connectorDir, [sessionUri, chatUri], dryRun, async (gate) => {
     const token = await access();
     const list = await tunnels.listAgentHostTunnels(token);
     const tunnel = pick(list, tunnelSel);
     if (!isOnline(tunnel)) { console.error(`tunnel offline: ${tunnel.name}`); process.exitCode = 1; return; }
     const target = await tunnels.resolveConnectTarget(token, tunnel);
-    const gate: WriteGate = { enabled: true, channels: new Set([sessionUri, chatUri]) };
     const { transport } = await openTunnelTransport(target, { writeGate: gate });
     const client = new AhpClient(transport);
     try {
@@ -373,7 +373,7 @@ async function cmdSpawnSend(rest: string[]): Promise<void> {
       await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
       const createParams = { channel: sessionUri, ...(spec.provider ? { provider: spec.provider } : {}), ...(spec.workingDirectories?.length ? { workingDirectories: spec.workingDirectories } : {}) };
       console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(createParams)} then send textSha256=${sha256Hex(text)} chars=${text.length}${spec.agent ? ` agent=${spec.agent}` : ""}`);
-      if (dryRun) { console.log("dry-run: nothing created, nothing sent"); return; }
+      if (dryRun || !gate) { console.log("dry-run: nothing created, nothing sent"); return; }
       await client.request("createSession", createParams as never);
       const { result } = await client.subscribe(sessionUri);
       const state = (result as { snapshot: { state: SessionState } }).snapshot.state;
@@ -407,7 +407,7 @@ async function cmdSpawnSend(rest: string[]): Promise<void> {
       await planned.chatTracker.close(); await planned.sessionTracker.close();
     } finally { await client.shutdown().catch(() => {}); }
   });
-  console.log("gates off (.write-enabled removed)");
+  if (!dryRun) console.log("gates off (.write-enabled removed)");
 }
 /** List agents + models + per-model config schemas from root state (read-only).
  *  Model/effort selection is per-message (Message.model = ModelSelection
