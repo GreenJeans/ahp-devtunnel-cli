@@ -111,6 +111,7 @@ into the new directory (or set `AHP_DEVTUNNEL_HOME`) to silence it.
 
 ```
 auth | hosts | health | probe [--tunnel <name|id>]
+                                             # --json on every data/write command: see "JSON output"
 sync --dry-run [--tunnel <name|id>]          # mapped session JSON (no writes)
 enrich [--tunnel <name|id>]                  # per-session digests -> JSON file
 read --tunnel <id> --session <uri> [--turns <n>] [--out <path>]
@@ -139,6 +140,69 @@ I/O: a value flag with no value (e.g. a trailing `--model`), an unknown
 or unsupported flag (e.g. `--agent` on `spawn-send`), a repeated flag, a
 stray argument, or `--effort` without `--model` exits nonzero with the
 command's usage line. Nothing is silently dropped or defaulted.
+
+## JSON output (`--json`)
+
+`hosts`, `health`, `probe`, `sync`, `enrich`, `read`, `fanout`, `models`,
+`agents`, `wait`, `prompt`, `send`, `archive`, `spawn`, and `spawn-send`
+accept `--json`. The contract:
+
+- **stdout is exactly one JSON value** (always an object), parseable by
+  `jq`. Every human line the command would have printed goes to
+  **stderr** instead (including `sync --dry-run`'s probe line, the
+  dry-run envelope's `dry-run: nothing dispatched`, `--out`'s wrote-line
+  and the write commands' `gates off` line — the last is folded into the
+  result as `gatesOff: true`).
+- **Without `--json`, output is byte-identical** to earlier releases.
+- **Errors** exit nonzero and print `{ "error": "<code>", "message":
+  "..." }` on stdout (plus any facts the caller needs, e.g. `dispatched`,
+  `clientSeq`, `gatesOff`). Usage text stays on stderr, never stdout. This
+  includes early errors (flag validation, the kill-switch) and passing
+  `--json` to a command that doesn't support it. `--help`/`--version`
+  with `--json` print `{ "usage" }` / `{ "version" }`.
+
+Error codes (fixed set):
+
+| code | meaning |
+|---|---|
+| `usage` | bad/missing/unknown flag, unknown command, unreadable input file, invalid spec JSON |
+| `disconnected` | the kill-switch is off (`.disconnected` present) |
+| `gate-disabled` | `.write-enabled` absent, a stale `.write-enabled` blocks opening the gate, or the transport refused a frame |
+| `not-allowlisted` | session not in `.write-sessions` |
+| `sha-mismatch` | ticket / confirm / attachment hash does not match |
+| `title-mismatch` | `--expect-title` canary failed |
+| `host-error` | Dev Tunnels / auth / host failure, tunnel offline or unknown, any other canary abort (busy chat, unknown agent, already archived, no snapshot) |
+| `timeout` | verify timeout (outcome UNKNOWN — never retry), stop-and-send cancel did not clear, `wait` timeout (exit 2), `spawn-send` settle timeout (exit 2), gateway timeout |
+
+Schemas (`?` = present only when applicable; `T|null` = may be null):
+
+| command | result object |
+|---|---|
+| `hosts` | `{ tunnels: [{ name: string, tunnelId: string, clusterId: string, online: boolean, protocolVersion: number, hostConnectionCount: number, ports: number[] }] }` |
+| `health` | `{ hosts: [{ host, tunnelId, protocolVersion: number, state: "online"\|"offline"\|"probe-failed", ahpProtocolVersion?: string\|null, sessionCount?: number, breakdown?: Breakdown, error?: string }], rigs: [{ url, ok: boolean, protocolVersion?: string\|null, agents?: number\|null, error?: string }], rigsConfigured: boolean }` |
+| `probe` | `{ host: string, tunnelId: string, protocolVersion: string\|null, sessionCount: number, breakdown: Breakdown, archived: number }` |
+| `sync --dry-run` | probe fields + `{ dryRun: true, sessions: [{ externalKey: string, isArchived: boolean, sessionRecord: object }] }` (`sessions` = the array human mode prints) |
+| `enrich` | `{ targeted?: { sessionsFile: string, sessions: number }, hosts: [{ host, tunnelId, online: boolean, enriched?, openQuestions?, withPrLinks?, withUnaddressed?, failed?: number }], out: string, total: number }` — the digests themselves still go to the `--out` file |
+| `read` | `{ session: string, title: string\|null, chat: string\|null, totalTurns: number, renderedTurns: number, turns: [{ userText: string, agentText: string, openInputText: string\|null }] }`; with `--out`, `turns` is replaced by `out: string` (the file gets the rendered text) |
+| `fanout` | `{ anchor: { uri, title, status }, children: [{ uri, title, status: string, archived: boolean, initiator: string\|null, branch: string\|null, prs: [{ ref: string, statedState: string\|null }], reachable: boolean }] }` (unchanged from before) |
+| `models` | `{ host, tunnelId, agents: [{ provider: string, displayName: string, models: [{ id: string, name: string, configSchema?: object }] }] }` |
+| `agents` | `{ host, tunnelId, session: string, agents: [{ id, name, uri: string, description?: string, model?: string, enabled: boolean }] }` (unchanged from before) |
+| `wait` | `{ session, until: "idle"\|"input-needed"\|"any", reached: boolean, status: string, title: string, waitedMs: number }`; on timeout the same fields ride on a `timeout` error (exit 2) |
+| `prompt` / `send` | `{ dryRun: boolean, host, tunnelId, session, chat: string, textSha256: string, chars: number, mode: "immediate"\|"queue"\|"steer"\|"stop-and-send", pendingId?: string, cancelsTurn?: string, model: { id: string, effort?: string }\|null, agent?: { name, uri, modelPin? }, attachSha256?: string, attachChars?: number }` + dry-run: `envelope: { channel, mode, pendingId?, cancelsTurn?, preAction?, action }` (the exact object human mode prints) · live: `dispatched: { mode, sent: boolean, turnId?\|pendingId?: string, clientSeq?: number, verified?: boolean, cancelledTurnId?: string, cancelCleared?: boolean }` · `send` live: `gatesOff: true` |
+| `archive` | `{ dryRun: boolean, host, tunnelId, session, title: string, direction: "archive"\|"unarchive", ticketSha256: string }` + dry-run: `envelope: { channel, action }` · live: `dispatched: { direction, clientSeq: number, verified: boolean }` |
+| `spawn` | `{ dryRun: boolean, host, tunnelId, create: { channel, provider?, workingDirectories? }, specSha256: string }` + live: `created: { session: string, provider: string\|null, status: number\|null }, gatesOff: true` |
+| `spawn-send` | `{ dryRun: boolean, host, tunnelId, create, textSha256: string, chars: number, model: {id, effort?}\|null, agent: string\|null, attachSha256?: string }` + live: `createdChat?: string, session, chat, turnId: string, verified: boolean, settled: { status: string, timedOut: boolean }, gatesOff: true` |
+
+`Breakdown` = `{ idle, in_progress, input_needed, error, unknown: number }`.
+Field names match the human output's keys (`textSha256`, `ticketSha256`,
+`specSha256`, `mode`, `pendingId`, `cancelsTurn`). `--json` changes only
+the output format: tickets, flag + allowlist gates and gates-off-after-
+every-call are unchanged, and nothing is ever retried.
+
+```sh
+ahp-devtunnel-cli probe --json | jq .breakdown.input_needed
+ahp-devtunnel-cli send ... --dry-run --json | jq -r .textSha256
+```
 
 ### What the ticket hash covers
 
@@ -260,7 +324,11 @@ vectors, device-auth branches and Dev Tunnels REST against local mock
 servers, status-mask decoding, capability refusal, gate-file restore (incl. SIGINT/SIGTERM and
 dry-run opening no gates),
 and end-to-end mocks (local `ws` server serving gateway + canned AHP
-frames through the real client).
+frames through the real client). `test/json-output.test.ts` runs every
+`--json` command through `main()` against a fake host (stubbed Dev
+Tunnels REST + local AHP server) and asserts stdout is exactly one JSON
+value, human text is on stderr, and error paths return `{error, message}`
+with a nonzero exit.
 
 ## Notes
 

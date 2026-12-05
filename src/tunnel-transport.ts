@@ -103,7 +103,11 @@ export async function openTunnelTransport(target: ConnectTarget, opts: OpenOptio
   } catch (e) { try { ws.close(); } catch { /* noop */ } throw e; }
 }
 function withTimeout<T>(p: Promise<T>, ms: number, step: string): Promise<T> {
-  return Promise.race([p, new Promise<T>((_, rej) => setTimeout(() => rej(new GatewayTimeout(step)), ms))]);
+  // Clear the timer once p settles: a dangling 30s timer kept the process
+  // (and every one-shot CLI run) alive long after the command finished.
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([p, new Promise<T>((_, rej) => { timer = setTimeout(() => rej(new GatewayTimeout(step)), ms); })])
+    .finally(() => clearTimeout(timer));
 }
 /** HostTransportFactory: getTarget is called fresh on every (re)connect attempt so connect tokens never go stale. */
 export function createTunnelTransportFactory(getTarget: (hostId: string) => Promise<ConnectTarget>, opts: OpenOptions = {}): HostTransportFactory {

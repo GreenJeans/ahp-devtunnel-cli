@@ -19,36 +19,36 @@ const MODEL = ["--model", "--effort"] as const;
 
 export const COMMANDS: Record<string, CommandFlags> = {
   auth: { values: [], bools: [], usage: "ahp-devtunnel-cli auth" },
-  hosts: { values: [], bools: [], usage: "ahp-devtunnel-cli hosts" },
-  health: { values: [], bools: [], usage: "ahp-devtunnel-cli health" },
+  hosts: { values: [], bools: ["--json"], usage: "ahp-devtunnel-cli hosts [--json]" },
+  health: { values: [], bools: ["--json"], usage: "ahp-devtunnel-cli health [--json]" },
   connect: { values: [], bools: [], usage: "ahp-devtunnel-cli connect" },
   disconnect: { values: [], bools: [], usage: "ahp-devtunnel-cli disconnect" },
   connection: { values: [], bools: [], usage: "ahp-devtunnel-cli connection" },
-  probe: { values: [T], bools: [], usage: "ahp-devtunnel-cli probe [--tunnel <name|id>]" },
-  sync: { values: [T], bools: ["--dry-run"], usage: "ahp-devtunnel-cli sync --dry-run [--tunnel <name|id>]" },
-  enrich: { values: [T, "--sessions-file", "--out"], bools: [], usage: "ahp-devtunnel-cli enrich [--tunnel <name|id>] [--sessions-file <path>] [--out <path>]" },
-  read: { values: [T, "--session", "--turns", "--out"], bools: [], usage: "ahp-devtunnel-cli read --tunnel <name|id> --session <ahp-session:/…> [--turns <n>] [--out <path>]" },
+  probe: { values: [T], bools: ["--json"], usage: "ahp-devtunnel-cli probe [--tunnel <name|id>] [--json]" },
+  sync: { values: [T], bools: ["--dry-run", "--json"], usage: "ahp-devtunnel-cli sync --dry-run [--tunnel <name|id>] [--json]" },
+  enrich: { values: [T, "--sessions-file", "--out"], bools: ["--json"], usage: "ahp-devtunnel-cli enrich [--tunnel <name|id>] [--sessions-file <path>] [--out <path>] [--json]" },
+  read: { values: [T, "--session", "--turns", "--out"], bools: ["--json"], usage: "ahp-devtunnel-cli read --tunnel <name|id> --session <ahp-session:/…> [--turns <n>] [--out <path>] [--json]" },
   fanout: { values: [T, "--anchor"], bools: ["--json"], usage: "ahp-devtunnel-cli fanout --tunnel <name|id> --anchor <ahp-session:/…> [--json]" },
-  models: { values: [T], bools: [], usage: "ahp-devtunnel-cli models --tunnel <name|id>" },
+  models: { values: [T], bools: ["--json"], usage: "ahp-devtunnel-cli models --tunnel <name|id> [--json]" },
   agents: { values: [T, "--session"], bools: ["--json"], usage: "ahp-devtunnel-cli agents --tunnel <name|id> [--session <uri>] [--json]" },
-  wait: { values: [T, "--session", "--until", "--timeout"], bools: [], usage: "ahp-devtunnel-cli wait --tunnel <name|id> --session <ahp-session:/…> [--until idle|input-needed|any] [--timeout <secs>]" },
+  wait: { values: [T, "--session", "--until", "--timeout"], bools: ["--json"], usage: "ahp-devtunnel-cli wait --tunnel <name|id> --session <ahp-session:/…> [--until idle|input-needed|any] [--timeout <secs>] [--json]" },
   prompt: {
-    values: [T, "--session", "--text-file", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run"],
-    usage: "ahp-devtunnel-cli prompt --tunnel <name|id> --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send]",
+    values: [T, "--session", "--text-file", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run", "--json"],
+    usage: "ahp-devtunnel-cli prompt --tunnel <name|id> --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--json]",
   },
   send: {
-    values: [T, "--session", "--text-file", "--ticket-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run"],
-    usage: "ahp-devtunnel-cli send --tunnel <name|id> --session <ahp-session:/…> --text-file <path> --ticket-sha256 <hex> [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--dry-run]",
+    values: [T, "--session", "--text-file", "--ticket-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run", "--json"],
+    usage: "ahp-devtunnel-cli send --tunnel <name|id> --session <ahp-session:/…> --text-file <path> --ticket-sha256 <hex> [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--dry-run] [--json]",
   },
   archive: {
-    values: [T, "--session", "--confirm-sha256", "--expect-title"], bools: ["--dry-run", "--unarchive"],
-    usage: "ahp-devtunnel-cli archive --tunnel <name|id> --session <ahp-session:/…> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>]",
+    values: [T, "--session", "--confirm-sha256", "--expect-title"], bools: ["--dry-run", "--unarchive", "--json"],
+    usage: "ahp-devtunnel-cli archive --tunnel <name|id> --session <ahp-session:/…> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--json]",
   },
-  spawn: { values: [T, "--spec-file", "--ticket-sha256"], bools: ["--dry-run"], usage: "ahp-devtunnel-cli spawn --tunnel <name|id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]" },
+  spawn: { values: [T, "--spec-file", "--ticket-sha256"], bools: ["--dry-run", "--json"], usage: "ahp-devtunnel-cli spawn --tunnel <name|id> --spec-file <path> --ticket-sha256 <hex> [--dry-run] [--json]" },
   "spawn-send": {
     // No --agent: spawn-send takes the agent from the spec JSON so the ticket hash covers it.
-    values: [T, "--spec-file", "--text-file", "--ticket-sha256", "--timeout-ms", ...ATTACH, ...MODEL], bools: ["--dry-run"],
-    usage: "ahp-devtunnel-cli spawn-send --tunnel <name|id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run]  (agent: set \"agent\" in the spec JSON)",
+    values: [T, "--spec-file", "--text-file", "--ticket-sha256", "--timeout-ms", ...ATTACH, ...MODEL], bools: ["--dry-run", "--json"],
+    usage: "ahp-devtunnel-cli spawn-send --tunnel <name|id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run] [--json]  (agent: set \"agent\" in the spec JSON)",
   },
 };
 

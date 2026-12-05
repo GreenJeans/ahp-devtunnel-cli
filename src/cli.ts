@@ -25,6 +25,8 @@ import { formatProbeLine } from "./probe.js";
 import WebSocket from "ws";
 import { COMMANDS, FlagError, validateFlags } from "./flags.js";
 import { resolveStateDir, stateDir, statePath } from "./state-dir.js";
+import { classifyError, CliError, Output, reportError, resetJsonWriter } from "./json-output.js";
+import type { EnrichCounts } from "./enrich.js";
 
 const auth = new GitHubDeviceAuth(); const tunnels = new DevTunnelsClient();
 const VERSIONS = (AhpTypes as { SUPPORTED_PROTOCOL_VERSIONS?: readonly string[] }).SUPPORTED_PROTOCOL_VERSIONS ?? ["1.0.0", "0.9.0"];
@@ -45,18 +47,63 @@ async function cmdAuth(): Promise<void> {
 }
 async function access(): Promise<Secret> { return freshAccessToken(statePath(".tokens.json"), auth); }
 /** Kill-switch gate for the commands that open a tunnel transport to an AHP
- *  host (probe / sync / enrich). Runs before access() and any Dev Tunnels
- *  REST call, so a disconnected run does zero network I/O: one stderr line,
- *  nonzero exit. auth and hosts are deliberately NOT gated — auth is GitHub
- *  sign-in only, hosts lists tunnels via REST; neither connects to a host. */
-function gateHostCommands(): boolean {
-  try { assertConnected(); return true; }
-  catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exitCode = 1; return false; }
-}
+ *  host. Runs before access() and any Dev Tunnels REST call, so a
+ *  disconnected run does zero network I/O: throws DisconnectedError, which
+ *  main() reports (one stderr line, or `{error:"disconnected"}` under
+ *  --json) with a nonzero exit. auth and hosts are deliberately NOT gated —
+ *  auth is GitHub sign-in only, hosts lists tunnels via REST; neither
+ *  connects to a host. */
+function gateHostCommands(): void { assertConnected(); }
 function pick(list: TunnelInfo[], sel?: string): TunnelInfo {
   const t = sel ? list.find((x) => x.tunnelId === sel || x.name === sel) : list.find(isOnline) ?? list[0];
   if (!t) throw new Error(sel ? `No tunnel matching '${sel}'` : "No agent-host tunnels found");
   return t;
+}
+const argOf = (rest: string[]) => (name: string): string | undefined => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
+/** Usage error: the human text (the human-mode stderr line) stays
+ *  stderr-only; the --json error message is the short reason. */
+function usageError(humanText: string, reason: string): CliError {
+  return new CliError("usage", humanText, { jsonMessage: reason });
+}
+/** Caller-supplied paths (--text-file, --spec-file, --sessions-file,
+ *  --attach-file, --out): a missing file, a directory, or a bad parent path
+ *  is the caller's mistake, so it maps to `usage`. Any other errno (EACCES,
+ *  EIO, …) propagates unchanged and classifies as host-error. */
+const CALLER_PATH_ERRNOS = new Set(["ENOENT", "EISDIR", "ENOTDIR"]);
+function callerPathError(e: unknown, flag: string, path: string): unknown {
+  const errno = (e as { code?: unknown } | null)?.code;
+  if (typeof errno === "string" && CALLER_PATH_ERRNOS.has(errno)) return new CliError("usage", `${flag} ${path}: ${(e as Error).message}`);
+  return e;
+}
+async function readCallerFile(flag: string, path: string): Promise<string> {
+  try { return await readFile(path, "utf8"); } catch (e) { throw callerPathError(e, flag, path); }
+}
+async function writeCallerFile(flag: string, path: string, data: string): Promise<void> {
+  try { await writeFile(path, data); } catch (e) { throw callerPathError(e, flag, path); }
+}
+async function listAllSessions(client: AhpClient): Promise<AhpTypes.SessionSummary[]> {
+  const items: AhpTypes.SessionSummary[] = []; let cursor: string | undefined;
+  do {
+    const page = await client.request("listSessions", { channel: "ahp-root://", limit: 100, ...(cursor ? { cursor } : {}) } as never);
+    items.push(...(page.items as AhpTypes.SessionSummary[])); cursor = (page as { nextCursor?: string }).nextCursor;
+  } while (cursor);
+  return items;
+}
+/** Resolve one online tunnel, open a transport (with the given writeGate,
+ *  if any), initialize, run fn, always shut down. Offline → host-error. */
+async function withHost<T>(sel: string | undefined, gate: WriteGate | undefined, fn: (client: AhpClient, tunnel: TunnelInfo) => Promise<T>): Promise<T> {
+  const token = await access();
+  const list = await tunnels.listAgentHostTunnels(token);
+  const tunnel = pick(list, sel);
+  if (!isOnline(tunnel)) throw new CliError("host-error", `tunnel offline: ${tunnel.name}`);
+  const target = await tunnels.resolveConnectTarget(token, tunnel);
+  const { transport } = await openTunnelTransport(target, { writeGate: gate });
+  const client = new AhpClient(transport);
+  try {
+    client.connect();
+    await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+    return await fn(client, tunnel);
+  } finally { await client.shutdown().catch(() => {}); }
 }
 async function fetchSessions(sel?: string): Promise<{ tunnel: TunnelInfo; sessions: MappedSession[]; protocolVersion: string | undefined }> {
   const token = await access();
@@ -69,126 +116,136 @@ async function fetchSessions(sel?: string): Promise<{ tunnel: TunnelInfo; sessio
     client.connect();
     const init = await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
     const protocolVersion = (init as { protocolVersion?: string } | undefined)?.protocolVersion;
-    const items: AhpTypes.SessionSummary[] = []; let cursor: string | undefined;
-    do {
-      const page = await client.request("listSessions", { channel: "ahp-root://", limit: 100, ...(cursor ? { cursor } : {}) } as never);
-      items.push(...(page.items as AhpTypes.SessionSummary[])); cursor = (page as { nextCursor?: string }).nextCursor;
-    } while (cursor);
+    const items = await listAllSessions(client);
     return { tunnel, sessions: items.map((s) => mapSession({ tunnelId: tunnel.tunnelId, name: tunnel.name }, s)), protocolVersion };
   } finally { await client.shutdown().catch(() => {}); }
+}
+/** probe/sync JSON summary (same facts as formatProbeLine). */
+function probeSummary(tunnel: TunnelInfo, sessions: MappedSession[], protocolVersion: string | undefined) {
+  return { host: tunnel.name, tunnelId: tunnel.tunnelId, protocolVersion: protocolVersion ?? null, sessionCount: sessions.length, breakdown: statusBreakdown(sessions), archived: sessions.filter((s) => s.isArchived).length };
+}
+async function cmdProbeSync(cmd: "probe" | "sync", rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const { tunnel, sessions, protocolVersion } = await fetchSessions(argOf(rest)("--tunnel"));
+  out.line(formatProbeLine(tunnel, sessions, protocolVersion));
+  if (cmd === "probe") { out.result(probeSummary(tunnel, sessions, protocolVersion)); return; }
+  if (!rest.includes("--dry-run")) throw usageError("sync currently supports --dry-run only (no artifact calls yet)", "sync currently supports --dry-run only (no artifact calls yet)");
+  const mapped = sessions.map((s) => ({ externalKey: s.externalKey, isArchived: s.isArchived, sessionRecord: toSessionRecordArgs(s, null) }));
+  if (out.json) out.result({ ...probeSummary(tunnel, sessions, protocolVersion), dryRun: true, sessions: mapped });
+  else console.log(JSON.stringify(mapped, null, 2));
+}
+async function cmdHosts(out: Output): Promise<void> {
+  const list = await tunnels.listAgentHostTunnels(await access());
+  if (!list.length) out.line("No agent-host tunnels (protocol >= 5) found.");
+  for (const t of list) out.line(`${isOnline(t) ? "online " : "offline"}  ${t.name}  id=${t.tunnelId} cluster=${t.clusterId} protocolv${t.protocolVersion} connections=${t.hostConnectionCount}`);
+  out.result({ tunnels: list.map((t) => ({ name: t.name, tunnelId: t.tunnelId, clusterId: t.clusterId, online: isOnline(t), protocolVersion: t.protocolVersion, hostConnectionCount: t.hostConnectionCount, ports: t.ports })) });
 }
 /** Enrich every unarchived session on each online tunnel (or one selected
  *  tunnel) with chat/changeset content signals and write
  *  captures/enrichment.json, keyed by the stable external key. Prints
  *  per-host counts only — never turn content. */
-async function cmdEnrich(sel?: string, sessionsFile?: string, outFile?: string): Promise<void> {
+async function cmdEnrich(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const sel = arg("--tunnel"), sessionsFile = arg("--sessions-file"), outFile = arg("--out");
   const token = await access();
   const list = await tunnels.listAgentHostTunnels(token);
   const targets = sel ? [pick(list, sel)] : list.filter(isOnline);
   let onlyExternalKeys: Set<string> | undefined;
   if (sessionsFile) {
-    const rows = JSON.parse(await readFile(sessionsFile, "utf8")) as { externalKey?: string }[];
-    onlyExternalKeys = new Set(rows.map((r) => r.externalKey).filter((k): k is string => !!k));
-    if (!onlyExternalKeys.size) { console.error(`no externalKeys in ${sessionsFile}`); process.exitCode = 1; return; }
-    console.log(`targeted enrich: ${onlyExternalKeys.size} sessions from ${sessionsFile}`);
+    const sessionsText = await readCallerFile("--sessions-file", sessionsFile);
+    let rows: unknown;
+    try { rows = JSON.parse(sessionsText); } catch { throw new CliError("usage", `sessions file is not valid JSON: ${sessionsFile}`); }
+    if (!Array.isArray(rows)) throw new CliError("usage", `sessions file must be a JSON array: ${sessionsFile}`);
+    onlyExternalKeys = new Set((rows as ({ externalKey?: unknown } | null)[]).map((r) => r?.externalKey).filter((k): k is string => typeof k === "string" && !!k));
+    if (!onlyExternalKeys.size) throw usageError(`no externalKeys in ${sessionsFile}`, `no externalKeys in ${sessionsFile}`);
+    out.line(`targeted enrich: ${onlyExternalKeys.size} sessions from ${sessionsFile}`);
   }
   const record: Record<string, EnrichmentEntry> = {};
+  const hosts: Array<{ host: string; tunnelId: string; online: boolean } & Partial<EnrichCounts>> = [];
   for (const tunnel of targets) {
-    if (!isOnline(tunnel)) { console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) — offline, skipped`); continue; }
+    if (!isOnline(tunnel)) { out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) — offline, skipped`); hosts.push({ host: tunnel.name, tunnelId: tunnel.tunnelId, online: false }); continue; }
     const target = await tunnels.resolveConnectTarget(token, tunnel); // fresh connect token per connect
     const { transport } = await openTunnelTransport(target);
     const client = new AhpClient(transport);
     try {
       client.connect();
       await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
-      const items: AhpTypes.SessionSummary[] = []; let cursor: string | undefined;
-      do {
-        const page = await client.request("listSessions", { channel: "ahp-root://", limit: 100, ...(cursor ? { cursor } : {}) } as never);
-        items.push(...(page.items as AhpTypes.SessionSummary[])); cursor = (page as { nextCursor?: string }).nextCursor;
-      } while (cursor);
+      const items = await listAllSessions(client);
       const { record: hostRecord, counts } = await enrichSessions(client, { tunnelId: tunnel.tunnelId, name: tunnel.name }, items, { onlyExternalKeys });
       Object.assign(record, hostRecord);
-      console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) — ${counts.enriched} sessions enriched: ${counts.openQuestions} open questions, ${counts.withPrLinks} with PRs/work items, ${counts.withUnaddressed} with unaddressed items${counts.failed ? `, ${counts.failed} summary-only (enrichment failed)` : ""}`);
+      hosts.push({ host: tunnel.name, tunnelId: tunnel.tunnelId, online: true, ...counts });
+      out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) — ${counts.enriched} sessions enriched: ${counts.openQuestions} open questions, ${counts.withPrLinks} with PRs/work items, ${counts.withUnaddressed} with unaddressed items${counts.failed ? `, ${counts.failed} summary-only (enrichment failed)` : ""}`);
     } finally { await client.shutdown().catch(() => {}); }
   }
   const dir = join(stateDir(), "captures");
   await mkdir(dir, { recursive: true });
-  const out = outFile ?? join(dir, "enrichment.json");
-  await writeFile(out, JSON.stringify(record, null, 2) + "\n");
-  console.log(`${out}: ${Object.keys(record).length} sessions total`);
+  const outPath = outFile ?? join(dir, "enrichment.json");
+  const enrichJson = JSON.stringify(record, null, 2) + "\n";
+  if (outFile) await writeCallerFile("--out", outFile, enrichJson); // caller path: bad path = usage
+  else await writeFile(outPath, enrichJson); // state dir: errors stay host-error
+  out.line(`${outPath}: ${Object.keys(record).length} sessions total`);
+  out.result({ ...(sessionsFile ? { targeted: { sessionsFile, sessions: onlyExternalKeys?.size ?? 0 } } : {}), hosts, out: outPath, total: Object.keys(record).length });
 }
 /** Full-turn read (READ tier): print or save a session's complete turn
  *  texts for grading. --turns N keeps only the last N. Default output is
- *  stdout; --out writes to a file (caller owns retention: grade, delete). */
-async function cmdRead(rest: string[]): Promise<void> {
-  const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
+ *  stdout; --out writes to a file (caller owns retention: grade, delete).
+ *  --json: the turns as JSON on stdout (or, with --out, a summary — the
+ *  file still gets the rendered text). */
+async function cmdRead(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
   const tunnelSel = arg("--tunnel"), sessionUri = arg("--session"), outFile = arg("--out");
   const turnsArg = arg("--turns");
   const lastN = turnsArg !== undefined ? Number.parseInt(turnsArg, 10) : undefined;
   if (!tunnelSel || !sessionUri || (turnsArg !== undefined && (!Number.isInteger(lastN) || (lastN as number) < 1))) {
-    console.error("Usage: ahp-devtunnel-cli read --tunnel <name|id> --session <ahp-session:/…> [--turns <n>] [--out <path>]");
-    process.exitCode = 1; return;
+    throw usageError("Usage: ahp-devtunnel-cli read --tunnel <name|id> --session <ahp-session:/…> [--turns <n>] [--out <path>]", "read requires --tunnel and --session; --turns must be a positive integer");
   }
-  const token = await access();
-  const list = await tunnels.listAgentHostTunnels(token);
-  const tunnel = pick(list, tunnelSel);
-  if (!isOnline(tunnel)) { console.error(`tunnel offline: ${tunnel.name}`); process.exitCode = 1; return; }
-  const target = await tunnels.resolveConnectTarget(token, tunnel);
-  const { transport } = await openTunnelTransport(target);
-  const client = new AhpClient(transport);
-  try {
-    client.connect();
-    await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+  await withHost(tunnelSel, undefined, async (client) => {
     const read = await fetchSessionTurns(client, sessionUri);
     const rendered = formatTurns(read, lastN);
-    if (outFile) { await writeFile(outFile, rendered); console.log(`${outFile}: ${read.turns.length} turns total, ${lastN ?? read.turns.length} rendered`); }
-    else console.log(rendered);
-  } finally { await client.shutdown().catch(() => {}); }
+    const shown = lastN !== undefined && lastN > 0 ? read.turns.slice(-lastN) : read.turns;
+    const summary = { session: read.sessionUri, title: read.title, chat: read.chatUri, totalTurns: read.turns.length, renderedTurns: shown.length };
+    if (outFile) {
+      await writeCallerFile("--out", outFile, rendered);
+      out.line(`${outFile}: ${read.turns.length} turns total, ${lastN ?? read.turns.length} rendered`);
+      out.result({ ...summary, out: outFile });
+    } else if (out.json) {
+      out.err(`session: ${read.sessionUri} — ${read.turns.length} turns total, ${shown.length} in JSON`);
+      out.result({ ...summary, turns: shown });
+    } else console.log(rendered);
+  });
 }
-
 /** Anchor → children → PRs tree (READ tier). Children are found from the
  *  anchor's transcript (spawn tool results carry child URIs; the host
  *  records no parent pointer on children — see src/fanout.ts). */
-async function cmdFanout(rest: string[]): Promise<void> {
-  const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
+async function cmdFanout(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
   const tunnelSel = arg("--tunnel"), anchorUri = arg("--anchor");
-  const asJson = rest.includes("--json");
   if (!tunnelSel || !anchorUri) {
-    console.error("Usage: ahp-devtunnel-cli fanout --tunnel <name|id> --anchor <ahp-session:/…> [--json]");
-    process.exitCode = 1; return;
+    throw usageError("Usage: ahp-devtunnel-cli fanout --tunnel <name|id> --anchor <ahp-session:/…> [--json]", "fanout requires --tunnel and --anchor");
   }
-  const token = await access();
-  const list = await tunnels.listAgentHostTunnels(token);
-  const tunnel = pick(list, tunnelSel);
-  if (!isOnline(tunnel)) { console.error(`tunnel offline: ${tunnel.name}`); process.exitCode = 1; return; }
-  const target = await tunnels.resolveConnectTarget(token, tunnel);
-  const { transport } = await openTunnelTransport(target);
-  const client = new AhpClient(transport);
-  try {
-    client.connect();
-    await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
-    const items: AhpTypes.SessionSummary[] = []; let cursor: string | undefined;
-    do {
-      const page = await client.request("listSessions", { channel: "ahp-root://", limit: 100, ...(cursor ? { cursor } : {}) } as never);
-      items.push(...(page.items as AhpTypes.SessionSummary[])); cursor = (page as { nextCursor?: string }).nextCursor;
-    } while (cursor);
+  await withHost(tunnelSel, undefined, async (client) => {
+    const items = await listAllSessions(client);
     const tree = await collectFanout(client, anchorUri, items);
-    console.log(asJson ? JSON.stringify(tree, null, 2) : formatFanout(tree));
-  } finally { await client.shutdown().catch(() => {}); }
+    out.line(formatFanout(tree));
+    out.result(tree);
+  });
 }
 /** Optional document attachment for prompt/send: --attach-file <path> with
  *  --attach-sha256 <hex> (both or neither; live sends verify the hash,
  *  dry-run prints it). The file text rides as a simple attachment's
  *  modelRepresentation. Returns undefined when not attaching; throws
- *  with a user-facing message on misuse/mismatch. */
+ *  CliError with a user-facing message on misuse/mismatch. */
 async function loadAttachment(rest: string[], live: boolean): Promise<{ attachment: SimpleAttachment; attachSha: string } | undefined> {
-  const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
+  const arg = argOf(rest);
   const attachFile = arg("--attach-file"), attachShaArg = arg("--attach-sha256");
-  if ((attachFile === undefined) !== (attachShaArg === undefined)) throw new Error("--attach-file and --attach-sha256 must be given together");
+  if ((attachFile === undefined) !== (attachShaArg === undefined)) throw new CliError("usage", "--attach-file and --attach-sha256 must be given together");
   if (!attachFile || !attachShaArg) return undefined;
-  const attachText = await readFile(attachFile, "utf8");
+  const attachText = await readCallerFile("--attach-file", attachFile);
   const attachSha = sha256Hex(attachText);
-  if (live && attachShaArg !== attachSha) throw new Error(`attachment sha256 mismatch: ticket ${attachShaArg} vs file ${attachSha} — aborting, nothing sent`);
+  if (live && attachShaArg !== attachSha) throw new CliError("sha-mismatch", `attachment sha256 mismatch: ticket ${attachShaArg} vs file ${attachSha} — aborting, nothing sent`);
   return { attachment: buildSimpleAttachment(basename(attachFile), attachText), attachSha };
 }
 
@@ -197,26 +254,26 @@ async function loadAttachment(rest: string[], live: boolean): Promise<{ attachme
  *  nothing. Live requires --confirm-sha256 matching the text file, the
  *  .write-enabled flag, and the session URI in .write-sessions. Prints
  *  hashes/counts only, never the text. */
-async function cmdPrompt(rest: string[]): Promise<void> {
-  const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
+async function cmdPrompt(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
   const tunnelSel = arg("--tunnel"), sessionUri = arg("--session"), textFile = arg("--text-file");
   const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256"), expectTitle = arg("--expect-title");
   if (!tunnelSel || !sessionUri || !textFile || (dryRun === (confirmSha !== undefined))) {
-    console.error("Usage: ahp-devtunnel-cli prompt --tunnel <name|id> --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--mode immediate|queue|steer|stop-and-send]");
-    process.exitCode = 1; return;
+    throw usageError("Usage: ahp-devtunnel-cli prompt --tunnel <name|id> --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--mode immediate|queue|steer|stop-and-send]", "prompt requires --tunnel, --session, --text-file and exactly one of --dry-run / --confirm-sha256");
   }
   const mode = parseModeArg(rest);
-  if (mode instanceof Error) { console.error(mode.message); process.exitCode = 1; return; }
+  if (mode instanceof Error) throw new CliError("usage", mode.message);
   const connectorDir = stateDir();
   const { gate, sessionUris } = loadWriteGate(connectorDir);
-  if (!sessionUris.has(sessionUri)) { console.error(`session not in .write-sessions allowlist: ${sessionUri}`); process.exitCode = 1; return; }
-  if (!dryRun && !gate.enabled) { console.error("WRITE tier disabled: .write-enabled flag absent"); process.exitCode = 1; return; }
-  const text = await readFile(textFile, "utf8");
+  if (!sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
+  if (!dryRun && !gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
+  const text = await readCallerFile("--text-file", textFile);
   const textSha = sha256Hex(text);
-  if (!dryRun && confirmSha !== textSha) { console.error(`sha256 mismatch: ticket ${confirmSha} vs file ${textSha} — aborting, nothing sent`); process.exitCode = 1; return; }
-  let loaded: Awaited<ReturnType<typeof loadAttachment>>;
-  try { loaded = await loadAttachment(rest, !dryRun); } catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exitCode = 1; return; }
-  await runPromptFlow({ tunnelSel, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest), mode });
+  if (!dryRun && confirmSha !== textSha) throw new CliError("sha-mismatch", `sha256 mismatch: ticket ${confirmSha} vs file ${textSha} — aborting, nothing sent`);
+  const loaded = await loadAttachment(rest, !dryRun);
+  const result = await runPromptFlow(out, { tunnelSel, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest), mode });
+  out.result(result);
 }
 /** Parse --mode immediate|queue|steer|stop-and-send (default immediate).
  *  Invalid values are an error (never silently fall back to immediate).
@@ -235,49 +292,42 @@ function parseModeArg(rest: string[]): SendMode | Error {
  *  session URI in .write-sessions. Canary aborts if the session is already
  *  in the target state. Verified by reading the IsArchived flag back; a
  *  verify timeout is outcome UNKNOWN — never retried. */
-async function cmdArchive(rest: string[]): Promise<void> {
-  const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
+async function cmdArchive(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
   const tunnelSel = arg("--tunnel"), sessionUri = arg("--session");
   const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256"), expectTitle = arg("--expect-title");
   const isArchived = !rest.includes("--unarchive");
   if (!tunnelSel || !sessionUri || (dryRun === (confirmSha !== undefined))) {
-    console.error("Usage: ahp-devtunnel-cli archive --tunnel <name|id> --session <ahp-session:/…> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>]");
-    process.exitCode = 1; return;
+    throw usageError("Usage: ahp-devtunnel-cli archive --tunnel <name|id> --session <ahp-session:/…> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>]", "archive requires --tunnel, --session and exactly one of --dry-run / --confirm-sha256");
   }
   const direction = isArchived ? "archive" : "unarchive";
   const ticketSha = archiveTicketSha(sessionUri, isArchived);
   const connectorDir = stateDir();
   const { gate, sessionUris } = loadWriteGate(connectorDir);
-  if (!sessionUris.has(sessionUri)) { console.error(`session not in .write-sessions allowlist: ${sessionUri}`); process.exitCode = 1; return; }
-  if (!dryRun && !gate.enabled) { console.error("WRITE tier disabled: .write-enabled flag absent"); process.exitCode = 1; return; }
-  if (!dryRun && confirmSha !== ticketSha) { console.error(`sha256 mismatch: confirm ${confirmSha} vs ticket ${ticketSha} (${direction}) — aborting, nothing sent`); process.exitCode = 1; return; }
-  const token = await access();
-  const list = await tunnels.listAgentHostTunnels(token);
-  const tunnel = pick(list, tunnelSel);
-  if (!isOnline(tunnel)) { console.error(`tunnel offline: ${tunnel.name}`); process.exitCode = 1; return; }
-  const target = await tunnels.resolveConnectTarget(token, tunnel);
-  const { transport } = await openTunnelTransport(target, { writeGate: gate });
-  const client = new AhpClient(transport);
-  try {
-    client.connect();
-    await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+  if (!sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
+  if (!dryRun && !gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
+  if (!dryRun && confirmSha !== ticketSha) throw new CliError("sha-mismatch", `sha256 mismatch: confirm ${confirmSha} vs ticket ${ticketSha} (${direction}) — aborting, nothing sent`);
+  await withHost(tunnelSel, gate, async (client, tunnel) => {
     const planned = await planArchive(client, { sessionUri, isArchived, expectTitle });
-    console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} title=${JSON.stringify(planned.plan.title)} direction=${direction} ticketSha256=${ticketSha}`);
+    out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} title=${JSON.stringify(planned.plan.title)} direction=${direction} ticketSha256=${ticketSha}`);
+    const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, title: planned.plan.title, direction, ticketSha256: ticketSha };
     if (dryRun) {
-      console.log(JSON.stringify({ channel: planned.plan.sessionUri, action: planned.plan.action }, null, 2));
-      console.log("dry-run: nothing dispatched");
+      const envelope = { channel: planned.plan.sessionUri, action: planned.plan.action };
+      if (!out.json) { console.log(JSON.stringify(envelope, null, 2)); console.log("dry-run: nothing dispatched"); }
+      else out.err("dry-run: nothing dispatched");
       await planned.tracker.close();
+      out.result({ ...head, envelope });
       return;
     }
     gate.channels.add(planned.plan.sessionUri); // canary passed: allow exactly this session, this connection
     const result = await dispatchArchive(client, planned);
-    console.log(`dispatched ${direction} clientSeq=${result.clientSeq} verified=${result.verified}`);
-    if (!result.verified) { console.error("verify timeout: outcome UNKNOWN — do not retry without explicit approval"); process.exitCode = 1; }
+    out.line(`dispatched ${direction} clientSeq=${result.clientSeq} verified=${result.verified}`);
     await planned.tracker.close();
-  } catch (e) {
-    if (e instanceof CanaryError) { console.error(`canary abort: ${e.message}`); process.exitCode = 1; return; }
-    throw e;
-  } finally { await client.shutdown().catch(() => {}); }
+    const dispatched = { direction, clientSeq: result.clientSeq, verified: result.verified };
+    if (!result.verified) throw new CliError("timeout", "verify timeout: outcome UNKNOWN — do not retry without explicit approval", { extra: { ...head, dispatched } });
+    out.result({ ...head, dispatched });
+  });
 }
 /** Parse --model <id> [--effort <level>] into a ModelSelection. Effort maps
  *  to both thinkingLevel and reasoningEffort (schemas carry both keys;
@@ -285,7 +335,7 @@ async function cmdArchive(rest: string[]): Promise<void> {
  *  Pick intentionally per task: e.g. builds =
  *  a strong model at high effort; chores = a fast model at high effort. */
 function loadModelSelection(rest: string[]): ModelSelection | undefined {
-  const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
+  const arg = argOf(rest);
   const id = arg("--model");
   if (!id) return undefined;
   const effort = arg("--effort");
@@ -299,6 +349,12 @@ function modelNote(model?: ModelSelection): string {
   const effort = model.config?.reasoningEffort;
   return ` model=${model.id}${effort ? ` effort=${effort}` : ""}`;
 }
+/** JSON form of modelNote: null = host default. */
+function modelJson(model?: ModelSelection): { id: string; effort?: string } | null {
+  if (!model) return null;
+  const effort = model.config?.reasoningEffort;
+  return { id: model.id, ...(typeof effort === "string" ? { effort } : {}) };
+}
 /** Parse --agent <name|id|uri> (custom agent selection, resolved against
  *  the target session's customizations at plan time; unknown aborts).
  *  Pick intentionally per task. List via
@@ -308,81 +364,102 @@ function loadAgentArg(rest: string[]): string | undefined {
 }
 /** Shared network half of prompt/send: connect, canary (planPrompt), then
  *  dry-run print or gated dispatch + verify. Gate files are the caller's
- *  job (cmdPrompt: pre-existing files; cmdSend: withWriteGateFiles). */
-async function runPromptFlow(opts: { tunnelSel: string; sessionUri: string; text: string; textSha: string; expectTitle?: string; dryRun: boolean; gate?: WriteGate; attachments?: SimpleAttachment[]; attachSha?: string; model?: ModelSelection; agent?: string; mode?: SendMode }): Promise<void> {
+ *  job (cmdPrompt: pre-existing files; cmdSend: withWriteGateFiles).
+ *  Returns the --json result object; failures throw CliError/CanaryError. */
+async function runPromptFlow(out: Output, opts: { tunnelSel: string; sessionUri: string; text: string; textSha: string; expectTitle?: string; dryRun: boolean; gate?: WriteGate; attachments?: SimpleAttachment[]; attachSha?: string; model?: ModelSelection; agent?: string; mode?: SendMode }): Promise<Record<string, unknown>> {
   const { tunnelSel, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments, attachSha, model, agent, mode } = opts;
-  const token = await access();
-  const list = await tunnels.listAgentHostTunnels(token);
-  const tunnel = pick(list, tunnelSel);
-  if (!isOnline(tunnel)) { console.error(`tunnel offline: ${tunnel.name}`); process.exitCode = 1; return; }
-  const target = await tunnels.resolveConnectTarget(token, tunnel);
-  const { transport } = await openTunnelTransport(target, { writeGate: gate });
-  const client = new AhpClient(transport);
-  try {
-    client.connect();
-    await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+  return withHost(tunnelSel, gate, async (client, tunnel) => {
     const planned = await planPrompt(client, { sessionUri, text, expectTitle, attachments, model, agent, mode });
     const agentNote = planned.plan.agent ? ` agent=${planned.plan.agent.name} (${planned.plan.agent.uri})${planned.plan.agent.model ? ` agentModelPin=${planned.plan.agent.model}` : ""}` : "";
     const { plan } = planned;
     const modeNote = ` mode=${plan.mode}${plan.pendingId ? ` pendingId=${plan.pendingId}` : ""}${plan.cancelTurnId ? ` cancelsTurn=${plan.cancelTurnId}` : ""}`;
-    console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} chat=${planned.plan.chatUri} textSha256=${textSha} chars=${text.length}${modeNote}${modelNote(model)}${agentNote}${attachSha ? ` attachSha256=${attachSha} attachChars=${attachments?.[0]?.modelRepresentation.length ?? 0}` : ""}`);
+    const attachChars = attachments?.[0]?.modelRepresentation.length ?? 0;
+    out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} chat=${planned.plan.chatUri} textSha256=${textSha} chars=${text.length}${modeNote}${modelNote(model)}${agentNote}${attachSha ? ` attachSha256=${attachSha} attachChars=${attachChars}` : ""}`);
+    const head: Record<string, unknown> = {
+      dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, chat: plan.chatUri, textSha256: textSha, chars: text.length,
+      mode: plan.mode, ...(plan.pendingId ? { pendingId: plan.pendingId } : {}), ...(plan.cancelTurnId ? { cancelsTurn: plan.cancelTurnId } : {}),
+      model: modelJson(model),
+      ...(plan.agent ? { agent: { name: plan.agent.name, uri: plan.agent.uri, ...(plan.agent.model ? { modelPin: plan.agent.model } : {}) } } : {}),
+      ...(attachSha ? { attachSha256: attachSha, attachChars } : {}),
+    };
     if (dryRun) {
       const action = planned.plan.action;
       const redacted = attachments?.length ? { ...action, message: { ...action.message, attachments: action.message.attachments?.map((a) => ({ ...a, modelRepresentation: `<redacted sha256=${attachSha} chars=${a.modelRepresentation.length}>` })) } } : action;
-      console.log(JSON.stringify({
+      const envelope = {
         channel: plan.chatUri, mode: plan.mode,
         ...(plan.pendingId ? { pendingId: plan.pendingId } : {}),
         ...(plan.cancelTurnId ? { cancelsTurn: plan.cancelTurnId, preAction: { type: "chat/turnCancelled", turnId: plan.cancelTurnId } } : {}),
         action: redacted,
-      }, null, 2));
-      console.log("dry-run: nothing dispatched");
+      };
+      if (!out.json) { console.log(JSON.stringify(envelope, null, 2)); console.log("dry-run: nothing dispatched"); }
+      else out.err("dry-run: nothing dispatched");
       await planned.chatTracker.close(); await planned.sessionTracker.close();
-      return;
+      return { ...head, envelope };
     }
     if (!gate) throw new Error("internal: dispatch requested without a write gate");
     gate.channels.add(planned.plan.chatUri); // canary passed: allow exactly this chat, this connection
     const result = await dispatchPrompt(client, planned);
-    if (result.cancelledTurnId) console.log(`cancel turnId=${result.cancelledTurnId} cleared=${result.cancelCleared}`);
+    const cancel = result.cancelledTurnId ? { cancelledTurnId: result.cancelledTurnId, cancelCleared: result.cancelCleared } : {};
+    if (result.cancelledTurnId) out.line(`cancel turnId=${result.cancelledTurnId} cleared=${result.cancelCleared}`);
+    let failure: CliError | undefined;
+    let dispatched: Record<string, unknown>;
     if (!result.sent) {
-      console.error(`stop-and-send: cancel of turn ${result.cancelledTurnId} did not clear in time — message NOT sent; cancel outcome UNKNOWN, do not retry without explicit approval`);
-      process.exitCode = 1;
+      dispatched = { mode: result.mode, sent: false, ...cancel };
+      failure = new CliError("timeout", `stop-and-send: cancel of turn ${result.cancelledTurnId} did not clear in time — message NOT sent; cancel outcome UNKNOWN, do not retry without explicit approval`);
     } else {
       const idLabel = result.mode === "queue" || result.mode === "steer" ? "pendingId" : "turnId";
-      console.log(`dispatched mode=${result.mode} ${idLabel}=${result.turnId} clientSeq=${result.clientSeq} verified=${result.verified}`);
-      if (!result.verified) { console.error("verify timeout: outcome UNKNOWN — do not retry without explicit approval"); process.exitCode = 1; }
+      out.line(`dispatched mode=${result.mode} ${idLabel}=${result.turnId} clientSeq=${result.clientSeq} verified=${result.verified}`);
+      dispatched = { mode: result.mode, sent: true, [idLabel]: result.turnId, clientSeq: result.clientSeq, verified: result.verified, ...cancel };
+      if (!result.verified) failure = new CliError("timeout", "verify timeout: outcome UNKNOWN — do not retry without explicit approval");
     }
     await planned.chatTracker.close(); await planned.sessionTracker.close();
-  } catch (e) {
-    if (e instanceof CanaryError) { console.error(`canary abort: ${e.message}`); process.exitCode = 1; return; }
+    if (failure) { failure.extra = { ...head, dispatched }; throw failure; }
+    return { ...head, dispatched };
+  });
+}
+/** After a gated live call: the human "gates off" line (only for the
+ *  controlled failures that print it in human mode, plus success), and the
+ *  gatesOff fact folded into the --json result/error instead of stdout. */
+const GATES_OFF_SEND = "gates off (.write-enabled removed, .write-sessions restored)";
+const GATES_OFF_SPAWN = "gates off (.write-enabled removed)";
+async function afterGates<T extends Record<string, unknown>>(out: Output, dryRun: boolean, line: string, run: () => Promise<T>): Promise<T> {
+  let r: T;
+  try { r = await run(); }
+  catch (e) {
+    if (!dryRun && (e instanceof CliError || e instanceof CanaryError)) {
+      out.line(line);
+      const c = classifyError(e); // CanaryError → its code + "canary abort:" message
+      throw new CliError(c.code, c.message, { exitCode: c.exitCode, extra: { ...(c.extra ?? {}), gatesOff: true }, jsonMessage: c.jsonMessage, stderrOnly: c.stderrOnly, quietHuman: c.quietHuman });
+    }
     throw e;
-  } finally { await client.shutdown().catch(() => {}); }
+  }
+  if (!dryRun) out.line(line);
+  return dryRun ? r : { ...r, gatesOff: true };
 }
 /** One-call ticketed send: gate files up → canary → hash check → dispatch →
  *  verify → gates off (always, via withWriteGateFiles finally). The ticket
  *  hash comes from the approved text; this command removes mechanics,
  *  not approval. --dry-run stops after the canary envelope and never opens
  *  gate files or a writeGate. */
-async function cmdSend(rest: string[]): Promise<void> {
-  const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
+async function cmdSend(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
   const tunnelSel = arg("--tunnel"), sessionUri = arg("--session"), textFile = arg("--text-file");
   const ticketSha = arg("--ticket-sha256"), expectTitle = arg("--expect-title");
   const dryRun = rest.includes("--dry-run");
   if (!tunnelSel || !sessionUri || !textFile || !ticketSha) {
-    console.error(`Usage: ${COMMANDS["send"].usage}`);
-    process.exitCode = 1; return;
+    throw usageError(`Usage: ${COMMANDS["send"].usage}`, "send requires --tunnel, --session, --text-file and --ticket-sha256");
   }
   const mode = parseModeArg(rest);
-  if (mode instanceof Error) { console.error(`${mode.message} — aborting, nothing sent, no gate files touched`); process.exitCode = 1; return; }
-  const text = await readFile(textFile, "utf8");
+  if (mode instanceof Error) throw new CliError("usage", `${mode.message} — aborting, nothing sent, no gate files touched`);
+  const text = await readCallerFile("--text-file", textFile);
   const textSha = sha256Hex(text);
-  if (ticketSha !== textSha) { console.error(`sha256 mismatch: ticket ${ticketSha} vs file ${textSha} — aborting, nothing sent, no gate files touched`); process.exitCode = 1; return; }
-  let loaded: Awaited<ReturnType<typeof loadAttachment>>;
-  try { loaded = await loadAttachment(rest, !dryRun); } catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exitCode = 1; return; }
+  if (ticketSha !== textSha) throw new CliError("sha-mismatch", `sha256 mismatch: ticket ${ticketSha} vs file ${textSha} — aborting, nothing sent, no gate files touched`);
+  const loaded = await loadAttachment(rest, !dryRun);
   const connectorDir = stateDir();
-  await withSendGate(connectorDir, sessionUri, dryRun, async (gate) => {
-    await runPromptFlow({ tunnelSel, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest), mode });
-  });
-  if (!dryRun) console.log("gates off (.write-enabled removed, .write-sessions restored)");
+  const result = await afterGates(out, dryRun, GATES_OFF_SEND, () => withSendGate(connectorDir, sessionUri, dryRun, (gate) =>
+    runPromptFlow(out, { tunnelSel, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest), mode })));
+  out.result(result);
 }
 /** Create one session from a ticketed spec file. Spec JSON:
  *  {provider?, workingDirectories?: string[]}. Ticket = sha256 of the spec
@@ -390,42 +467,34 @@ async function cmdSend(rest: string[]): Promise<void> {
  *  raw file bytes for valid UTF-8), so the operator approves the exact
  *  spec. Single attempt, never blind-retry. Verified against a VS Code
  *  host (session accepted, provider copilotcli, status idle). */
-async function cmdSpawn(rest: string[]): Promise<void> {
-  const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
+async function cmdSpawn(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
   const tunnelSel = arg("--tunnel"), specFile = arg("--spec-file"), ticketSha = arg("--ticket-sha256");
   const dryRun = rest.includes("--dry-run");
   if (!tunnelSel || !specFile || !ticketSha) {
-    console.error(`Usage: ${COMMANDS["spawn"].usage}`);
-    process.exitCode = 1; return;
+    throw usageError(`Usage: ${COMMANDS["spawn"].usage}`, "spawn requires --tunnel, --spec-file and --ticket-sha256");
   }
-  const specText = await readFile(specFile, "utf8");
+  const specText = await readCallerFile("--spec-file", specFile);
   const specSha = sha256Hex(specText);
-  if (ticketSha !== specSha) { console.error(`sha256 mismatch: ticket ${ticketSha} vs spec ${specSha} — aborting, nothing created, no gate files touched`); process.exitCode = 1; return; }
+  if (ticketSha !== specSha) throw new CliError("sha-mismatch", `sha256 mismatch: ticket ${ticketSha} vs spec ${specSha} — aborting, nothing created, no gate files touched`);
   let spec: { provider?: string; workingDirectories?: string[] };
-  try { spec = JSON.parse(specText) as typeof spec; } catch { console.error(`spec file is not valid JSON: ${specFile}`); process.exitCode = 1; return; }
+  try { spec = JSON.parse(specText) as typeof spec; } catch { throw new CliError("usage", `spec file is not valid JSON: ${specFile}`); }
   const sessionUri = `ahp-session:/${randomUUID()}`;
   const connectorDir = stateDir();
-  await withSpawnGate(connectorDir, [sessionUri], dryRun, async (gate) => {
-    const token = await access();
-    const list = await tunnels.listAgentHostTunnels(token);
-    const tunnel = pick(list, tunnelSel);
-    if (!isOnline(tunnel)) { console.error(`tunnel offline: ${tunnel.name}`); process.exitCode = 1; return; }
-    const target = await tunnels.resolveConnectTarget(token, tunnel);
-    const { transport } = await openTunnelTransport(target, { writeGate: gate });
-    const client = new AhpClient(transport);
-    try {
-      client.connect();
-      await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+  const result = await afterGates(out, dryRun, GATES_OFF_SPAWN, () => withSpawnGate(connectorDir, [sessionUri], dryRun, (gate) =>
+    withHost(tunnelSel, gate, async (client, tunnel) => {
       const params = { channel: sessionUri, ...(spec.provider ? { provider: spec.provider } : {}), ...(spec.workingDirectories?.length ? { workingDirectories: spec.workingDirectories } : {}) };
-      console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(params)} specSha256=${specSha}`);
-      if (dryRun || !gate) { console.log("dry-run: nothing created"); return; }
+      out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(params)} specSha256=${specSha}`);
+      const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, create: params, specSha256: specSha };
+      if (dryRun || !gate) { out.line("dry-run: nothing created"); return head; }
       await client.request("createSession", params as never);
       const { result } = await client.subscribe(sessionUri);
       const state = (result as { snapshot: { state: { status?: number; provider?: string } } }).snapshot.state;
-      console.log(`created session=${sessionUri} provider=${state.provider ?? "?"} status=${state.status ?? "?"}`);
-    } finally { await client.shutdown().catch(() => {}); }
-  });
-  if (!dryRun) console.log("gates off (.write-enabled removed)");
+      out.line(`created session=${sessionUri} provider=${state.provider ?? "?"} status=${state.status ?? "?"}`);
+      return { ...head, created: { session: sessionUri, provider: state.provider ?? null, status: state.status ?? null } };
+    })));
+  out.result(result);
 }
 /** One-connection spawn + first turn (observed host behaviour: the VS
  *  Code host deletes remote-created sessions with no chat/turn when the
@@ -435,210 +504,198 @@ async function cmdSpawn(rest: string[]): Promise<void> {
  *  createChat if the session has none → planPrompt/dispatchPrompt → wait
  *  on the same connection until the turn settles (idle/input-needed/error
  *  after in-progress) or --timeout-ms (default 600s). Single attempt. */
-async function cmdSpawnSend(rest: string[]): Promise<void> {
-  const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
+async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
   const tunnelSel = arg("--tunnel"), specFile = arg("--spec-file"), textFile = arg("--text-file"), ticketSha = arg("--ticket-sha256");
   const timeoutMs = Number(arg("--timeout-ms") ?? 600_000);
   const dryRun = rest.includes("--dry-run");
   if (!tunnelSel || !specFile || !textFile || !ticketSha) {
-    console.error(`Usage: ${COMMANDS["spawn-send"].usage}`);
-    process.exitCode = 1; return;
+    throw usageError(`Usage: ${COMMANDS["spawn-send"].usage}`, "spawn-send requires --tunnel, --spec-file, --text-file and --ticket-sha256");
   }
-  const specText = await readFile(specFile, "utf8");
-  const text = await readFile(textFile, "utf8");
-  let loaded: Awaited<ReturnType<typeof loadAttachment>>;
-  try { loaded = await loadAttachment(rest, !dryRun); } catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exitCode = 1; return; }
+  const specText = await readCallerFile("--spec-file", specFile);
+  const text = await readCallerFile("--text-file", textFile);
+  const loaded = await loadAttachment(rest, !dryRun);
   const combinedSha = sha256Hex(`${specText}\n${text}`);
-  if (ticketSha !== combinedSha) { console.error(`sha256 mismatch: ticket ${ticketSha} vs spec+text ${combinedSha} — aborting, nothing created, no gate files touched`); process.exitCode = 1; return; }
+  if (ticketSha !== combinedSha) throw new CliError("sha-mismatch", `sha256 mismatch: ticket ${ticketSha} vs spec+text ${combinedSha} — aborting, nothing created, no gate files touched`);
   let spec: { provider?: string; workingDirectories?: string[]; agent?: string };
-  try { spec = JSON.parse(specText) as typeof spec; } catch { console.error(`spec file is not valid JSON: ${specFile}`); process.exitCode = 1; return; }
+  try { spec = JSON.parse(specText) as typeof spec; } catch { throw new CliError("usage", `spec file is not valid JSON: ${specFile}`); }
   const sessionUri = `ahp-session:/${randomUUID()}`;
   const chatUri = `ahp-chat:/${randomUUID()}`;
   const connectorDir = stateDir();
-  await withSpawnGate(connectorDir, [sessionUri, chatUri], dryRun, async (gate) => {
-    const token = await access();
-    const list = await tunnels.listAgentHostTunnels(token);
-    const tunnel = pick(list, tunnelSel);
-    if (!isOnline(tunnel)) { console.error(`tunnel offline: ${tunnel.name}`); process.exitCode = 1; return; }
-    const target = await tunnels.resolveConnectTarget(token, tunnel);
-    const { transport } = await openTunnelTransport(target, { writeGate: gate });
-    const client = new AhpClient(transport);
-    try {
-      client.connect();
-      await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+  const result = await afterGates(out, dryRun, GATES_OFF_SPAWN, () => withSpawnGate(connectorDir, [sessionUri, chatUri], dryRun, (gate) =>
+    withHost(tunnelSel, gate, async (client, tunnel): Promise<Record<string, unknown>> => {
       const createParams = { channel: sessionUri, ...(spec.provider ? { provider: spec.provider } : {}), ...(spec.workingDirectories?.length ? { workingDirectories: spec.workingDirectories } : {}) };
       const model = loadModelSelection(rest);
-      console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(createParams)} then send textSha256=${sha256Hex(text)} chars=${text.length}${modelNote(model)}${spec.agent ? ` agent=${spec.agent}` : ""}`);
-      if (dryRun || !gate) { console.log("dry-run: nothing created, nothing sent"); return; }
+      const textSha = sha256Hex(text);
+      out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(createParams)} then send textSha256=${textSha} chars=${text.length}${modelNote(model)}${spec.agent ? ` agent=${spec.agent}` : ""}`);
+      const head: Record<string, unknown> = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, create: createParams, textSha256: textSha, chars: text.length, model: modelJson(model), agent: spec.agent ?? null, ...(loaded ? { attachSha256: loaded.attachSha } : {}) };
+      if (dryRun || !gate) { out.line("dry-run: nothing created, nothing sent"); return head; }
       await client.request("createSession", createParams as never);
       const { result } = await client.subscribe(sessionUri);
       const state = (result as { snapshot: { state: SessionState } }).snapshot.state;
       const hasChat = Boolean(state.defaultChat ?? state.chats?.[0]?.resource);
       if (!hasChat) {
         await client.request("createChat", { channel: sessionUri, chat: chatUri } as never);
-        console.log(`created chat=${chatUri} (session had none)`);
+        out.line(`created chat=${chatUri} (session had none)`);
+        head.createdChat = chatUri;
       }
       await client.unsubscribe(sessionUri).catch(() => {});
       const planned = await planPrompt(client, { sessionUri, text, ...(loaded ? { attachments: [loaded.attachment] } : {}), model, agent: spec.agent });
       gate.channels.add(planned.plan.chatUri);
       const dispatched = await dispatchPrompt(client, planned);
-      console.log(`created session=${sessionUri} chat=${planned.plan.chatUri} turnId=${dispatched.turnId} verified=${dispatched.verified}`);
-      if (!dispatched.verified) { console.error("verify timeout: outcome UNKNOWN — do not retry without explicit approval"); process.exitCode = 1; await planned.chatTracker.close(); await planned.sessionTracker.close(); return; }
+      out.line(`created session=${sessionUri} chat=${planned.plan.chatUri} turnId=${dispatched.turnId} verified=${dispatched.verified}`);
+      Object.assign(head, { session: sessionUri, chat: planned.plan.chatUri, turnId: dispatched.turnId, verified: dispatched.verified });
+      if (!dispatched.verified) {
+        await planned.chatTracker.close(); await planned.sessionTracker.close();
+        throw new CliError("timeout", "verify timeout: outcome UNKNOWN — do not retry without explicit approval", { extra: head });
+      }
       // Stay connected until the turn settles: disconnecting with no settled
       // turn is exactly what got probe sessions deleted host-side.
       // Settle signal: chat-level activeTurn seen then cleared (session
       // status alone missed the flip on the 2026-12-03 live run — the turn
       // completed and titled the session while status stayed idle).
       const deadline = Date.now() + timeoutMs;
-      let sawActive = false; let finalStatus = "unknown";
+      let sawActive = false; let finalStatus = "unknown"; let timedOut = false; let status = "unknown";
       for (;;) {
-        const status = decodeStatus(planned.sessionTracker.state.status as unknown as number).ahpStatus;
+        status = decodeStatus(planned.sessionTracker.state.status as unknown as number).ahpStatus;
         const activeTurn = (planned.chatTracker.state as { activeTurn?: unknown }).activeTurn;
         if (activeTurn || status === "in_progress") sawActive = true;
         if (sawActive && !activeTurn && status !== "in_progress") { finalStatus = status; break; }
-        if (Date.now() >= deadline) { finalStatus = `${status} (wait timeout ${timeoutMs}ms)`; process.exitCode = 2; break; }
+        if (Date.now() >= deadline) { finalStatus = `${status} (wait timeout ${timeoutMs}ms)`; timedOut = true; break; }
         await new Promise((r) => setTimeout(r, 500));
       }
-      console.log(`settled session=${sessionUri} status=${finalStatus}`);
+      out.line(`settled session=${sessionUri} status=${finalStatus}`);
       await planned.chatTracker.close(); await planned.sessionTracker.close();
-    } finally { await client.shutdown().catch(() => {}); }
-  });
-  if (!dryRun) console.log("gates off (.write-enabled removed)");
+      head.settled = { status, timedOut };
+      // Settle timeout: exit 2, no extra stderr line (human-mode behaviour).
+      if (timedOut) throw new CliError("timeout", `turn did not settle within ${timeoutMs}ms (status=${status})`, { exitCode: 2, extra: head, quietHuman: true });
+      return head;
+    })));
+  out.result(result);
 }
 /** List agents + models + per-model config schemas from root state (read-only).
  *  Model/effort selection is per-message (Message.model = ModelSelection
  *  {id, config}); this is how a sender picks intentionally instead of
  *  relying on host defaults (2026-12-03: spawns without a model failed
  *  until the user clicked Try Again, which supplies one). */
-async function cmdModels(rest: string[]): Promise<void> {
-  const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
-  const tunnelSel = arg("--tunnel");
-  const token = await access();
-  const list = await tunnels.listAgentHostTunnels(token);
-  const tunnel = pick(list, tunnelSel);
-  if (!isOnline(tunnel)) { console.error(`tunnel offline: ${tunnel.name}`); process.exitCode = 1; return; }
-  const target = await tunnels.resolveConnectTarget(token, tunnel);
-  const { transport } = await openTunnelTransport(target);
-  const client = new AhpClient(transport);
-  try {
-    client.connect();
-    await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+async function cmdModels(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  await withHost(argOf(rest)("--tunnel"), undefined, async (client, tunnel) => {
     const { result } = await client.subscribe("ahp-root://");
     const state = (result as { snapshot: { state: { agents?: Array<{ provider: string; displayName: string; models: Array<{ id: string; name: string; configSchema?: unknown }> }> } } }).snapshot.state;
-    console.log(`Host: ${tunnel.name} (${tunnel.tunnelId})`);
+    out.line(`Host: ${tunnel.name} (${tunnel.tunnelId})`);
     for (const a of state.agents ?? []) {
-      console.log(`agent provider=${a.provider} name=${a.displayName}`);
+      out.line(`agent provider=${a.provider} name=${a.displayName}`);
       for (const m of a.models ?? []) {
-        console.log(`  model id=${m.id} name=${m.name}`);
-        if (m.configSchema) console.log(`    configSchema=${JSON.stringify(m.configSchema)}`);
+        out.line(`  model id=${m.id} name=${m.name}`);
+        if (m.configSchema) out.line(`    configSchema=${JSON.stringify(m.configSchema)}`);
       }
     }
-  } finally { await client.shutdown().catch(() => {}); }
+    out.result({
+      host: tunnel.name, tunnelId: tunnel.tunnelId,
+      agents: (state.agents ?? []).map((a) => ({ provider: a.provider, displayName: a.displayName, models: (a.models ?? []).map((m) => ({ id: m.id, name: m.name, ...(m.configSchema ? { configSchema: m.configSchema } : {}) })) })),
+    });
+  });
 }
 /** List custom agents from a session's customizations (read-only).
  *  Custom agents live on session state, not root — without --session the
  *  most recently modified session is used. Selection is per-message
  *  (Message.agent = {uri}); see docs/agent-selection.md. */
-async function cmdAgents(rest: string[]): Promise<void> {
-  const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
-  const tunnelSel = arg("--tunnel");
+async function cmdAgents(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
   let sessionUri = arg("--session");
-  const asJson = rest.includes("--json");
-  const token = await access();
-  const list = await tunnels.listAgentHostTunnels(token);
-  const tunnel = pick(list, tunnelSel);
-  if (!isOnline(tunnel)) { console.error(`tunnel offline: ${tunnel.name}`); process.exitCode = 1; return; }
-  const target = await tunnels.resolveConnectTarget(token, tunnel);
-  const { transport } = await openTunnelTransport(target);
-  const client = new AhpClient(transport);
-  try {
-    client.connect();
-    await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+  await withHost(arg("--tunnel"), undefined, async (client, tunnel) => {
     if (!sessionUri) {
       const { result } = await client.subscribe("ahp-root://");
       const root = (result as { snapshot: { state: { activeSessions?: Array<{ resource: string; modifiedAt?: string }> } } }).snapshot.state;
       const sessions = [...(root.activeSessions ?? [])].sort((a, b) => (b.modifiedAt ?? "").localeCompare(a.modifiedAt ?? ""));
       sessionUri = sessions[0]?.resource;
-      if (!sessionUri) { console.error("no sessions on host to read customizations from; pass --session"); process.exitCode = 1; return; }
+      if (!sessionUri) throw new CliError("host-error", "no sessions on host to read customizations from; pass --session");
     }
     const { result } = await client.subscribe(sessionUri);
     const state = (result as { snapshot: { state: SessionState } }).snapshot.state;
     const agents = listCustomAgents(state);
-    if (asJson) {
-      console.log(JSON.stringify({ host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, agents }, null, 2));
-    } else {
-      console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} agents=${agents.length}`);
-      for (const a of agents) {
-        console.log(`agent name=${a.name} id=${a.id}${a.model ? ` modelPin=${a.model}` : ""}${a.enabled ? "" : " (disabled)"}`);
-        if (a.description) console.log(`  ${a.description.replace(/\s+/g, " ").slice(0, 160)}`);
-      }
+    out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} agents=${agents.length}`);
+    for (const a of agents) {
+      out.line(`agent name=${a.name} id=${a.id}${a.model ? ` modelPin=${a.model}` : ""}${a.enabled ? "" : " (disabled)"}`);
+      if (a.description) out.line(`  ${a.description.replace(/\s+/g, " ").slice(0, 160)}`);
     }
-  } finally { await client.shutdown().catch(() => {}); }
+    out.result({ host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, agents });
+  });
 }
 /** Block until a session reaches a target status. Exit 0 reached, 2 timeout. */
-async function cmdWait(rest: string[]): Promise<void> {
-  const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
+async function cmdWait(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
   const tunnelSel = arg("--tunnel"), sessionUri = arg("--session");
   const untilArg = arg("--until") ?? "any";
   const timeoutSecs = Number(arg("--timeout") ?? "600");
   if (!tunnelSel || !sessionUri || !["idle", "input-needed", "any"].includes(untilArg) || !(timeoutSecs > 0)) {
-    console.error("Usage: ahp-devtunnel-cli wait --tunnel <name|id> --session <ahp-session:/…> [--until idle|input-needed|any] [--timeout <secs>]");
-    process.exitCode = 1; return;
+    throw usageError("Usage: ahp-devtunnel-cli wait --tunnel <name|id> --session <ahp-session:/…> [--until idle|input-needed|any] [--timeout <secs>]", "wait requires --tunnel and --session; --until idle|input-needed|any; --timeout > 0");
   }
-  const token = await access();
-  const list = await tunnels.listAgentHostTunnels(token);
-  const tunnel = pick(list, tunnelSel);
-  if (!isOnline(tunnel)) { console.error(`tunnel offline: ${tunnel.name}`); process.exitCode = 1; return; }
-  const target = await tunnels.resolveConnectTarget(token, tunnel);
-  const { transport } = await openTunnelTransport(target);
-  const client = new AhpClient(transport);
-  try {
-    client.connect();
-    await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+  await withHost(tunnelSel, undefined, async (client) => {
     const r = await waitForSessionStatus(client, sessionUri, { until: untilArg as WaitTarget, timeoutMs: timeoutSecs * 1000 });
-    console.log(`${r.reached ? "reached" : "TIMEOUT"} status=${r.status} title=${JSON.stringify(r.title)} waited=${Math.round(r.waitedMs / 1000)}s`);
-    if (!r.reached) process.exitCode = 2;
-  } finally { await client.shutdown().catch(() => {}); }
+    out.line(`${r.reached ? "reached" : "TIMEOUT"} status=${r.status} title=${JSON.stringify(r.title)} waited=${Math.round(r.waitedMs / 1000)}s`);
+    const body = { session: sessionUri, until: untilArg, reached: r.reached, status: r.status, title: r.title, waitedMs: r.waitedMs };
+    // Timeout: exit 2, the TIMEOUT line above is the only human output (human-mode behaviour).
+    if (!r.reached) throw new CliError("timeout", `session did not reach ${untilArg} within ${timeoutSecs}s (status=${r.status})`, { exitCode: 2, extra: body, quietHuman: true });
+    out.result(body);
+  });
 }
 /** One table: every tunnel host (online?, session counts) + any direct-ws
  *  WebSocket hosts listed in AHP_HEALTH_RIGS (comma-separated ws:// URLs). */
-async function cmdHealth(): Promise<void> {
+async function cmdHealth(out: Output): Promise<void> {
+  gateHostCommands();
   const token = await access();
   const list = await tunnels.listAgentHostTunnels(token);
+  const hosts: Record<string, unknown>[] = [];
   for (const t of list) {
-    if (!isOnline(t)) { console.log(`offline  ${t.name}  id=${t.tunnelId} protocolv${t.protocolVersion}`); continue; }
+    const base = { host: t.name, tunnelId: t.tunnelId, protocolVersion: t.protocolVersion };
+    if (!isOnline(t)) { out.line(`offline  ${t.name}  id=${t.tunnelId} protocolv${t.protocolVersion}`); hosts.push({ ...base, state: "offline" }); continue; }
     try {
-      const { sessions } = await fetchSessions(t.tunnelId);
+      const { sessions, protocolVersion } = await fetchSessions(t.tunnelId);
       const b = statusBreakdown(sessions);
-      console.log(`online   ${t.name}  id=${t.tunnelId} protocolv${t.protocolVersion} — ${sessions.length} sessions: ${b.input_needed} input-needed, ${b.in_progress} in-progress, ${b.idle} idle, ${b.error} error`);
-    } catch (e) { console.log(`online?  ${t.name}  id=${t.tunnelId} — probe failed: ${e instanceof Error ? e.message : String(e)}`); }
+      out.line(`online   ${t.name}  id=${t.tunnelId} protocolv${t.protocolVersion} — ${sessions.length} sessions: ${b.input_needed} input-needed, ${b.in_progress} in-progress, ${b.idle} idle, ${b.error} error`);
+      hosts.push({ ...base, state: "online", ahpProtocolVersion: protocolVersion ?? null, sessionCount: sessions.length, breakdown: b });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      out.line(`online?  ${t.name}  id=${t.tunnelId} — probe failed: ${msg}`);
+      hosts.push({ ...base, state: "probe-failed", error: msg });
+    }
   }
-  const rigs = (process.env.AHP_HEALTH_RIGS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-  for (const url of rigs) {
-    const line = await new Promise<string>((resolve) => {
+  const rigsEnv = (process.env.AHP_HEALTH_RIGS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  const rigs: Record<string, unknown>[] = [];
+  for (const url of rigsEnv) {
+    const { line, rec } = await new Promise<{ line: string; rec: Record<string, unknown> }>((resolve) => {
       const ws = new WebSocket(url);
-      const done = (s: string) => { try { ws.close(); } catch { /* noop */ } resolve(s); };
-      const timer = setTimeout(() => done(`rig      ${url} — no answer in 5s`), 5000);
-      ws.once("error", (e) => { clearTimeout(timer); done(`rig      ${url} — error: ${e.message}`); });
+      const done = (line: string, rec: Record<string, unknown>) => { try { ws.close(); } catch { /* noop */ } resolve({ line, rec: { url, ...rec } }); };
+      const timer = setTimeout(() => done(`rig      ${url} — no answer in 5s`, { ok: false, error: "no answer in 5s" }), 5000);
+      ws.once("error", (e) => { clearTimeout(timer); done(`rig      ${url} — error: ${e.message}`, { ok: false, error: e.message }); });
       ws.once("open", () => ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientId: `${CLIENT_ID_PREFIX}-health`, protocolVersions: VERSIONS } })));
       ws.once("message", (data) => {
         clearTimeout(timer);
         try {
           const msg = JSON.parse(data.toString()) as { result?: { protocolVersion?: string; agents?: unknown[] }; error?: { message?: string } };
-          if (msg.error) done(`rig      ${url} — initialize error: ${msg.error.message ?? "unknown"}`);
-          else done(`rig      ${url} — negotiated ${msg.result?.protocolVersion ?? "?"} agents=${msg.result?.agents?.length ?? "?"}`);
-        } catch { done(`rig      ${url} — unparseable initialize reply`); }
+          if (msg.error) done(`rig      ${url} — initialize error: ${msg.error.message ?? "unknown"}`, { ok: false, error: `initialize error: ${msg.error.message ?? "unknown"}` });
+          else done(`rig      ${url} — negotiated ${msg.result?.protocolVersion ?? "?"} agents=${msg.result?.agents?.length ?? "?"}`, { ok: true, protocolVersion: msg.result?.protocolVersion ?? null, agents: msg.result?.agents?.length ?? null });
+        } catch { done(`rig      ${url} — unparseable initialize reply`, { ok: false, error: "unparseable initialize reply" }); }
       });
     });
-    console.log(line);
+    out.line(line);
+    rigs.push(rec);
   }
-  if (!rigs.length) console.log("(no direct-ws rigs configured — set AHP_HEALTH_RIGS=ws://host:port[,…] to include direct-WebSocket hosts)");
+  if (!rigsEnv.length) out.line("(no direct-ws rigs configured — set AHP_HEALTH_RIGS=ws://host:port[,…] to include direct-WebSocket hosts)");
+  out.result({ hosts, rigs, rigsConfigured: rigsEnv.length > 0 });
 }
 const HELP = new Set(["--help", "-h", "help"]);
 /** package.json version (one level up from src/ or dist/). */
 export function packageVersion(): string {
   return (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
 }
+/** Commands that accept --json (README "JSON output"). */
+export const JSON_COMMANDS = Object.keys(COMMANDS).filter((c) => COMMANDS[c].bools.includes("--json"));
 /** General help text, generated from the COMMANDS flag specs. Resolves the
  *  state dir without creating it. */
 export function generalUsage(): string {
@@ -651,37 +708,44 @@ export function generalUsage(): string {
     "",
     "  help [command] | --help | -h     show this help (or one command's usage)",
     "  --version | -V                   print the version",
+    `  --json                           exactly one JSON value on stdout, human text on stderr (${JSON_COMMANDS.join(", ")})`,
     "",
     `State directory: ${dir} (override with AHP_DEVTUNNEL_HOME)`,
   ].join("\n");
 }
 /** Entry point. Exported (with argv injectable) so tests can drive the
- *  guard paths in-process; the module itself has no side effects on import. */
+ *  guard paths in-process; the module itself has no side effects on import.
+ *  Every failure is rendered here (reportError): human mode prints the
+ *  message on stderr; --json prints `{error, message}` on stdout. */
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
+  resetJsonWriter();
   const [cmd, ...rest] = argv;
+  const out = new Output(rest.includes("--json"));
+  try {
+    await dispatch(cmd, rest, out);
+  } catch (e) {
+    reportError(out, e);
+  }
+}
+async function dispatch(cmd: string | undefined, rest: string[], out: Output): Promise<void> {
   // --help / --version: exit 0, no gates, no state dir created, no I/O.
   if (cmd === undefined || HELP.has(cmd)) {
-    const sub = cmd === "help" ? rest[0] : undefined;
-    if (sub && Object.hasOwn(COMMANDS, sub)) console.log(`Usage: ${COMMANDS[sub].usage}`);
-    else console.log(generalUsage());
+    const sub = cmd === "help" ? rest.find((a) => a !== "--json") : undefined;
+    const text = sub && Object.hasOwn(COMMANDS, sub) ? `Usage: ${COMMANDS[sub].usage}` : generalUsage();
+    out.line(text);
+    out.result({ usage: text });
     return;
   }
-  if (cmd === "--version" || cmd === "-V") { console.log(packageVersion()); return; }
-  if (Object.hasOwn(COMMANDS, cmd) && rest.some((a) => a === "--help" || a === "-h")) { console.log(`Usage: ${COMMANDS[cmd].usage}`); return; }
+  if (cmd === "--version" || cmd === "-V") { out.line(packageVersion()); out.result({ version: packageVersion() }); return; }
+  if (Object.hasOwn(COMMANDS, cmd) && rest.some((a) => a === "--help" || a === "-h")) {
+    const text = `Usage: ${COMMANDS[cmd].usage}`;
+    out.line(text); out.result({ command: cmd, usage: text }); return;
+  }
   // Flag validation first: before gates, tokens, or any network I/O.
-  try { validateFlags(cmd ?? "", rest); }
-  catch (e) {
-    if (e instanceof FlagError) { console.error(`${e.message}\nUsage: ${e.usage}`); process.exitCode = 1; return; }
-    throw e;
-  }
-  const tunnelArg = rest.includes("--tunnel") ? rest[rest.indexOf("--tunnel") + 1] : undefined;
+  // FlagError → reportError (usage code; the usage line stays on stderr).
+  validateFlags(cmd, rest);
   if (cmd === "auth") return cmdAuth();
-  if (cmd === "hosts") {
-    const list = await tunnels.listAgentHostTunnels(await access());
-    if (!list.length) console.log("No agent-host tunnels (protocol >= 5) found.");
-    for (const t of list) console.log(`${isOnline(t) ? "online " : "offline"}  ${t.name}  id=${t.tunnelId} cluster=${t.clusterId} protocolv${t.protocolVersion} connections=${t.hostConnectionCount}`);
-    return;
-  }
+  if (cmd === "hosts") return cmdHosts(out);
   if (cmd === "disconnect") {
     const already = isDisconnected();
     setDisconnected();
@@ -705,35 +769,20 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       : "connected — no .disconnected flag; the connector may connect to your AHP hosts.");
     return;
   }
-  if (cmd === "probe" || cmd === "sync") {
-    if (!gateHostCommands()) return;
-    const { tunnel, sessions, protocolVersion } = await fetchSessions(tunnelArg);
-    console.log(formatProbeLine(tunnel, sessions, protocolVersion));
-    if (cmd === "sync") {
-      if (!rest.includes("--dry-run")) { console.error("sync currently supports --dry-run only (no artifact calls yet)"); process.exitCode = 1; return; }
-      console.log(JSON.stringify(sessions.map((s) => ({ externalKey: s.externalKey, isArchived: s.isArchived, sessionRecord: toSessionRecordArgs(s, null) })), null, 2));
-    }
-    return;
-  }
-  if (cmd === "enrich") {
-    if (!gateHostCommands()) return;
-    const sf = rest.includes("--sessions-file") ? rest[rest.indexOf("--sessions-file") + 1] : undefined;
-    const of = rest.includes("--out") ? rest[rest.indexOf("--out") + 1] : undefined;
-    return cmdEnrich(tunnelArg, sf, of);
-  }
-  if (cmd === "prompt") { if (!gateHostCommands()) return; return cmdPrompt(rest); }
-  if (cmd === "archive") { if (!gateHostCommands()) return; return cmdArchive(rest); }
-  if (cmd === "send") { if (!gateHostCommands()) return; return cmdSend(rest); }
-  if (cmd === "spawn") { if (!gateHostCommands()) return; return cmdSpawn(rest); }
-  if (cmd === "spawn-send") { if (!gateHostCommands()) return; return cmdSpawnSend(rest); }
-  if (cmd === "models") { if (!gateHostCommands()) return; return cmdModels(rest); }
-  if (cmd === "agents") { if (!gateHostCommands()) return; return cmdAgents(rest); }
-  if (cmd === "fanout") { if (!gateHostCommands()) return; return cmdFanout(rest); }
-  if (cmd === "read") { if (!gateHostCommands()) return; return cmdRead(rest); }
-  if (cmd === "wait") { if (!gateHostCommands()) return; return cmdWait(rest); }
-  if (cmd === "health") { if (!gateHostCommands()) return; return cmdHealth(); }
-  console.error(`unknown command: ${cmd}\n${generalUsage()}`);
-  process.exitCode = 1;
+  if (cmd === "probe" || cmd === "sync") return cmdProbeSync(cmd, rest, out);
+  if (cmd === "enrich") return cmdEnrich(rest, out);
+  if (cmd === "prompt") return cmdPrompt(rest, out);
+  if (cmd === "archive") return cmdArchive(rest, out);
+  if (cmd === "send") return cmdSend(rest, out);
+  if (cmd === "spawn") return cmdSpawn(rest, out);
+  if (cmd === "spawn-send") return cmdSpawnSend(rest, out);
+  if (cmd === "models") return cmdModels(rest, out);
+  if (cmd === "agents") return cmdAgents(rest, out);
+  if (cmd === "fanout") return cmdFanout(rest, out);
+  if (cmd === "read") return cmdRead(rest, out);
+  if (cmd === "wait") return cmdWait(rest, out);
+  if (cmd === "health") return cmdHealth(out);
+  throw new CliError("usage", `unknown command: ${cmd}`, { stderrOnly: generalUsage() });
 }
 /** True when this module is the process entry (node/tsx src/cli.ts, or a
  *  symlinked bin), false when imported (tests). */
