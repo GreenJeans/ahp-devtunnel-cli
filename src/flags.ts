@@ -40,6 +40,10 @@ export const COMMANDS: Record<string, CommandFlags> = {
     values: [T, "--session", "--text-file", "--ticket-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run"],
     usage: "cli send --tunnel <name|id> --session <ahp-session:/…> --text-file <path> --ticket-sha256 <hex> [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--dry-run]",
   },
+  archive: {
+    values: [T, "--session", "--confirm-sha256", "--expect-title"], bools: ["--dry-run", "--unarchive"],
+    usage: "cli archive --tunnel <name|id> --session <ahp-session:/…> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>]",
+  },
   spawn: { values: [T, "--spec-file", "--ticket-sha256"], bools: ["--dry-run"], usage: "cli spawn --tunnel <name|id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]" },
   "spawn-send": {
     // No --agent: spawn-send takes the agent from the spec JSON so the ticket hash covers it.
