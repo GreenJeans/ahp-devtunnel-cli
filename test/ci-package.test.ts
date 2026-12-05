@@ -28,7 +28,7 @@ test("package.json: publishable, ships built dist (not src), bin -> dist/cli.js"
   assert.match(pkg.scripts?.prepack ?? "", /npm run build/);
   assert.match(pkg.scripts?.build ?? "", /tsc -p tsconfig\.build\.json/);
   assert.equal(pkg.engines?.node, ">=22");
-  assert.equal(pkg.version, "0.1.0");
+  assert.match(pkg.version ?? "", /^\d+\.\d+\.\d+$/);
   assert.match(pkg.repository?.url ?? "", /GreenJeans\/ahp-devtunnel-cli/);
 });
 

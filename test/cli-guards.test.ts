@@ -14,11 +14,12 @@ import { tmpdir } from "node:os"; import { join } from "node:path";
 import { main } from "../src/cli.js";
 import { sha256Hex } from "../src/prompt.js";
 import { DISCONNECTED_MESSAGE } from "../src/connection.js";
+import { LEGACY_DIR } from "../src/state-dir.js";
 
 // Set before any stateDir() call; node --test runs each file in its own process.
 const CONNECTOR_DIR = mkdtempSync(join(tmpdir(), "ahp-cli-guard-state-"));
 process.env.AHP_DEVTUNNEL_HOME = CONNECTOR_DIR;
-const FLAG = { disconnected: join(CONNECTOR_DIR, ".disconnected"), writeEnabled: join(CONNECTOR_DIR, ".write-enabled"), writeSessions: join(CONNECTOR_DIR, ".write-sessions") };
+const FLAG = { disconnected: join(CONNECTOR_DIR, ".disconnected"), legacyDisconnected: join(LEGACY_DIR, ".disconnected"), writeEnabled: join(CONNECTOR_DIR, ".write-enabled"), writeSessions: join(CONNECTOR_DIR, ".write-sessions") };
 const CONNECTOR_FILES = new Set(Object.values(FLAG));
 const SESSION_URI = "ahp-session:/b4b4b4b4-0000-4000-8000-000000000001";
 
@@ -32,10 +33,11 @@ async function runCli(argv: string[], present: (keyof typeof FLAG)[] = [], sessi
   const connectorWrites: string[] = [];
   const out: string[] = []; const err: string[] = [];
   let fetches = 0;
-  const realExists = fs.existsSync.bind(fs), realRead = fs.readFileSync.bind(fs), realWrite = fs.writeFileSync.bind(fs), realRm = fs.rmSync.bind(fs);
+  const realExists = fs.existsSync.bind(fs), realRead = fs.readFileSync.bind(fs), realWrite = fs.writeFileSync.bind(fs), realRm = fs.rmSync.bind(fs), realChmod = fs.chmodSync.bind(fs);
   mock.method(fs, "existsSync", (p: fs.PathLike) => (CONNECTOR_FILES.has(String(p)) ? presentPaths.has(String(p)) : realExists(p)));
   mock.method(fs, "readFileSync", ((p: fs.PathOrFileDescriptor, o?: unknown) => (CONNECTOR_FILES.has(String(p)) ? (String(p) === FLAG.writeSessions ? sessions : "") : realRead(p, o as never))) as typeof fs.readFileSync);
   mock.method(fs, "writeFileSync", ((p: fs.PathOrFileDescriptor, d: string, o?: unknown) => { if (CONNECTOR_FILES.has(String(p))) { connectorWrites.push(`write ${String(p)}`); return; } realWrite(p, d, o as never); }) as typeof fs.writeFileSync);
+  mock.method(fs, "chmodSync", ((p: fs.PathLike, m: fs.Mode) => { if (CONNECTOR_FILES.has(String(p))) { connectorWrites.push(`chmod ${String(p)}`); return; } realChmod(p, m); }) as typeof fs.chmodSync);
   mock.method(fs, "rmSync", ((p: fs.PathLike, o?: fs.RmOptions) => { if (CONNECTOR_FILES.has(String(p))) { connectorWrites.push(`rm ${String(p)}`); return; } realRm(p, o); }) as typeof fs.rmSync);
   syncBuiltinESMExports();
   mock.method(globalThis, "fetch", async () => { fetches++; throw new Error("network disabled in guard tests"); });
@@ -163,8 +165,8 @@ test("kill-switch gating: connection reports state; connect/disconnect toggle th
   let r = await runCli(["connection"], ["disconnected"]);
   assert.match(r.out, /^disconnected —/); assert.equal(r.exitCode, undefined);
   r = await runCli(["connect"], ["disconnected"]);
-  assert.deepEqual(r.connectorWrites, [`rm ${FLAG.disconnected}`]);
+  assert.deepEqual(r.connectorWrites, [`rm ${FLAG.disconnected}`, `rm ${FLAG.legacyDisconnected}`]);
   r = await runCli(["disconnect"], []);
-  assert.deepEqual(r.connectorWrites, [`write ${FLAG.disconnected}`]);
+  assert.deepEqual(r.connectorWrites, [`write ${FLAG.disconnected}`, `chmod ${FLAG.disconnected}`]);
   assert.equal(r.fetches, 0);
 });

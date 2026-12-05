@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { fileURLToPath } from "node:url"; import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url"; import { basename, join } from "node:path";
 import { AhpClient } from "@microsoft/agent-host-protocol/client";
 import * as AhpTypes from "@microsoft/agent-host-protocol";
 import { GitHubDeviceAuth, Secret } from "./github-device-auth.js";
