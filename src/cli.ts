@@ -19,11 +19,14 @@ import { fetchSessionTurns, formatTurns } from "./read.js";
 import { withWriteFlag, withWriteGateFiles } from "./gate-files.js";
 import { waitForSessionStatus, type WaitTarget } from "./wait.js";
 import { collectFanout, formatFanout } from "./fanout.js";
+import { formatProbeLine } from "./probe.js";
 import WebSocket from "ws";
 
 const TOKEN_PATH = join(dirname(fileURLToPath(import.meta.url)), "..", ".tokens.json");
 const auth = new GitHubDeviceAuth(); const tunnels = new DevTunnelsClient();
 const VERSIONS = (AhpTypes as { SUPPORTED_PROTOCOL_VERSIONS?: readonly string[] }).SUPPORTED_PROTOCOL_VERSIONS ?? ["1.0.0", "0.9.0"];
+/** AHP initialize clientId prefix (a UUID or role suffix is appended). */
+const CLIENT_ID_PREFIX = "ahp-devtunnel-cli";
 
 async function cmdAuth(): Promise<void> {
   const code = await auth.start();
@@ -49,7 +52,7 @@ function pick(list: TunnelInfo[], sel?: string): TunnelInfo {
   if (!t) throw new Error(sel ? `No tunnel matching '${sel}'` : "No agent-host tunnels found");
   return t;
 }
-async function fetchSessions(sel?: string): Promise<{ tunnel: TunnelInfo; sessions: MappedSession[] }> {
+async function fetchSessions(sel?: string): Promise<{ tunnel: TunnelInfo; sessions: MappedSession[]; protocolVersion: string | undefined }> {
   const token = await access();
   const list = await tunnels.listAgentHostTunnels(token);
   const tunnel = pick(list, sel);
@@ -58,13 +61,14 @@ async function fetchSessions(sel?: string): Promise<{ tunnel: TunnelInfo; sessio
   const client = new AhpClient(transport);
   try {
     client.connect();
-    await client.initialize({ clientId: `muse-ahp-connector-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+    const init = await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+    const protocolVersion = (init as { protocolVersion?: string } | undefined)?.protocolVersion;
     const items: AhpTypes.SessionSummary[] = []; let cursor: string | undefined;
     do {
       const page = await client.request("listSessions", { channel: "ahp-root://", limit: 100, ...(cursor ? { cursor } : {}) } as never);
       items.push(...(page.items as AhpTypes.SessionSummary[])); cursor = (page as { nextCursor?: string }).nextCursor;
     } while (cursor);
-    return { tunnel, sessions: items.map((s) => mapSession({ tunnelId: tunnel.tunnelId, name: tunnel.name }, s)) };
+    return { tunnel, sessions: items.map((s) => mapSession({ tunnelId: tunnel.tunnelId, name: tunnel.name }, s)), protocolVersion };
   } finally { await client.shutdown().catch(() => {}); }
 }
 /** Enrich every unarchived session on each online tunnel (or one selected
@@ -90,7 +94,7 @@ async function cmdEnrich(sel?: string, sessionsFile?: string, outFile?: string):
     const client = new AhpClient(transport);
     try {
       client.connect();
-      await client.initialize({ clientId: `muse-ahp-connector-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+      await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
       const items: AhpTypes.SessionSummary[] = []; let cursor: string | undefined;
       do {
         const page = await client.request("listSessions", { channel: "ahp-root://", limit: 100, ...(cursor ? { cursor } : {}) } as never);
@@ -128,7 +132,7 @@ async function cmdRead(rest: string[]): Promise<void> {
   const client = new AhpClient(transport);
   try {
     client.connect();
-    await client.initialize({ clientId: `muse-ahp-connector-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+    await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
     const read = await fetchSessionTurns(client, sessionUri);
     const rendered = formatTurns(read, lastN);
     if (outFile) { await writeFile(outFile, rendered); console.log(`${outFile}: ${read.turns.length} turns total, ${lastN ?? read.turns.length} rendered`); }
@@ -156,7 +160,7 @@ async function cmdFanout(rest: string[]): Promise<void> {
   const client = new AhpClient(transport);
   try {
     client.connect();
-    await client.initialize({ clientId: `muse-ahp-connector-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+    await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
     const items: AhpTypes.SessionSummary[] = []; let cursor: string | undefined;
     do {
       const page = await client.request("listSessions", { channel: "ahp-root://", limit: 100, ...(cursor ? { cursor } : {}) } as never);
@@ -239,7 +243,7 @@ async function runPromptFlow(opts: { tunnelSel: string; sessionUri: string; text
   const client = new AhpClient(transport);
   try {
     client.connect();
-    await client.initialize({ clientId: `muse-ahp-connector-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+    await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
     const planned = await planPrompt(client, { sessionUri, text, expectTitle, attachments, model, agent });
     const agentNote = planned.plan.agent ? ` agent=${planned.plan.agent.name} (${planned.plan.agent.uri})${planned.plan.agent.model ? ` agentModelPin=${planned.plan.agent.model}` : ""}` : "";
     console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} chat=${planned.plan.chatUri} textSha256=${textSha} chars=${text.length}${agentNote}${attachSha ? ` attachSha256=${attachSha} attachChars=${attachments?.[0]?.modelRepresentation.length ?? 0}` : ""}`);
@@ -316,7 +320,7 @@ async function cmdSpawn(rest: string[]): Promise<void> {
     const client = new AhpClient(transport);
     try {
       client.connect();
-      await client.initialize({ clientId: `muse-ahp-connector-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+      await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
       const params = { channel: sessionUri, ...(spec.provider ? { provider: spec.provider } : {}), ...(spec.workingDirectories?.length ? { workingDirectories: spec.workingDirectories } : {}) };
       console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(params)} specSha256=${specSha}`);
       if (dryRun) { console.log("dry-run: nothing created"); return; }
@@ -366,7 +370,7 @@ async function cmdSpawnSend(rest: string[]): Promise<void> {
     const client = new AhpClient(transport);
     try {
       client.connect();
-      await client.initialize({ clientId: `muse-ahp-connector-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+      await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
       const createParams = { channel: sessionUri, ...(spec.provider ? { provider: spec.provider } : {}), ...(spec.workingDirectories?.length ? { workingDirectories: spec.workingDirectories } : {}) };
       console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(createParams)} then send textSha256=${sha256Hex(text)} chars=${text.length}${spec.agent ? ` agent=${spec.agent}` : ""}`);
       if (dryRun) { console.log("dry-run: nothing created, nothing sent"); return; }
@@ -422,7 +426,7 @@ async function cmdModels(rest: string[]): Promise<void> {
   const client = new AhpClient(transport);
   try {
     client.connect();
-    await client.initialize({ clientId: `muse-ahp-connector-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+    await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
     const { result } = await client.subscribe("ahp-root://");
     const state = (result as { snapshot: { state: { agents?: Array<{ provider: string; displayName: string; models: Array<{ id: string; name: string; configSchema?: unknown }> }> } } }).snapshot.state;
     console.log(`Host: ${tunnel.name} (${tunnel.tunnelId})`);
@@ -438,7 +442,7 @@ async function cmdModels(rest: string[]): Promise<void> {
 /** List custom agents from a session's customizations (read-only).
  *  Custom agents live on session state, not root — without --session the
  *  most recently modified session is used. Selection is per-message
- *  (Message.agent = {uri}); see AGENT-SELECTION-DESIGN-2026-12-03.md. */
+ *  (Message.agent = {uri}); see docs/agent-selection.md. */
 async function cmdAgents(rest: string[]): Promise<void> {
   const arg = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
   const tunnelSel = arg("--tunnel");
@@ -453,7 +457,7 @@ async function cmdAgents(rest: string[]): Promise<void> {
   const client = new AhpClient(transport);
   try {
     client.connect();
-    await client.initialize({ clientId: `muse-ahp-connector-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+    await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
     if (!sessionUri) {
       const { result } = await client.subscribe("ahp-root://");
       const root = (result as { snapshot: { state: { activeSessions?: Array<{ resource: string; modifiedAt?: string }> } } }).snapshot.state;
@@ -494,7 +498,7 @@ async function cmdWait(rest: string[]): Promise<void> {
   const client = new AhpClient(transport);
   try {
     client.connect();
-    await client.initialize({ clientId: `muse-ahp-connector-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+    await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
     const r = await waitForSessionStatus(client, sessionUri, { until: untilArg as WaitTarget, timeoutMs: timeoutSecs * 1000 });
     console.log(`${r.reached ? "reached" : "TIMEOUT"} status=${r.status} title=${JSON.stringify(r.title)} waited=${Math.round(r.waitedMs / 1000)}s`);
     if (!r.reached) process.exitCode = 2;
@@ -520,7 +524,7 @@ async function cmdHealth(): Promise<void> {
       const done = (s: string) => { try { ws.close(); } catch { /* noop */ } resolve(s); };
       const timer = setTimeout(() => done(`rig      ${url} — no answer in 5s`), 5000);
       ws.once("error", (e) => { clearTimeout(timer); done(`rig      ${url} — error: ${e.message}`); });
-      ws.once("open", () => ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientId: "muse-ahp-health", protocolVersions: VERSIONS } })));
+      ws.once("open", () => ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientId: `${CLIENT_ID_PREFIX}-health`, protocolVersions: VERSIONS } })));
       ws.once("message", (data) => {
         clearTimeout(timer);
         try {
@@ -569,9 +573,8 @@ async function main(): Promise<void> {
   }
   if (cmd === "probe" || cmd === "sync") {
     if (!gateHostCommands()) return;
-    const { tunnel, sessions } = await fetchSessions(tunnelArg);
-    const b = statusBreakdown(sessions);
-    console.log(`Host: ${tunnel.name} (${tunnel.tunnelId}) — ${sessions.length} sessions: ${b.input_needed} input-needed, ${b.in_progress} in-progress, ${b.idle} idle, ${b.error} error, ${b.unknown} unknown; ${sessions.filter((s) => s.isArchived).length} archived (AHP flag)`);
+    const { tunnel, sessions, protocolVersion } = await fetchSessions(tunnelArg);
+    console.log(formatProbeLine(tunnel, sessions, protocolVersion));
     if (cmd === "sync") {
       if (!rest.includes("--dry-run")) { console.error("sync currently supports --dry-run only (no artifact calls yet)"); process.exitCode = 1; return; }
       console.log(JSON.stringify(sessions.map((s) => ({ externalKey: s.externalKey, isArchived: s.isArchived, sessionRecord: toSessionRecordArgs(s, null) })), null, 2));

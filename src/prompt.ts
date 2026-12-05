@@ -45,7 +45,7 @@ export interface ModelSelection {
  *  matches an AgentCustomization.uri from session state customizations.
  *  Absent = provider default. List agents via `cli agents`; selection is
  *  intentional per task class — see
- *  AGENT-SELECTION-DESIGN-2026-12-03.md for the task-class map. */
+ *  docs/agent-selection.md. */
 export interface AgentSelection {
   uri: string;
 }
@@ -165,7 +165,7 @@ export class CanaryError extends Error {
 }
 
 /** Resolve + canary-check the target. Reads only; dispatches nothing.
- *  Throws CanaryError on any mismatch (caller aborts, §8). */
+ *  Throws CanaryError on any mismatch (caller aborts). */
 export async function planPrompt(
   client: AhpClient,
   args: { sessionUri: string; text: string; expectTitle?: string; turnId?: string; startedAt?: string; attachments?: SimpleAttachment[]; model?: ModelSelection; agent?: string },
