@@ -60,7 +60,7 @@ function pick(list: TunnelInfo[], sel?: string): TunnelInfo {
   return t;
 }
 const argOf = (rest: string[]) => (name: string): string | undefined => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
-/** Usage error: the human text (unchanged pre-B11 stderr line) stays
+/** Usage error: the human text (the human-mode stderr line) stays
  *  stderr-only; the --json error message is the short reason. */
 function usageError(humanText: string, reason: string): CliError {
   return new CliError("usage", humanText, { jsonMessage: reason });
@@ -418,7 +418,7 @@ async function runPromptFlow(out: Output, opts: { tunnelSel: string; sessionUri:
   });
 }
 /** After a gated live call: the human "gates off" line (only for the
- *  controlled failures that printed it before B11, plus success), and the
+ *  controlled failures that print it in human mode, plus success), and the
  *  gatesOff fact folded into the --json result/error instead of stdout. */
 const GATES_OFF_SEND = "gates off (.write-enabled removed, .write-sessions restored)";
 const GATES_OFF_SPAWN = "gates off (.write-enabled removed)";
@@ -568,7 +568,7 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
       out.line(`settled session=${sessionUri} status=${finalStatus}`);
       await planned.chatTracker.close(); await planned.sessionTracker.close();
       head.settled = { status, timedOut };
-      // Settle timeout: exit 2, no extra stderr line (pre-B11 behaviour).
+      // Settle timeout: exit 2, no extra stderr line (human-mode behaviour).
       if (timedOut) throw new CliError("timeout", `turn did not settle within ${timeoutMs}ms (status=${status})`, { exitCode: 2, extra: head, quietHuman: true });
       return head;
     })));
@@ -639,7 +639,7 @@ async function cmdWait(rest: string[], out: Output): Promise<void> {
     const r = await waitForSessionStatus(client, sessionUri, { until: untilArg as WaitTarget, timeoutMs: timeoutSecs * 1000 });
     out.line(`${r.reached ? "reached" : "TIMEOUT"} status=${r.status} title=${JSON.stringify(r.title)} waited=${Math.round(r.waitedMs / 1000)}s`);
     const body = { session: sessionUri, until: untilArg, reached: r.reached, status: r.status, title: r.title, waitedMs: r.waitedMs };
-    // Timeout: exit 2, the TIMEOUT line above is the only human output (pre-B11 behaviour).
+    // Timeout: exit 2, the TIMEOUT line above is the only human output (human-mode behaviour).
     if (!r.reached) throw new CliError("timeout", `session did not reach ${untilArg} within ${timeoutSecs}s (status=${r.status})`, { exitCode: 2, extra: body, quietHuman: true });
     out.result(body);
   });

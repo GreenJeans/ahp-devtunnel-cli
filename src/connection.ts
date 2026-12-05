@@ -13,7 +13,7 @@ export const FLAG_FILENAME = ".disconnected";
 /** Resolved per call so AHP_DEVTUNNEL_HOME changes (tests) are honoured.
  *  Read-only resolution: checking the switch never creates the state dir. */
 export function defaultFlagPath(o: StateDirEnv = {}): string { return stateReadPath(FLAG_FILENAME, o); }
-/** Pre-B10 flag location (git-checkout package root). Still honoured by the
+/** Legacy flag location (git-checkout package root). Still honoured by the
  *  default check so a user who toggled off before the state-dir move can't
  *  silently reconnect once the platform dir exists (fail closed). */
 export function legacyFlagPath(o: StateDirEnv = {}): string { return join(o.legacyDir ?? LEGACY_DIR, FLAG_FILENAME); }

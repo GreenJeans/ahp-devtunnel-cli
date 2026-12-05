@@ -1,4 +1,4 @@
-/** `--json` output discipline (B11). One writer for every command:
+/** `--json` output discipline. One writer for every command:
  *
  *  - `emitJson(value)` writes exactly one JSON value (object or array) to
  *    stdout. A second call in the same run is an internal error, so a
@@ -7,7 +7,7 @@
  *    `{ "error": <code>, "message": <text>, ...extra }` on stdout, nonzero
  *    exit. `code` is one of the fixed ERROR_CODES.
  *  - `Output` is the per-run sink commands print through. Without `--json`,
- *    `out.line()` is `console.log` (stdout, byte-identical to the pre-B11
+ *    `out.line()` is `console.log` (stdout, byte-identical to the human-mode
  *    CLI); with `--json` the same human lines go to stderr and stdout carries
  *    only the one JSON value.
  *
@@ -31,7 +31,7 @@ export type ErrorCode = (typeof ERROR_CODES)[number];
 export interface JsonError { error: ErrorCode; message: string; [k: string]: unknown }
 
 /** A controlled command failure. `message` is exactly the human stderr
- *  text (pre-B11 wording). Options:
+ *  text (the human-mode wording). Options:
  *  - `exitCode` (default 1; wait/spawn-send settle timeouts use 2);
  *  - `extra`: facts merged into the JSON error object (e.g. clientSeq on a
  *    verify timeout, `gatesOff`);
@@ -106,7 +106,7 @@ export class Output {
 }
 
 /** Render a thrown error for this run. Human mode: the message (and any
- *  usage text) on stderr, exactly as the pre-B11 CLI printed it. JSON mode:
+ *  usage text) on stderr, exactly as the CLI prints it without --json. JSON mode:
  *  usage/diagnostic text on stderr, the `{error, message}` object on stdout. */
 export function reportError(out: Output, e: unknown): void {
   const c = classifyError(e);

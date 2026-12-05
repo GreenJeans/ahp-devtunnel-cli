@@ -1,4 +1,4 @@
-/** B11 `--json` output discipline, end-to-end against a fake host.
+/** `--json` output discipline, end-to-end against a fake host.
  *
  *  Drives the exported main() in-process for every in-scope command with
  *  --json and asserts stdout is exactly ONE JSON.parse-able value (object

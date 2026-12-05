@@ -17,7 +17,7 @@ const FORBIDDEN: [string, RegExp][] = [
   ["internal host name", /\bahpd\b/i],
   ["internal section ref", /§/],
   ["internal build note", /brief-passing/i],
-  ["build-tracking tag", /\bB[2-7]\b/],
+  ["build-tracking tag", /\bB\d+\b/],
 ];
 
 function files(): string[] {
