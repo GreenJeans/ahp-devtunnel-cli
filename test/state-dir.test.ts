@@ -2,13 +2,13 @@
  *  default > legacy package-root fallback (never when the env override is
  *  set). 0700 dir, 0600 files. Plus --help/--version exit codes. */
 import { test } from "node:test"; import assert from "node:assert/strict";
-import { mkdtempSync, statSync, writeFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, statSync, writeFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os"; import { dirname, join } from "node:path"; import { fileURLToPath } from "node:url";
 import { resolveStateDir, stateDir, statePath, LEGACY_DIR, APP_DIR_NAME } from "../src/state-dir.js";
-import { setDisconnected, isDisconnected, defaultFlagPath } from "../src/connection.js";
+import { setDisconnected, setConnected, isDisconnected, assertConnected, defaultFlagPath, DisconnectedError } from "../src/connection.js";
 import { saveTokens } from "../src/token-store.js";
-import { withWriteGateFiles } from "../src/gate-files.js";
+import { withWriteFlag, withWriteGateFiles } from "../src/gate-files.js";
 import { Secret } from "../src/github-device-auth.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -116,4 +116,52 @@ test("cli: unknown command exits 1 with usage on stderr", () => {
   assert.match(r.stderr, /unknown command: bogus/);
   const proto = cli("toString");
   assert.equal(proto.status, 1);
+});
+
+test("kill-switch fails closed: legacy flag + platform dir present + platform flag absent → disconnected; connect clears both", () => {
+  const legacyDir = tmp("legacy-ks"); const home = tmp("home-ks");
+  const o = { env: {}, platform: "linux" as const, home, legacyDir };
+  const platformDir = join(home, ".local", "share", APP_DIR_NAME);
+  mkdirSync(platformDir, { recursive: true });
+  writeFileSync(join(legacyDir, ".disconnected"), "");
+  assert.equal(resolveStateDir(o).source, "platform"); // platform dir exists → legacy dir no longer resolved
+  assert.equal(existsSync(join(platformDir, ".disconnected")), false);
+  assert.equal(isDisconnected(undefined, o), true);
+  assert.throws(() => assertConnected(undefined, o), DisconnectedError);
+  // explicit path = that path only
+  assert.equal(isDisconnected(join(platformDir, ".disconnected")), false);
+  setConnected(undefined, o);
+  assert.equal(existsSync(join(legacyDir, ".disconnected")), false);
+  assert.equal(isDisconnected(undefined, o), false);
+});
+
+test("resolveStateDir: skipLegacy ignores legacy package-root state", () => {
+  const legacyDir = tmp("legacy-skip"); const home = tmp("home-skip");
+  writeFileSync(join(legacyDir, ".tokens.json"), "{}");
+  const o = { env: {}, platform: "linux" as const, home, legacyDir };
+  assert.equal(resolveStateDir(o).source, "legacy");
+  assert.deepEqual(resolveStateDir({ ...o, skipLegacy: true }), { dir: join(home, ".local", "share", APP_DIR_NAME), source: "platform" });
+});
+
+test("state files are tightened to 0600 even when pre-existing at 0644", { skip: !posix }, async () => {
+  const dir = tmp("chmod");
+  const pre = (name: string) => { const p = join(dir, name); writeFileSync(p, ""); chmodSync(p, 0o644); assert.equal(mode(p), 0o644); return p; };
+  const flag = pre(".disconnected");
+  setDisconnected(flag); assert.equal(mode(flag), 0o600);
+  // sessions append (flag must not pre-exist: refuse-if-exists rail)
+  const sessions = pre(".write-sessions");
+  await withWriteGateFiles(dir, "ahp-session:/s1", async () => {
+    assert.equal(mode(join(dir, ".write-enabled")), 0o600);
+    assert.equal(mode(sessions), 0o600);
+    chmodSync(sessions, 0o644); // loosen again to exercise the restore rewrite
+  });
+  assert.equal(mode(sessions), 0o600); // sessions rewrite on restore
+});
+
+test("withWriteFlag / gate flag: write path chmods to 0600 (umask-independent)", { skip: !posix }, async () => {
+  const dir = tmp("chmod-flag");
+  const prior = process.umask(0o000);
+  try {
+    await withWriteFlag(dir, async () => { assert.equal(mode(join(dir, ".write-enabled")), 0o600); });
+  } finally { process.umask(prior); }
 });

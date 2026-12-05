@@ -20,12 +20,19 @@
  *    created it), so pre-existing allowlist entries survive untouched.
  *  - The gate only opens the file-level tier; the per-connection chat
  *    allowlist + canary + ticket-hash checks in prompt.ts are unchanged. */
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { STATE_FILE_MODE } from "./state-dir.js";
 import { loadWriteGate, WRITE_FLAG_FILE, WRITE_SESSIONS_FILE, type WriteGate } from "./capability.js";
 
 export class GateFilesError extends Error {}
+
+/** writeFileSync's `mode` applies only when the file is created; chmod
+ *  afterwards so a pre-existing lax-mode file is tightened to 0600 too. */
+function writeStateFile(path: string, data: string | Buffer): void {
+  writeFileSync(path, data, { mode: STATE_FILE_MODE });
+  chmodSync(path, STATE_FILE_MODE);
+}
 
 export interface GateOptions {
   /** Called after a signal-triggered restore; defaults to process.exit.
@@ -69,7 +76,7 @@ export async function withWriteFlag<T>(dir: string, fn: () => Promise<T>, opts: 
       `${WRITE_FLAG_FILE} already present — another send's gate is up (or a crashed send left one). Refusing to stomp it; remove it manually if it's stale.`,
     );
   }
-  writeFileSync(flagPath, "", { mode: STATE_FILE_MODE });
+  writeStateFile(flagPath, "");
   return withSignalRestore(() => rmSync(flagPath, { force: true }), fn, opts);
 }
 
@@ -93,16 +100,16 @@ export async function withWriteGateFiles<T>(
     ?.toString("utf8")
     .split(/\r?\n/)
     .some((line) => line.trim() === sessionUri) ?? false;
-  writeFileSync(flagPath, "", { mode: STATE_FILE_MODE });
+  writeStateFile(flagPath, "");
   if (!alreadyListed) {
     const prior = priorSessions ?? Buffer.alloc(0);
     const sep = prior.length > 0 && prior[prior.length - 1] !== 0x0a ? "\n" : "";
-    writeFileSync(sessionsPath, Buffer.concat([prior, Buffer.from(sep + sessionUri + "\n", "utf8")]), { mode: STATE_FILE_MODE });
+    writeStateFile(sessionsPath, Buffer.concat([prior, Buffer.from(sep + sessionUri + "\n", "utf8")]));
   }
   return withSignalRestore(() => {
     rmSync(flagPath, { force: true });
     if (priorSessions === null) rmSync(sessionsPath, { force: true });
-    else writeFileSync(sessionsPath, priorSessions);
+    else writeStateFile(sessionsPath, priorSessions);
   }, fn, opts);
 }
 

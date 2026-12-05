@@ -42,6 +42,8 @@ export interface StateDirEnv {
   platform?: NodeJS.Platform;
   home?: string;
   legacyDir?: string;
+  /** Skip the legacy package-root fallback (resolve the real target dir). */
+  skipLegacy?: boolean;
 }
 
 export type StateDirSource = "env" | "xdg" | "platform" | "legacy";
@@ -58,7 +60,7 @@ export function resolveStateDir(o: StateDirEnv = {}): { dir: string; source: Sta
   else if (platform === "darwin") dir = join(home, "Library", "Application Support", APP_DIR_NAME);
   else if (platform === "win32") dir = join(env.APPDATA || join(home, "AppData", "Roaming"), APP_DIR_NAME);
   else dir = join(home, ".local", "share", APP_DIR_NAME);
-  if (!existsSync(dir) && STATE_FILES.some((f) => existsSync(join(legacyDir, f)))) return { dir: legacyDir, source: "legacy" };
+  if (!o.skipLegacy && !existsSync(dir) && STATE_FILES.some((f) => existsSync(join(legacyDir, f)))) return { dir: legacyDir, source: "legacy" };
   return { dir, source };
 }
 
@@ -71,7 +73,7 @@ export function stateDir(o: StateDirEnv = {}): string {
   if (source === "legacy") {
     if (!legacyNoticeShown) {
       legacyNoticeShown = true;
-      const target = resolveStateDir({ ...o, legacyDir: "\0none" }).dir;
+      const target = resolveStateDir({ ...o, skipLegacy: true }).dir;
       console.error(`notice: using legacy state files in ${dir}. Move ${STATE_FILES.join(", ")} to ${target} (or set AHP_DEVTUNNEL_HOME) — package-root state is lost on reinstall.`);
     }
     return dir;
