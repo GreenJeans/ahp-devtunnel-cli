@@ -33,6 +33,21 @@ const VERSIONS = (AhpTypes as { SUPPORTED_PROTOCOL_VERSIONS?: readonly string[] 
 /** AHP initialize clientId prefix (a UUID or role suffix is appended). */
 const CLIENT_ID_PREFIX = "ahp-devtunnel-cli";
 
+/** Identity sent on initialize so hosts label our sessions correctly.
+ * The SDK's initialize() helper drops clientInfo, so we send the raw
+ * request. Without this, hosts fall back to a wrong client label
+ * (observed: sessions tagged "Ahp-android-client", 2026-12-06). */
+const CLIENT_INFO = { name: "ahp-devtunnel-cli", version: "0.1.0", title: "AHP DevTunnel CLI" };
+async function initClient(client: AhpClient): Promise<unknown> {
+  return client.request("initialize", {
+    channel: "ahp-root://",
+    clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`,
+    protocolVersions: [...VERSIONS],
+    clientInfo: CLIENT_INFO,
+    initialSubscriptions: ["ahp-root://"],
+  });
+}
+
 async function cmdAuth(): Promise<void> {
   // Resolve (and create) the state dir before the device flow, so an
   // unwritable location fails before the user approves anything.
@@ -101,7 +116,7 @@ async function withHost<T>(sel: string | undefined, gate: WriteGate | undefined,
   const client = new AhpClient(transport);
   try {
     client.connect();
-    await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+    await initClient(client);
     return await fn(client, tunnel);
   } finally { await client.shutdown().catch(() => {}); }
 }
@@ -114,7 +129,7 @@ async function fetchSessions(sel?: string): Promise<{ tunnel: TunnelInfo; sessio
   const client = new AhpClient(transport);
   try {
     client.connect();
-    const init = await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+    const init = await initClient(client);
     const protocolVersion = (init as { protocolVersion?: string } | undefined)?.protocolVersion;
     const items = await listAllSessions(client);
     return { tunnel, sessions: items.map((s) => mapSession({ tunnelId: tunnel.tunnelId, name: tunnel.name }, s)), protocolVersion };
@@ -170,7 +185,7 @@ async function cmdEnrich(rest: string[], out: Output): Promise<void> {
     const client = new AhpClient(transport);
     try {
       client.connect();
-      await client.initialize({ clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`, protocolVersions: VERSIONS, initialSubscriptions: ["ahp-root://"] });
+      await initClient(client);
       const items = await listAllSessions(client);
       const { record: hostRecord, counts } = await enrichSessions(client, { tunnelId: tunnel.tunnelId, name: tunnel.name }, items, { onlyExternalKeys });
       Object.assign(record, hostRecord);
@@ -673,7 +688,7 @@ async function cmdHealth(out: Output): Promise<void> {
       const done = (line: string, rec: Record<string, unknown>) => { try { ws.close(); } catch { /* noop */ } resolve({ line, rec: { url, ...rec } }); };
       const timer = setTimeout(() => done(`rig      ${url} — no answer in 5s`, { ok: false, error: "no answer in 5s" }), 5000);
       ws.once("error", (e) => { clearTimeout(timer); done(`rig      ${url} — error: ${e.message}`, { ok: false, error: e.message }); });
-      ws.once("open", () => ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientId: `${CLIENT_ID_PREFIX}-health`, protocolVersions: VERSIONS } })));
+      ws.once("open", () => ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientId: `${CLIENT_ID_PREFIX}-health`, protocolVersions: VERSIONS, clientInfo: CLIENT_INFO } })));
       ws.once("message", (data) => {
         clearTimeout(timer);
         try {
