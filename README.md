@@ -21,6 +21,8 @@ Tunnels require. This project supplies the missing pieces:
   frames over the same socket with the auth header
 - A **capability-tiered transport**: reads are allowlisted; writes are
   refused before any bytes reach the socket unless explicitly gated
+- A **direct connection mode** (`--url`) for AHP hosts reachable without a
+  tunnel, with the same tiers and gates (see "Direct connection mode")
 
 If you just want an interactive terminal client, see
 [ahpc](https://github.com/softov/ahpc) or
@@ -110,7 +112,7 @@ into the new directory (or set `AHP_DEVTUNNEL_HOME`) to silence it.
 ## Commands
 
 ```
-auth | hosts | health | probe [--tunnel <name|id>]
+auth | hosts | health | probe [--tunnel <name|id> | --url <ws(s)://host:port>]
                                              # --json on every data/write command: see "JSON output"
 sync --dry-run [--tunnel <name|id>]          # mapped session JSON (no writes)
 enrich [--tunnel <name|id>]                  # per-session digests -> JSON file
@@ -127,6 +129,58 @@ spawn-send --tunnel <id> --spec-file <path> --text-file <path> --ticket-sha256 <
 connect | disconnect | connection            # kill-switch
 help [command] | --help | -h | --version | -V  # exit 0
 ```
+
+Every host command (everything above except `auth`, `hosts`, `health`, and
+the kill-switch commands) takes either `--tunnel <name|id>` or
+`--url <ws(s)://host:port>` — see "Direct connection mode".
+
+## Direct connection mode
+
+Any host command can target an AHP host directly over a WebSocket URL
+instead of a Dev Tunnel: loopback, LAN, or a private overlay network are
+all the same transport. Use `--url` in place of `--tunnel`:
+
+```sh
+ahp-devtunnel-cli probe --url ws://127.0.0.1:9191 --token-file ~/.config/ahp/host.token
+AHP_DEVTUNNEL_TOKEN=… ahp-devtunnel-cli read --url wss://agents.example.net --session ahp-session:/…
+```
+
+- **Exactly one target.** `--tunnel` and `--url` together is a usage
+  error; so is neither, on commands that need a target. Commands whose
+  `--tunnel` is optional (`probe`, `sync`, `enrich`, `models`, `agents`)
+  still fall back to the first online tunnel when neither is given.
+- **`ws://` vs `wss://`.** `wss://` is required for host names (including
+  `localhost`). Plain `ws://` is accepted only to IP literals in loopback
+  (`127.0.0.0/8`, `::1`), private ranges (`10/8`, `172.16/12`,
+  `192.168/16`, `fc00::/7`), or `100.64.0.0/10`. Anything else is refused
+  before any I/O. The `100.64.0.0/10` allowance trusts that range as a
+  private overlay; on a network where it is carrier-grade NAT, use `wss://`.
+- **The URL is the address, nothing else.** The port comes from the URL
+  (scheme default 80/443 if omitted — there is no fixed agent-host port in
+  direct mode). A path is kept. User info (`user:pass@`), a query string,
+  or a fragment is refused — never put the token in the URL.
+- **Token.** The host's own connection token, sent as
+  `Authorization: Bearer <token>`. Resolution order: `--token-file <path>`,
+  then the `AHP_DEVTUNNEL_TOKEN` environment variable; missing, empty, or
+  whitespace-containing tokens are a usage error. There is deliberately no
+  flag that takes the token value itself (it would land in shell history
+  and process listings). The token is never printed — not in human
+  output, errors, or `--json`. `--token-file` with `--tunnel` is a usage
+  error; an ambient `AHP_DEVTUNNEL_TOKEN` is ignored in tunnel mode.
+- **What direct mode skips.** No GitHub sign-in and no `.tokens.json`
+  read, no Dev Tunnels REST call, no gateway handshake, and no tunnel
+  connect-token derivation (the `?tkn=` value derived from the tunnel id).
+  No proxy: `HTTPS_PROXY` is not used; the socket goes straight to the
+  URL's host and port.
+- **What does not change.** The kill-switch, capability tiers, and write
+  gates (flag file + session allowlist + sha256 ticket + canary) apply
+  identically in both modes; ticket hashes are computed the same way.
+- **Host identity in output.** A direct host is labelled by its
+  normalized URL (`scheme://host:port`, lowercased, explicit port). It
+  fills the same fields tunnel mode fills with the tunnel name and id —
+  `Host: ws://127.0.0.1:9191 (ws://127.0.0.1:9191)` in human output, and
+  both `host` and `tunnelId` in `--json` — so JSON shapes are identical
+  across modes. Sync/enrich external keys become `<url label>::<session URI>`.
 
 `--model`/`--effort` and `--agent` select per message (protocol
 `ModelSelection` / `AgentSelection`). Agent names resolve against the
