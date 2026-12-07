@@ -97,7 +97,7 @@ test("cli: --help / -h / help exit 0 with ahp-devtunnel-cli usage on stdout, no 
     assert.equal(r.stateCreated, false);
   }
   const sub = cli("help", "send");
-  assert.equal(sub.status, 0); assert.match(sub.stdout, /^Usage: ahp-devtunnel-cli send --tunnel/);
+  assert.equal(sub.status, 0); assert.match(sub.stdout, /^Usage: ahp-devtunnel-cli send \(--tunnel <name\|id> \| --url /);
   const flag = cli("probe", "--help");
   assert.equal(flag.status, 0); assert.match(flag.stdout, /^Usage: ahp-devtunnel-cli probe/);
 });

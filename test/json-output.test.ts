@@ -418,7 +418,7 @@ test("classifyError: a bare errno+path (state dir, token file) is host-error, no
 test("human mode unchanged on errors: message on stderr, nothing on stdout", async () => {
   const r = await run(["read", ...T]);
   assert.equal(r.exitCode, 1); assert.equal(r.out, "");
-  assert.equal(r.err, "Usage: ahp-devtunnel-cli read --tunnel <name|id> --session <ahp-session:/…> [--turns <n>] [--out <path>]");
+  assert.equal(r.err, "Usage: ahp-devtunnel-cli read (--tunnel <name|id> | --url <ws(s)://host:port>) --session <ahp-session:/…> [--turns <n>] [--out <path>]");
   const f = await run(["probe", "--bogus"]);
   assert.equal(f.err, `unknown or unsupported flag for probe: --bogus\nUsage: ${COMMANDS.probe.usage}`);
 });
