@@ -476,8 +476,40 @@ async function cmdSend(rest: string[], out: Output): Promise<void> {
     runPromptFlow(out, { tunnelSel, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest), mode })));
   out.result(result);
 }
+/** Spawn spec file shape, shared by `spawn` and `spawn-send` (`agent` is
+ *  read by `spawn-send` only). `config` is passed through verbatim to
+ *  `createSession` (AHP `CreateSessionParams.config`): agent-specific
+ *  session config values, e.g. `{autoApprove: "autoApprove"}`. No
+ *  client-side schema check — the host decides what it accepts. It is
+ *  covered by the spec ticket hash like every other spec field, so a
+ *  tampered config aborts on sha256 mismatch. */
+export type SpawnSpec = { provider?: string; workingDirectories?: string[]; agent?: string; config?: Record<string, unknown> };
+
+/** Builds the `createSession` params for a spawn spec: channel, provider,
+ *  working directories (omitted when empty), and `config` verbatim when
+ *  the spec carries one (an empty object counts — explicit beats absent). */
+export function buildCreateSessionParams(sessionUri: string, spec: SpawnSpec): { channel: string; provider?: string; workingDirectories?: string[]; config?: Record<string, unknown> } {
+  return { channel: sessionUri, ...(spec.provider ? { provider: spec.provider } : {}), ...(spec.workingDirectories?.length ? { workingDirectories: spec.workingDirectories } : {}), ...(spec.config !== undefined ? { config: spec.config } : {}) };
+}
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** Parses and shape-checks a spawn spec file's text. Runs after the ticket
+ *  hash check and before any gate write or network I/O, so a malformed spec
+ *  is a usage error rather than a host-side failure. */
+export function parseSpawnSpec(specText: string, specFile: string): SpawnSpec {
+  let raw: unknown;
+  try { raw = JSON.parse(specText); } catch { throw new CliError("usage", `spec file is not valid JSON: ${specFile}`); }
+  const bad = (what: string) => new CliError("usage", `${what}: ${specFile} — aborting, nothing created, no gate files touched`);
+  if (!isPlainObject(raw)) throw bad("spec file must be a JSON object");
+  if (raw.config !== undefined && !isPlainObject(raw.config)) throw bad(`spec "config" must be a JSON object`);
+  if (raw.workingDirectories !== undefined && !(Array.isArray(raw.workingDirectories) && raw.workingDirectories.every((d) => typeof d === "string"))) throw bad(`spec "workingDirectories" must be an array of strings`);
+  for (const k of ["provider", "agent"] as const) if (raw[k] !== undefined && typeof raw[k] !== "string") throw bad(`spec "${k}" must be a string`);
+  return raw as SpawnSpec;
+}
+
 /** Create one session from a ticketed spec file. Spec JSON:
- *  {provider?, workingDirectories?: string[]}. Ticket = sha256 of the spec
+ *  {provider?, workingDirectories?: string[], config?: object}. Ticket = sha256 of the spec
  *  file's text (read as UTF-8, hashed as its UTF-8 encoding; equals the
  *  raw file bytes for valid UTF-8), so the operator approves the exact
  *  spec. Single attempt, never blind-retry. Verified against a VS Code
@@ -493,13 +525,12 @@ async function cmdSpawn(rest: string[], out: Output): Promise<void> {
   const specText = await readCallerFile("--spec-file", specFile);
   const specSha = sha256Hex(specText);
   if (ticketSha !== specSha) throw new CliError("sha-mismatch", `sha256 mismatch: ticket ${ticketSha} vs spec ${specSha} — aborting, nothing created, no gate files touched`);
-  let spec: { provider?: string; workingDirectories?: string[] };
-  try { spec = JSON.parse(specText) as typeof spec; } catch { throw new CliError("usage", `spec file is not valid JSON: ${specFile}`); }
+  const spec = parseSpawnSpec(specText, specFile);
   const sessionUri = `ahp-session:/${randomUUID()}`;
   const connectorDir = stateDir();
   const result = await afterGates(out, dryRun, GATES_OFF_SPAWN, () => withSpawnGate(connectorDir, [sessionUri], dryRun, (gate) =>
     withHost(tunnelSel, gate, async (client, tunnel) => {
-      const params = { channel: sessionUri, ...(spec.provider ? { provider: spec.provider } : {}), ...(spec.workingDirectories?.length ? { workingDirectories: spec.workingDirectories } : {}) };
+      const params = buildCreateSessionParams(sessionUri, spec);
       out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(params)} specSha256=${specSha}`);
       const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, create: params, specSha256: specSha };
       if (dryRun || !gate) { out.line("dry-run: nothing created"); return head; }
@@ -533,14 +564,13 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
   const loaded = await loadAttachment(rest, !dryRun);
   const combinedSha = sha256Hex(`${specText}\n${text}`);
   if (ticketSha !== combinedSha) throw new CliError("sha-mismatch", `sha256 mismatch: ticket ${ticketSha} vs spec+text ${combinedSha} — aborting, nothing created, no gate files touched`);
-  let spec: { provider?: string; workingDirectories?: string[]; agent?: string };
-  try { spec = JSON.parse(specText) as typeof spec; } catch { throw new CliError("usage", `spec file is not valid JSON: ${specFile}`); }
+  const spec = parseSpawnSpec(specText, specFile);
   const sessionUri = `ahp-session:/${randomUUID()}`;
   const chatUri = `ahp-chat:/${randomUUID()}`;
   const connectorDir = stateDir();
   const result = await afterGates(out, dryRun, GATES_OFF_SPAWN, () => withSpawnGate(connectorDir, [sessionUri, chatUri], dryRun, (gate) =>
     withHost(tunnelSel, gate, async (client, tunnel): Promise<Record<string, unknown>> => {
-      const createParams = { channel: sessionUri, ...(spec.provider ? { provider: spec.provider } : {}), ...(spec.workingDirectories?.length ? { workingDirectories: spec.workingDirectories } : {}) };
+      const createParams = buildCreateSessionParams(sessionUri, spec);
       const model = loadModelSelection(rest);
       const textSha = sha256Hex(text);
       out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(createParams)} then send textSha256=${textSha} chars=${text.length}${modelNote(model)}${spec.agent ? ` agent=${spec.agent}` : ""}`);
