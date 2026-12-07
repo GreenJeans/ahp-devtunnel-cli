@@ -1,7 +1,7 @@
 # Publish to npm on a version tag (vX.Y.Z). Fails closed unless the tag
-# equals "v" + package.json version. Needs the NPM_TOKEN repo secret
-# (provisioned by the maintainer — not by CI or any build agent).
-# Provenance via GitHub OIDC (id-token: write).
+# equals "v" + package.json version. Auth is npm trusted publishing
+# (GitHub OIDC, id-token: write) — no token secret. Provenance is
+# generated automatically for trusted-published packages.
 name: publish
 
 on:
@@ -39,10 +39,10 @@ jobs:
           if [ "$(node -p "Boolean(require('./package.json').private)")" = "true" ]; then
             echo "::error::package.json is private"; exit 1
           fi
+      # Trusted publishing needs npm >= 11.5.1.
+      - run: npm install -g npm@^11.5.1
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
-      # prepack runs the build; --provenance attests this workflow run.
-      - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # prepack runs the build; OIDC trusted publishing attests this run.
+      - run: npm publish --access public
