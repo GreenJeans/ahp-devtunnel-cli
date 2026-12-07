@@ -140,6 +140,22 @@ test("spawn ticket: spawn-send ticket is sha256(spec + \\n + text); spec-only or
   assert.equal(r.fetches, 0); assert.deepEqual(r.connectorWrites, []);
 });
 
+test("spawn spec shape: malformed specs refuse as usage errors after the hash check, before gate files or network", async () => {
+  const bad = { "null.json": "null", "arr.json": "[]", "cfg.json": JSON.stringify({ config: "autoApprove" }), "wd.json": JSON.stringify({ workingDirectories: "/x" }) };
+  const f = tmpFiles({ ...bad, "text.md": TEXT });
+  for (const [name, spec] of Object.entries(bad)) {
+    for (const argv of [
+      ["spawn", "--tunnel", "t", "--spec-file", f[name], "--ticket-sha256", sha256Hex(spec)],
+      ["spawn-send", "--tunnel", "t", "--spec-file", f[name], "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(`${spec}\n${TEXT}`)],
+    ]) {
+      const r = await runCli(argv, ["writeEnabled"]);
+      assert.equal(r.exitCode, 1, `${argv[0]} ${name}`);
+      assert.match(r.err, /spec file must be a JSON object|"config" must be a JSON object|"workingDirectories" must be an array of strings/, `${argv[0]} ${name}`);
+      assert.equal(r.fetches, 0, `${argv[0]} ${name}`); assert.deepEqual(r.connectorWrites, [], `${argv[0]} ${name}`);
+    }
+  }
+});
+
 test("kill-switch gating: every host command refuses while disconnected, zero network, zero gate writes", async () => {
   const f = tmpFiles({ "text.md": TEXT, "spec.json": SPEC });
   const cmds: string[][] = [

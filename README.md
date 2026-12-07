@@ -190,7 +190,7 @@ Schemas (`?` = present only when applicable; `T|null` = may be null):
 | `wait` | `{ session, until: "idle"\|"input-needed"\|"any", reached: boolean, status: string, title: string, waitedMs: number }`; on timeout the same fields ride on a `timeout` error (exit 2) |
 | `prompt` / `send` | `{ dryRun: boolean, host, tunnelId, session, chat: string, textSha256: string, chars: number, mode: "immediate"\|"queue"\|"steer"\|"stop-and-send", pendingId?: string, cancelsTurn?: string, model: { id: string, effort?: string }\|null, agent?: { name, uri, modelPin? }, attachSha256?: string, attachChars?: number }` + dry-run: `envelope: { channel, mode, pendingId?, cancelsTurn?, preAction?, action }` (the exact object human mode prints) · live: `dispatched: { mode, sent: boolean, turnId?\|pendingId?: string, clientSeq?: number, verified?: boolean, cancelledTurnId?: string, cancelCleared?: boolean }` · `send` live: `gatesOff: true` |
 | `archive` | `{ dryRun: boolean, host, tunnelId, session, title: string, direction: "archive"\|"unarchive", ticketSha256: string }` + dry-run: `envelope: { channel, action }` · live: `dispatched: { direction, clientSeq: number, verified: boolean }` |
-| `spawn` | `{ dryRun: boolean, host, tunnelId, create: { channel, provider?, workingDirectories? }, specSha256: string }` + live: `created: { session: string, provider: string\|null, status: number\|null }, gatesOff: true` |
+| `spawn` | `{ dryRun: boolean, host, tunnelId, create: { channel, provider?, workingDirectories?, config?: object }, specSha256: string }` + live: `created: { session: string, provider: string\|null, status: number\|null }, gatesOff: true` |
 | `spawn-send` | `{ dryRun: boolean, host, tunnelId, create, textSha256: string, chars: number, model: {id, effort?}\|null, agent: string\|null, attachSha256?: string }` + live: `createdChat?: string, session, chat, turnId: string, verified: boolean, settled: { status: string, timedOut: boolean }, gatesOff: true` |
 
 `Breakdown` = `{ idle, in_progress, input_needed, error, unknown: number }`.
@@ -216,9 +216,25 @@ approved by reading the dry-run print, not by the hash.
 | `prompt` | `--confirm-sha256` | text file UTF-8 string |
 | `send` | `--ticket-sha256` | text file UTF-8 string |
 | `spawn` | `--ticket-sha256` | spec file UTF-8 string |
-| `spawn-send` | `--ticket-sha256` | spec file UTF-8 string + `"\n"` + text file UTF-8 string (the spec carries `provider`, `workingDirectories`, and `agent`) |
+| `spawn-send` | `--ticket-sha256` | spec file UTF-8 string + `"\n"` + text file UTF-8 string (the spec carries `provider`, `workingDirectories`, `config`, and `agent`) |
 | `archive` | `--confirm-sha256` | `"<archive\|unarchive>\n<sessionUri>"` |
 | any of the above | `--attach-sha256` | attachment file UTF-8 string (separate hash, checked on live sends) |
+
+Spawn spec shape (JSON object): `{provider?, workingDirectories?: string[], config?: object, agent? (spawn-send)}`.
+A spec that is not a JSON object, a non-object `config`, a
+`workingDirectories` that is not an array of strings, or a non-string
+`provider`/`agent` is refused as a `usage` error after the hash check,
+before any gate file or network I/O. `config` is passed to
+`createSession` verbatim (unknown keys and `{}` included; no client-side
+schema check); an empty `workingDirectories` array is omitted.
+
+`spec.config` and `--model`/`--effort` are different things. `spec.config`
+is session-create config: it is inside the spec file, so the ticket hash
+covers it, and it is sent once on `createSession`. `--model`/`--effort`
+on `spawn-send` are per-turn selections on the first message, not covered
+by any hash (see below). If both pin the same setting (e.g. a model in
+`config` and a different `--model`), which one wins is host-determined
+and unverified by this tool.
 
 **Not covered by any hash:** `--model`, `--effort`, `--agent` on
 `prompt`/`send`, `--tunnel`, `--session`, `--expect-title`,
