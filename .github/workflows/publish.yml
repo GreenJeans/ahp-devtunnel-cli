@@ -1,6 +1,6 @@
 # Publish to npm on a version tag (vX.Y.Z). Fails closed unless the tag
 # equals "v" + package.json version. Auth is npm trusted publishing
-# (GitHub OIDC, id-token: write) — no NPM_TOKEN secret. Provenance is
+# (GitHub OIDC, id-token: write) — no token secret. Provenance is
 # generated automatically for trusted-published packages.
 name: publish
 

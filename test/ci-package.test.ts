@@ -76,15 +76,16 @@ test("upstream-compat workflow: weekly + dispatch, non-blocking, builds upstream
   assert.match(up, /npm test/);
 });
 
-test("publish workflow: v-tag only, tag == package.json version, provenance, token from secret", () => {
+test("publish workflow: v-tag only, tag == package.json version, trusted publishing (OIDC, no token)", () => {
   const pub = read(".github/workflows/publish.yml");
   assert.match(pub, /push:\s*\n\s*tags: \["v\*"\]/);
   assert.doesNotMatch(pub, /pull_request:|branches:/);
   assert.match(pub, /permissions:\s*\n\s*contents: read\s*\n\s*id-token: write/);
   assert.match(pub, /\[ "\$TAG" != "v\$VERSION" \]/);
   assert.match(pub, /\^v\[0-9\]\+\\\.\[0-9\]\+\\\.\[0-9\]\+\$/);
-  assert.match(pub, /npm publish --provenance --access public/);
-  assert.match(pub, /NODE_AUTH_TOKEN: \$\{\{ secrets\.NPM_TOKEN \}\}/);
+  assert.match(pub, /npm publish --access public/);
+  assert.doesNotMatch(pub, /NODE_AUTH_TOKEN|NPM_TOKEN|secrets\./); // trusted publishing: no token secret
+  assert.match(pub, /npm install -g npm@\^11\.5\.1/); // trusted publishing needs npm >= 11.5.1
   // Version check runs before install/build/publish.
   assert.ok(pub.indexOf("v$VERSION") < pub.indexOf("run: npm ci"));
   assert.ok(pub.indexOf("run: npm test") < pub.indexOf("npm publish"));
