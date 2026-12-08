@@ -311,6 +311,27 @@ test("cli: invalid --url or missing token refuses before any I/O", async () => {
   assert.equal(existsSync(join(HOME, ".write-enabled")), false, "no gate files touched");
 });
 
+test("cli: --tunnel \"\" is a usage error before gate files or network — write and optional-target commands", async () => {
+  clearGates();
+  const f = tmpFiles({ "text.md": TEXT, "spec.json": "{}" });
+  // Write command (live: would open gate files if it got that far).
+  usageNoIo(await run(["send", "--tunnel", "", "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(TEXT)]), /--tunnel requires a non-empty tunnel name or id/);
+  usageNoIo(await run(["spawn-send", "--tunnel", "", "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(`{}\n${TEXT}`)]), /--tunnel requires a non-empty/);
+  assert.equal(existsSync(join(HOME, ".write-enabled")), false, "no gate files touched");
+  assert.equal(existsSync(join(HOME, ".write-sessions")), false, "no gate files touched");
+  // Optional-target commands: stricter than an absent --tunnel (which default-picks).
+  for (const cmd of ["probe", "enrich"]) usageNoIo(await run([cmd, "--tunnel", ""]), /--tunnel requires a non-empty/);
+  assert.equal(jsonOf(await run(["probe", "--tunnel", "", "--json"])).error, "usage");
+});
+
+test("cli: --url \"\" is a usage error before gate files or network", async () => {
+  clearGates();
+  const f = tmpFiles({ "text.md": TEXT });
+  usageNoIo(await run(["send", "--url", "", "--token-file", TOKEN_FILE, "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(TEXT)]), /^--url: expected ws:\/\/host:port/);
+  usageNoIo(await run(["probe", "--url", "", "--token-file", TOKEN_FILE]), /^--url: expected ws:\/\/host:port/);
+  assert.equal(existsSync(join(HOME, ".write-enabled")), false, "no gate files touched");
+});
+
 // ---- CLI: read-tier commands against the direct host ----
 
 test("cli: direct probe --json labels the host by its normalized URL; no Dev Tunnels or GitHub call", async () => {

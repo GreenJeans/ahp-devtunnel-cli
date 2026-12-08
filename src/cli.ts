@@ -125,6 +125,9 @@ async function resolveHost(rest: string[]): Promise<HostSel> {
   const arg = argOf(rest);
   const tunnel = arg("--tunnel"), url = arg("--url"), tokenFile = arg("--token-file");
   if (tunnel !== undefined && url !== undefined) throw new CliError("usage", "--tunnel and --url are mutually exclusive: target a Dev Tunnel or a direct host, not both");
+  // An empty selector would fall through to the default pick (first online
+  // tunnel) and silently target the wrong host: refuse it, before any I/O.
+  if (tunnel === "") throw new CliError("usage", "--tunnel requires a non-empty tunnel name or id");
   if (url === undefined) {
     if (tokenFile !== undefined) throw new CliError("usage", "--token-file applies only with --url (tunnel mode derives its own connect token)");
     return { kind: "tunnel", sel: tunnel };
