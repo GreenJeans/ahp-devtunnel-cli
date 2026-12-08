@@ -36,7 +36,7 @@ Three tiers, enforced in the transport `send` path:
 | Tier | Methods | Gate |
 |---|---|---|
 | READ (default) | `initialize`, `reconnect`, `ping`, `subscribe`, `unsubscribe`, `listSessions`, `fetchTurns`, `resourceRead` | none |
-| WRITE | `dispatchAction` carrying only `chat/turnStarted`, `chat/pendingMessageSet` (queue/steer), `chat/turnCancelled` (stop-and-send) or `session/isArchivedChanged` (archive) | flag file + session allowlist + per-connection exact target URI + canary + sha256 ticket (exact text, or archive direction + session URI) |
+| WRITE | `dispatchAction` carrying only `chat/turnStarted`, `chat/pendingMessageSet` (queue/steer), `chat/turnCancelled` (stop-and-send), `session/isArchivedChanged` (archive), `chat/inputCompleted` or `chat/toolCallConfirmed` (answer) | flag file + session allowlist + per-connection exact target URI + canary + sha256 ticket (exact text, archive direction + session URI, or host scope + session + gate id + exact answer) |
 | SPAWN | `createSession`, `createChat` | flag file + exact client-minted URIs + sha256 of spawn spec |
 
 - `send` folds the whole dance into one call: opens the gate files, runs a
@@ -118,7 +118,8 @@ sync --dry-run [--tunnel <name|id>]          # mapped session JSON (no writes)
 enrich [--tunnel <name|id>]                  # per-session digests -> JSON file
 read --tunnel <id> --session <uri> [--turns <n>] [--out <path>]
 fanout --tunnel <id> --anchor <uri> [--json] # anchor -> spawned children -> PR refs
-wait --tunnel <id> --session <uri> [--until idle|input-needed|any] [--timeout <secs>]
+wait --tunnel <id> --session <uri> [--until idle|input-needed|gate|any] [--timeout <secs>]
+gates --tunnel <id> --session <uri> [--json]   # open input requests / tool confirmations on the active turn
 models --tunnel <id>                         # model ids + config schemas
 agents --tunnel <id> [--session <uri>] [--json]  # custom agents on the host
 prompt --tunnel <id> --session <uri> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <t>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send]
@@ -126,6 +127,7 @@ send --tunnel <id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--e
 archive --tunnel <id> --session <uri> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <t>]
 spawn --tunnel <id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]
 spawn-send --tunnel <id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run]
+answer --tunnel <id> --session <uri> --gate <id> --answer-file <path> --ticket-sha256 <hex> [--dry-run]
 connect | disconnect | connection            # kill-switch
 help [command] | --help | -h | --version | -V  # exit 0
 ```
@@ -174,7 +176,9 @@ AHP_DEVTUNNEL_TOKEN=… ahp-devtunnel-cli read --url wss://agents.example.net --
   URL's host and port.
 - **What does not change.** The kill-switch, capability tiers, and write
   gates (flag file + session allowlist + sha256 ticket + canary) apply
-  identically in both modes; ticket hashes are computed the same way.
+  identically in both modes; ticket hashes are computed the same way,
+  except `answer`, whose ticket names the host (`tunnel:<id>` or the
+  normalized `--url`) — see [docs/gates.md](docs/gates.md).
 - **Host identity in output.** A direct host is labelled by its
   normalized URL (`scheme://host:port`, lowercased, explicit port). It
   fills the same fields tunnel mode fills with the tunnel name and id —
@@ -198,8 +202,8 @@ command's usage line. Nothing is silently dropped or defaulted.
 ## JSON output (`--json`)
 
 `hosts`, `health`, `probe`, `sync`, `enrich`, `read`, `fanout`, `models`,
-`agents`, `wait`, `prompt`, `send`, `archive`, `spawn`, and `spawn-send`
-accept `--json`. The contract:
+`agents`, `wait`, `gates`, `prompt`, `send`, `archive`, `spawn`,
+`spawn-send`, and `answer` accept `--json`. The contract:
 
 - **stdout is exactly one JSON value** (always an object), parseable by
   `jq`. Every human line the command would have printed goes to
@@ -219,14 +223,14 @@ Error codes (fixed set):
 
 | code | meaning |
 |---|---|
-| `usage` | bad/missing/unknown flag, unknown command, unreadable input file, invalid spec JSON |
+| `usage` | bad/missing/unknown flag, unknown command, unreadable input file, invalid spec or answer JSON, `answer --tunnel` given something other than the picked tunnel's id |
 | `disconnected` | the kill-switch is off (`.disconnected` present) |
 | `gate-disabled` | `.write-enabled` absent, a stale `.write-enabled` blocks opening the gate, or the transport refused a frame |
 | `not-allowlisted` | session not in `.write-sessions` |
 | `sha-mismatch` | ticket / confirm / attachment hash does not match |
 | `title-mismatch` | `--expect-title` canary failed |
-| `host-error` | Dev Tunnels / auth / host failure, tunnel offline or unknown, any other canary abort (busy chat, unknown agent, already archived, no snapshot) |
-| `timeout` | verify timeout (outcome UNKNOWN — never retry), stop-and-send cancel did not clear, `wait` timeout (exit 2), `spawn-send` settle timeout (exit 2), gateway timeout |
+| `host-error` | Dev Tunnels / auth / host failure, tunnel offline or unknown, any other canary abort (busy chat, unknown agent, already archived, no snapshot, gate not open or changed, answer does not fit the gate) |
+| `timeout` | verify timeout (outcome UNKNOWN — never retry), stop-and-send cancel did not clear, `wait` timeout (exit 2, including `--until gate`), `spawn-send` settle timeout (exit 2), gateway timeout |
 
 Schemas (`?` = present only when applicable; `T|null` = may be null):
 
@@ -241,11 +245,13 @@ Schemas (`?` = present only when applicable; `T|null` = may be null):
 | `fanout` | `{ anchor: { uri, title, status }, children: [{ uri, title, status: string, archived: boolean, initiator: string\|null, branch: string\|null, prs: [{ ref: string, statedState: string\|null }], reachable: boolean }] }` (unchanged from before) |
 | `models` | `{ host, tunnelId, agents: [{ provider: string, displayName: string, models: [{ id: string, name: string, configSchema?: object }] }] }` |
 | `agents` | `{ host, tunnelId, session: string, agents: [{ id, name, uri: string, description?: string, model?: string, enabled: boolean }] }` (unchanged from before) |
-| `wait` | `{ session, until: "idle"\|"input-needed"\|"any", reached: boolean, status: string, title: string, waitedMs: number }`; on timeout the same fields ride on a `timeout` error (exit 2) |
+| `wait` | `{ session, until: "idle"\|"input-needed"\|"gate"\|"any", reached: boolean, status: string, title: string, waitedMs: number }`; `--until gate` adds `chat: string\|null, gates: Gate[]`; on timeout the same fields ride on a `timeout` error (exit 2) |
+| `gates` | `{ host, tunnelId, session, title: string\|null, chat: string\|null, activeTurn: string\|null, gates: Gate[] }` — `Gate` is described in [docs/gates.md](docs/gates.md) |
 | `prompt` / `send` | `{ dryRun: boolean, host, tunnelId, session, chat: string, textSha256: string, chars: number, mode: "immediate"\|"queue"\|"steer"\|"stop-and-send", pendingId?: string, cancelsTurn?: string, model: { id: string, effort?: string }\|null, agent?: { name, uri, modelPin? }, attachSha256?: string, attachChars?: number }` + dry-run: `envelope: { channel, mode, pendingId?, cancelsTurn?, preAction?, action }` (the exact object human mode prints) · live: `dispatched: { mode, sent: boolean, turnId?\|pendingId?: string, clientSeq?: number, verified?: boolean, cancelledTurnId?: string, cancelCleared?: boolean }` · `send` live: `gatesOff: true` |
 | `archive` | `{ dryRun: boolean, host, tunnelId, session, title: string, direction: "archive"\|"unarchive", ticketSha256: string }` + dry-run: `envelope: { channel, action }` · live: `dispatched: { direction, clientSeq: number, verified: boolean }` |
 | `spawn` | `{ dryRun: boolean, host, tunnelId, create: { channel, provider?, workingDirectories?, config?: object }, specSha256: string }` + live: `created: { session: string, provider: string\|null, status: number\|null }, gatesOff: true` |
 | `spawn-send` | `{ dryRun: boolean, host, tunnelId, create, textSha256: string, chars: number, model: {id, effort?}\|null, agent: string\|null, attachSha256?: string }` + live: `createdChat?: string, session, chat, turnId: string, verified: boolean, settled: { status: string, timedOut: boolean }, gatesOff: true` |
+| `answer` | `{ dryRun: boolean, hostScope: string, session, gate: string, gateKind: "input"\|"tool-confirmation", answerSha256: string, ticketSha256: string }` + dry-run: `envelope: { channel: null, action }` (no host contacted; channel and tool `turnId` are resolved live) · live: `host, tunnelId, chat: string, turnId: string, dispatched: { type, clientSeq: number, verified: boolean, resolution: string\|null }, gatesOff: true` |
 
 `Breakdown` = `{ idle, in_progress, input_needed, error, unknown: number }`.
 Field names match the human output's keys (`textSha256`, `ticketSha256`,
@@ -272,6 +278,7 @@ approved by reading the dry-run print, not by the hash.
 | `spawn` | `--ticket-sha256` | spec file UTF-8 string |
 | `spawn-send` | `--ticket-sha256` | spec file UTF-8 string + `"\n"` + text file UTF-8 string (the spec carries `provider`, `workingDirectories`, `config`, and `agent`) |
 | `archive` | `--confirm-sha256` | `"<archive\|unarchive>\n<sessionUri>"` |
+| `answer` | `--ticket-sha256` | `"<hostScope>\n<sessionUri>\n<gateId>\n"` + answer file UTF-8 string; hostScope = `tunnel:<--tunnel as typed>` or the normalized `--url` (see [docs/gates.md](docs/gates.md)) |
 | any of the above | `--attach-sha256` | attachment file UTF-8 string (separate hash, checked on live sends) |
 
 Spawn spec shape (JSON object): `{provider?, workingDirectories?: string[], config?: object, agent? (spawn-send)}`.
@@ -292,7 +299,8 @@ and unverified by this tool.
 
 **Not covered by any hash:** `--model`, `--effort`, `--agent` on
 `prompt`/`send`, `--tunnel`, `--session`, `--expect-title`,
-`--timeout-ms`. `--model`/`--effort` (or `model=(host default)`) and
+`--timeout-ms` (except on `answer`, whose ticket covers the host,
+`--session`, and `--gate`). `--model`/`--effort` (or `model=(host default)`) and
 the resolved agent are printed on the dry-run header line — that print
 is what the operator approves. `prompt` sessions are further
 constrained by the `.write-sessions` allowlist (a pre-existing,
@@ -309,6 +317,21 @@ session, direction, and that ticket hash and dispatches nothing. The
 canary aborts if the session is already in the target state. After the
 single dispatch the tool reads the `IsArchived` status flag back; a
 verify timeout is reported as outcome unknown and never retried.
+
+`answer` approves or denies a tool call waiting for confirmation, or
+completes an input request (elicitation), on one session's active turn.
+Inspect first with `gates`; block for one with `wait --until gate`. The
+answer file is a small JSON object (`{"approve": true}`,
+`{"response": "accept", "answers": {...}}`); approval is approve/deny
+only (never edited tool input) and input answers are choices only. The
+session must already be in `.write-sessions` — `answer` does not add
+it. The tool raises `.write-enabled` only after a live canary finds the
+gate still open and the answer fits it, re-reads it before dispatch,
+dispatches once, then watches up to 15s for the gate to clear; a
+timeout is `verified: false`, outcome unknown, never retried. In tunnel
+mode `--tunnel` must be the tunnel **id** (a name aborts after the host
+is picked, before any connection). Full details:
+[docs/gates.md](docs/gates.md).
 
 `spawn-send` exists because some hosts delete a remote-created session
 with no chat/turn when the creating client disconnects: it does
