@@ -55,8 +55,8 @@ test("modeGateReason: stop-and-send requires a turn in flight", () => {
 
 const dispatchMsg = (channel: string, type: string) => ({ jsonrpc: "2.0", method: "dispatchAction", params: { channel, clientSeq: 1, action: { type } } });
 
-test("WRITE tier allows the three send action types under gate", () => {
-  assert.deepEqual([...WRITE_ACTION_TYPES].sort(), ["chat/pendingMessageSet", "chat/turnCancelled", "chat/turnStarted", "session/isArchivedChanged"]);
+test("WRITE tier allows exactly the send, archive, and gate-answer action types under gate", () => {
+  assert.deepEqual([...WRITE_ACTION_TYPES].sort(), ["chat/inputCompleted", "chat/pendingMessageSet", "chat/toolCallConfirmed", "chat/turnCancelled", "chat/turnStarted", "session/isArchivedChanged"]);
   const gate: WriteGate = { enabled: true, channels: new Set(["ahp-chat:/c1"]) };
   for (const type of WRITE_ACTION_TYPES) assert.doesNotThrow(() => assertAllowed(dispatchMsg("ahp-chat:/c1", type), gate));
 });
