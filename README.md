@@ -1,5 +1,8 @@
 # ahp-devtunnel-cli
 
+[![Release](https://img.shields.io/github/v/release/GreenJeans/ahp-devtunnel-cli)](https://github.com/GreenJeans/ahp-devtunnel-cli/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 A command-line client for [Agent Host Protocol (AHP)](https://github.com/microsoft/agent-host-protocol)
 hosts reachable over **VS Code Dev Tunnels** — built for automation:
 scripts and agents that need to read sessions, wait on them, and send
@@ -28,6 +31,10 @@ If you just want an interactive terminal client, see
 [ahpc](https://github.com/softov/ahpc) or
 [AHPX](https://github.com/TylerLeonhardt/ahpx). This tool is for the
 opposite end: headless, scriptable, paranoid.
+
+The phone client for the same protocol is
+[Hostline](https://github.com/GreenJeans/ahp-android-client). This CLI is
+a sibling to Hostline, not a part of it: same protocol, different job.
 
 ## Safety model (the point of the tool)
 

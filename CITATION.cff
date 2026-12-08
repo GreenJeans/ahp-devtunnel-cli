@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+authors:
+  - family-names: "Morita"
+    given-names: "Tyler"
+title: "ahp-devtunnel-cli"
+abstract: "Headless CLI for Agent Host Protocol hosts over VS Code Dev Tunnels. Read-tier by default; writes gated by flag, allowlist, and sha256 ticket."
+url: "https://github.com/GreenJeans/ahp-devtunnel-cli"
+repository-code: "https://github.com/GreenJeans/ahp-devtunnel-cli"
+version: "0.2.0"
+license: MIT
