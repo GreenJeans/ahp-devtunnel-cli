@@ -6,6 +6,7 @@ import { chatReducer, sessionReducer } from "@microsoft/agent-host-protocol";
 import type { ChatState, SessionState, StateAction } from "@microsoft/agent-host-protocol";
 import type { AhpClient, Subscription } from "@microsoft/agent-host-protocol/client";
 import { collectTurnTexts, type TurnText } from "./enrich.js";
+import { collectPendingGates, type PendingGate } from "./gates.js";
 
 type Reducer<S> = (state: S, action: StateAction) => S;
 class ChannelTracker<S> {
@@ -80,6 +81,42 @@ export async function fetchSessionTurns(client: AhpClient, sessionUri: string): 
       }
     }
     return { sessionUri, title: sessionState.title ?? null, chatUri, turns };
+  } finally {
+    await chatTracker?.close().catch(() => {});
+    await sessionTracker.close().catch(() => {});
+  }
+}
+
+export interface GatesRead {
+  sessionUri: string;
+  title: string | null;
+  chatUri: string | null;
+  /** The active turn's id, or null when no turn is in flight. */
+  activeTurnId: string | null;
+  gates: PendingGate[];
+}
+
+/** Read a session's open gates (READ tier): the active turn's
+ *  `responseParts` that block it — unanswered input requests and tool calls
+ *  pending confirmation. Same subscribe pattern as fetchSessionTurns, but
+ *  reads `activeTurn` instead of the retained `turns`. Throws on no session
+ *  snapshot. */
+export async function fetchPendingGates(client: AhpClient, sessionUri: string): Promise<GatesRead> {
+  const sessionTracker = await subscribeTracker<SessionState>(client, sessionUri, (s, a) => sessionReducer(s, a as never));
+  if (!sessionTracker) throw new Error(`no session snapshot for ${sessionUri}`);
+  let chatTracker: ChannelTracker<ChatState> | null = null;
+  try {
+    const sessionState = sessionTracker.state;
+    const chatUri = sessionState.defaultChat ?? sessionState.chats?.[0]?.resource ?? null;
+    let gates: PendingGate[] = []; let activeTurnId: string | null = null;
+    if (chatUri) {
+      chatTracker = await subscribeTracker<ChatState>(client, chatUri, (s, a) => chatReducer(s, a as never));
+      if (chatTracker) {
+        activeTurnId = chatTracker.state.activeTurn?.id ?? null;
+        gates = collectPendingGates(chatTracker.state);
+      }
+    }
+    return { sessionUri, title: sessionState.title ?? null, chatUri, activeTurnId, gates };
   } finally {
     await chatTracker?.close().catch(() => {});
     await sessionTracker.close().catch(() => {});

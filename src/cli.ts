@@ -19,10 +19,11 @@ import { loadTokens, saveTokens, freshAccessToken } from "./token-store.js";
 import { assertConnected, isDisconnected, setConnected, setDisconnected } from "./connection.js";
 import { loadWriteGate, type WriteGate } from "./capability.js";
 import { buildSimpleAttachment, CanaryError, dispatchPrompt, isSendMode, listCustomAgents, planPrompt, SEND_MODES, sha256Hex, type ModelSelection, type SendMode, type SimpleAttachment } from "./prompt.js";
-import { fetchSessionTurns, formatTurns } from "./read.js";
-import { withSendGate, withSpawnGate } from "./gate-files.js";
+import { fetchPendingGates, fetchSessionTurns, formatTurns } from "./read.js";
+import { withSendGate, withSpawnGate, withWriteFlag } from "./gate-files.js";
+import { answerTicketSha, assertTunnelIdMatch, buildAnswerAction, dispatchAnswer, formatGates, parseAnswerPayload, planAnswer, recheckGate, tunnelHostScope } from "./gates.js";
 import { archiveTicketSha, dispatchArchive, planArchive } from "./archive.js";
-import { waitForSessionStatus, type WaitTarget } from "./wait.js";
+import { WAIT_TARGETS, waitForGate, waitForSessionStatus, type WaitTarget } from "./wait.js";
 import { collectFanout, formatFanout } from "./fanout.js";
 import { formatProbeLine } from "./probe.js";
 import WebSocket from "ws";
@@ -151,13 +152,16 @@ async function withDirect<T>(host: Extract<HostSel, { kind: "direct" }>, gate: W
 }
 /** Resolve one online tunnel (or the direct host), open a transport (with
  *  the given writeGate, if any), initialize, run fn, always shut down.
- *  Offline tunnel → host-error. */
-async function withHost<T>(host: HostSel, gate: WriteGate | undefined, fn: (client: AhpClient, label: HostLabel) => Promise<T>): Promise<T> {
+ *  Offline tunnel → host-error. `afterPick` (tunnel mode only) runs on the
+ *  picked tunnel before its connect target is resolved or any socket
+ *  opens; a throw there aborts without contacting the host. */
+async function withHost<T>(host: HostSel, gate: WriteGate | undefined, fn: (client: AhpClient, label: HostLabel) => Promise<T>, afterPick?: (tunnel: TunnelInfo) => void): Promise<T> {
   if (host.kind === "direct") return withDirect(host, gate, (client) => fn(client, directLabel(host.target)));
   const sel = host.sel;
   const token = await access();
   const list = await tunnels.listAgentHostTunnels(token);
   const tunnel = pick(list, sel);
+  afterPick?.(tunnel);
   if (!isOnline(tunnel)) throw new CliError("host-error", `tunnel offline: ${tunnel.name}`);
   const target = await tunnels.resolveConnectTarget(token, tunnel);
   const { transport } = await openTunnelTransport(target, { writeGate: gate });
@@ -743,17 +747,29 @@ async function cmdAgents(rest: string[], out: Output): Promise<void> {
     out.result({ host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, agents });
   });
 }
-/** Block until a session reaches a target status. Exit 0 reached, 2 timeout. */
+/** Block until a session reaches a target status. Exit 0 reached, 2 timeout.
+ *  `--until gate` watches the chat's active turn for an open gate (input
+ *  request / tool call pending confirmation) instead of the status bits. */
 async function cmdWait(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
   const arg = argOf(rest);
   const sessionUri = arg("--session");
   const untilArg = arg("--until") ?? "any";
   const timeoutSecs = Number(arg("--timeout") ?? "600");
-  if (!hasTarget(rest) || !sessionUri || !["idle", "input-needed", "any"].includes(untilArg) || !(timeoutSecs > 0)) {
-    throw usageError("Usage: ahp-devtunnel-cli wait (--tunnel <name|id> | --url <ws(s)://host:port>) --session <ahp-session:/…> [--until idle|input-needed|any] [--timeout <secs>]", "wait requires --tunnel or --url, and --session; --until idle|input-needed|any; --timeout > 0");
+  if (!hasTarget(rest) || !sessionUri || !(WAIT_TARGETS as readonly string[]).includes(untilArg) || !(timeoutSecs > 0)) {
+    throw usageError("Usage: ahp-devtunnel-cli wait (--tunnel <name|id> | --url <ws(s)://host:port>) --session <ahp-session:/…> [--until idle|input-needed|gate|any] [--timeout <secs>]", "wait requires --tunnel or --url, and --session; --until idle|input-needed|gate|any; --timeout > 0");
   }
   const host = await resolveHost(rest);
+  if (untilArg === "gate") {
+    await withHost(host, undefined, async (client) => {
+      const r = await waitForGate(client, sessionUri, { timeoutMs: timeoutSecs * 1000 });
+      out.line(`${r.reached ? "reached" : "TIMEOUT"} gates=${r.gates.length}${r.gates.length ? ` (${r.gates.map((g) => `${g.kind}:${g.id}`).join(", ")})` : ""} status=${r.status} title=${JSON.stringify(r.title)} waited=${Math.round(r.waitedMs / 1000)}s`);
+      const body = { session: sessionUri, until: untilArg, reached: r.reached, status: r.status, title: r.title, waitedMs: r.waitedMs, chat: r.chatUri, gates: r.gates };
+      if (!r.reached) throw new CliError("timeout", `session did not reach an open gate within ${timeoutSecs}s (status=${r.status})`, { exitCode: 2, extra: body, quietHuman: true });
+      out.result(body);
+    });
+    return;
+  }
   await withHost(host, undefined, async (client) => {
     const r = await waitForSessionStatus(client, sessionUri, { until: untilArg as WaitTarget, timeoutMs: timeoutSecs * 1000 });
     out.line(`${r.reached ? "reached" : "TIMEOUT"} status=${r.status} title=${JSON.stringify(r.title)} waited=${Math.round(r.waitedMs / 1000)}s`);
@@ -762,6 +778,99 @@ async function cmdWait(rest: string[], out: Output): Promise<void> {
     if (!r.reached) throw new CliError("timeout", `session did not reach ${untilArg} within ${timeoutSecs}s (status=${r.status})`, { exitCode: 2, extra: body, quietHuman: true });
     out.result(body);
   });
+}
+/** List the open gates on a session's active turn (READ tier): unanswered
+ *  input requests and tool calls pending confirmation, with the ids
+ *  `answer --gate` takes. */
+async function cmdGates(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const sessionUri = arg("--session");
+  if (!hasTarget(rest) || !sessionUri) {
+    throw usageError(`Usage: ${COMMANDS["gates"].usage}`, "gates requires --tunnel or --url, and --session");
+  }
+  const host = await resolveHost(rest);
+  await withHost(host, undefined, async (client, tunnel) => {
+    const r = await fetchPendingGates(client, sessionUri);
+    out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} chat=${r.chatUri ?? "(none)"} activeTurn=${r.activeTurnId ?? "(none)"} gates=${r.gates.length}`);
+    for (const l of formatGates(r.gates)) out.line(l);
+    out.result({ host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, title: r.title, chat: r.chatUri, activeTurn: r.activeTurnId, gates: r.gates });
+  });
+}
+/** Answer one open gate (WRITE tier): approve/deny a tool call pending
+ *  confirmation (`chat/toolCallConfirmed`) or complete an input request
+ *  (`chat/inputCompleted`), from a ticketed answer file.
+ *
+ *  Ticket = sha256("<hostScope>\n<sessionUri>\n<gateId>\n<answer file>").
+ *  hostScope: tunnel mode `tunnel:<--tunnel as typed>` (the id; after the
+ *  host is picked the run aborts unless its tunnelId is exactly that), direct
+ *  mode the normalized `--url`. Order: ticket check and answer-file parse,
+ *  then the `.write-sessions` allowlist — all before any network I/O.
+ *  `--dry-run` stops there: prints the envelope, contacts no host.
+ *  Live: connect with a closed write gate → canary (gate open, payload fits)
+ *  → raise `.write-enabled` → re-read (gate unchanged) → open the gate for
+ *  exactly the chat → dispatch once → watch up to 15s for the gate to clear
+ *  → `.write-enabled` removed. A verify timeout is outcome UNKNOWN; never
+ *  retried. */
+async function cmdAnswer(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const sessionUri = arg("--session"), gateId = arg("--gate"), answerFile = arg("--answer-file"), ticketSha = arg("--ticket-sha256");
+  const dryRun = rest.includes("--dry-run");
+  if (!hasTarget(rest) || !sessionUri || !gateId || !answerFile || !ticketSha) {
+    throw usageError(`Usage: ${COMMANDS["answer"].usage}`, "answer requires --tunnel <id> or --url, --session, --gate, --answer-file and --ticket-sha256");
+  }
+  const host = await resolveHost(rest);
+  const typedTunnelId = host.kind === "tunnel" ? host.sel : undefined;
+  if (host.kind === "tunnel" && !typedTunnelId) throw new CliError("usage", "answer requires --tunnel <id> (no default host)");
+  const hostScope = host.kind === "direct" ? host.target.url : tunnelHostScope(typedTunnelId as string);
+  const payloadText = await readCallerFile("--answer-file", answerFile);
+  const expected = answerTicketSha(hostScope, sessionUri, gateId, payloadText);
+  if (ticketSha !== expected) throw new CliError("sha-mismatch", `sha256 mismatch: ticket ${ticketSha} vs answer ${expected} (hostScope ${hostScope}, session, gate ${gateId}, answer file) — aborting, nothing sent, no gate files touched`);
+  const payload = parseAnswerPayload(payloadText, answerFile);
+  const connectorDir = stateDir();
+  if (!loadWriteGate(connectorDir).sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
+  const head = { dryRun, hostScope, session: sessionUri, gate: gateId, gateKind: payload.kind, answerSha256: sha256Hex(payloadText), ticketSha256: expected };
+  const headLine = `hostScope=${hostScope} session=${sessionUri} gate=${gateId} kind=${payload.kind} answerSha256=${head.answerSha256} ticketSha256=${expected}`;
+  if (dryRun) {
+    // No host contacted: the chat channel and (tool confirmations) the turn
+    // id are resolved from live state at dispatch; shown as null here.
+    const envelope = { channel: null, action: buildAnswerAction(payload, gateId, null) };
+    out.line(`answer ${headLine}`);
+    if (!out.json) { console.log(JSON.stringify(envelope, null, 2)); console.log("dry-run: nothing dispatched, no host contacted"); }
+    else out.err("dry-run: nothing dispatched, no host contacted");
+    out.result({ ...head, envelope });
+    return;
+  }
+  // Closed until the canary passes and .write-enabled is up; the transport
+  // reads this object on every frame.
+  const writeGate: WriteGate = { enabled: false, channels: new Set<string>() };
+  const afterPick = typedTunnelId !== undefined ? (t: TunnelInfo) => assertTunnelIdMatch(t, typedTunnelId) : undefined;
+  const result = await afterGates(out, false, GATES_OFF_SPAWN, () => withHost(host, writeGate, async (client, tunnel) => {
+    const planned = await planAnswer(client, { sessionUri, gateId, payload });
+    try {
+      const { plan } = planned;
+      out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) ${headLine} chat=${plan.chatUri} turn=${plan.gate.turnId}`);
+      const liveHead = { ...head, host: tunnel.name, tunnelId: tunnel.tunnelId, chat: plan.chatUri, turnId: plan.gate.turnId };
+      return await withWriteFlag(connectorDir, async () => {
+        const files = loadWriteGate(connectorDir);
+        if (!files.gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
+        if (!files.sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
+        recheckGate(planned);
+        writeGate.enabled = true; writeGate.channels.add(plan.chatUri); // canary passed: exactly this chat, this connection
+        let r: Awaited<ReturnType<typeof dispatchAnswer>>;
+        try { r = await dispatchAnswer(client, planned); }
+        finally { writeGate.enabled = false; writeGate.channels.clear(); }
+        out.line(`dispatched ${plan.action.type} clientSeq=${r.clientSeq} verified=${r.verified}${r.resolution ? ` resolution=${r.resolution}` : ""}`);
+        const dispatched = { type: plan.action.type, clientSeq: r.clientSeq, verified: r.verified, resolution: r.resolution };
+        if (!r.verified) throw new CliError("timeout", "verify timeout: gate still open after 15s — outcome UNKNOWN, do not retry without explicit approval", { extra: { ...liveHead, dispatched } });
+        return { ...liveHead, dispatched };
+      });
+    } finally {
+      await planned.chatTracker.close().catch(() => {}); await planned.sessionTracker.close().catch(() => {});
+    }
+  }, afterPick));
+  out.result(result);
 }
 /** One table: every tunnel host (online?, session counts) + any direct-ws
  *  WebSocket hosts listed in AHP_HEALTH_RIGS (comma-separated ws:// URLs). */
@@ -900,6 +1009,8 @@ async function dispatch(cmd: string | undefined, rest: string[], out: Output): P
   if (cmd === "fanout") return cmdFanout(rest, out);
   if (cmd === "read") return cmdRead(rest, out);
   if (cmd === "wait") return cmdWait(rest, out);
+  if (cmd === "gates") return cmdGates(rest, out);
+  if (cmd === "answer") return cmdAnswer(rest, out);
   if (cmd === "health") return cmdHealth(out);
   throw new CliError("usage", `unknown command: ${cmd}`, { stderrOnly: generalUsage() });
 }

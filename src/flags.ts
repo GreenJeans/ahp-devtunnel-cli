@@ -37,7 +37,12 @@ export const COMMANDS: Record<string, CommandFlags> = {
   fanout: { values: [...HOST, "--anchor"], bools: ["--json"], usage: `ahp-devtunnel-cli fanout ${TGT} --anchor <ahp-session:/…> [--json]` },
   models: { values: [...HOST], bools: ["--json"], usage: `ahp-devtunnel-cli models ${TGT} [--json]` },
   agents: { values: [...HOST, "--session"], bools: ["--json"], usage: `ahp-devtunnel-cli agents ${TGT} [--session <uri>] [--json]` },
-  wait: { values: [...HOST, "--session", "--until", "--timeout"], bools: ["--json"], usage: `ahp-devtunnel-cli wait ${TGT} --session <ahp-session:/…> [--until idle|input-needed|any] [--timeout <secs>] [--json]` },
+  wait: { values: [...HOST, "--session", "--until", "--timeout"], bools: ["--json"], usage: `ahp-devtunnel-cli wait ${TGT} --session <ahp-session:/…> [--until idle|input-needed|gate|any] [--timeout <secs>] [--json]` },
+  gates: { values: [...HOST, "--session"], bools: ["--json"], usage: `ahp-devtunnel-cli gates ${TGT} --session <ahp-session:/…> [--json]` },
+  answer: {
+    values: [...HOST, "--session", "--gate", "--answer-file", "--ticket-sha256"], bools: ["--dry-run", "--json"],
+    usage: "ahp-devtunnel-cli answer (--tunnel <id> | --url <ws(s)://host:port> [--token-file <path>]) --session <ahp-session:/…> --gate <id> --answer-file <path> --ticket-sha256 <hex> [--dry-run] [--json]",
+  },
   prompt: {
     values: [...HOST, "--session", "--text-file", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run", "--json"],
     usage: `ahp-devtunnel-cli prompt ${TGT} --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--json]`,
