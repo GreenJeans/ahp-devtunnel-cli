@@ -9,6 +9,9 @@ import * as AhpTypes from "@microsoft/agent-host-protocol";
 import { GitHubDeviceAuth, Secret } from "./github-device-auth.js";
 import { DevTunnelsClient, isOnline, type TunnelInfo } from "./devtunnels-client.js";
 import { openTunnelTransport } from "./tunnel-transport.js";
+import { openDirectTransport } from "./direct-transport.js";
+import { parseDirectUrl, resolveDirectToken, type DirectTarget } from "./direct.js";
+import type { AhpTransport } from "@microsoft/agent-host-protocol/client";
 import { decodeStatus, mapSession, statusBreakdown, toSessionRecordArgs, type MappedSession } from "./map-session.js";
 import type { SessionState } from "@microsoft/agent-host-protocol";
 import { enrichSessions, type EnrichmentEntry } from "./enrich.js";
@@ -104,9 +107,54 @@ async function listAllSessions(client: AhpClient): Promise<AhpTypes.SessionSumma
   } while (cursor);
   return items;
 }
-/** Resolve one online tunnel, open a transport (with the given writeGate,
- *  if any), initialize, run fn, always shut down. Offline → host-error. */
-async function withHost<T>(sel: string | undefined, gate: WriteGate | undefined, fn: (client: AhpClient, tunnel: TunnelInfo) => Promise<T>): Promise<T> {
+/** Which host a command talks to: a Dev Tunnel (`--tunnel`, or none =
+ *  first online tunnel where the command allows it) or a direct WebSocket
+ *  URL (`--url`). Direct mode makes no Dev Tunnels or GitHub call. */
+type HostSel = { kind: "tunnel"; sel: string | undefined } | { kind: "direct"; target: DirectTarget; token: Secret };
+/** How a host is named in output. Direct hosts use their normalized URL
+ *  (scheme + host + port) for both fields, so --json shapes stay the same. */
+type HostLabel = { name: string; tunnelId: string };
+const directLabel = (t: DirectTarget): HostLabel => ({ name: t.label, tunnelId: t.label });
+/** True when the command line names a target (either mode). */
+const hasTarget = (rest: string[]): boolean => rest.includes("--tunnel") || rest.includes("--url");
+/** Parse the targeting flags: --tunnel and --url are mutually exclusive;
+ *  --token-file only applies with --url. Direct mode validates the URL and
+ *  resolves the token (--token-file, then env) here — before any gate file,
+ *  token-store read, or network I/O. Tunnel mode does nothing new. */
+async function resolveHost(rest: string[]): Promise<HostSel> {
+  const arg = argOf(rest);
+  const tunnel = arg("--tunnel"), url = arg("--url"), tokenFile = arg("--token-file");
+  if (tunnel !== undefined && url !== undefined) throw new CliError("usage", "--tunnel and --url are mutually exclusive: target a Dev Tunnel or a direct host, not both");
+  // An empty selector would fall through to the default pick (first online
+  // tunnel) and silently target the wrong host: refuse it, before any I/O.
+  if (tunnel === "") throw new CliError("usage", "--tunnel requires a non-empty tunnel name or id");
+  if (url === undefined) {
+    if (tokenFile !== undefined) throw new CliError("usage", "--token-file applies only with --url (tunnel mode derives its own connect token)");
+    return { kind: "tunnel", sel: tunnel };
+  }
+  const target = parseDirectUrl(url);
+  const { token } = await resolveDirectToken(tokenFile);
+  return { kind: "direct", target, token };
+}
+/** Initialize over an open transport, run fn, always shut down. */
+async function runClient<T>(transport: AhpTransport, fn: (client: AhpClient, init: unknown) => Promise<T>): Promise<T> {
+  const client = new AhpClient(transport);
+  try {
+    client.connect();
+    const init = await initClient(client);
+    return await fn(client, init);
+  } finally { await client.shutdown().catch(() => {}); }
+}
+/** Open a direct transport (kill-switch checked inside) and run fn. */
+async function withDirect<T>(host: Extract<HostSel, { kind: "direct" }>, gate: WriteGate | undefined, fn: (client: AhpClient, init: unknown) => Promise<T>): Promise<T> {
+  return runClient(await openDirectTransport(host.target, { token: host.token, writeGate: gate }), fn);
+}
+/** Resolve one online tunnel (or the direct host), open a transport (with
+ *  the given writeGate, if any), initialize, run fn, always shut down.
+ *  Offline tunnel → host-error. */
+async function withHost<T>(host: HostSel, gate: WriteGate | undefined, fn: (client: AhpClient, label: HostLabel) => Promise<T>): Promise<T> {
+  if (host.kind === "direct") return withDirect(host, gate, (client) => fn(client, directLabel(host.target)));
+  const sel = host.sel;
   const token = await access();
   const list = await tunnels.listAgentHostTunnels(token);
   const tunnel = pick(list, sel);
@@ -120,7 +168,15 @@ async function withHost<T>(sel: string | undefined, gate: WriteGate | undefined,
     return await fn(client, tunnel);
   } finally { await client.shutdown().catch(() => {}); }
 }
-async function fetchSessions(sel?: string): Promise<{ tunnel: TunnelInfo; sessions: MappedSession[]; protocolVersion: string | undefined }> {
+async function fetchSessions(host: HostSel): Promise<{ tunnel: HostLabel; sessions: MappedSession[]; protocolVersion: string | undefined }> {
+  if (host.kind === "direct") {
+    const label = directLabel(host.target);
+    return withDirect(host, undefined, async (client, init) => {
+      const items = await listAllSessions(client);
+      return { tunnel: label, sessions: items.map((s) => mapSession(label, s)), protocolVersion: (init as { protocolVersion?: string } | undefined)?.protocolVersion };
+    });
+  }
+  const sel = host.sel;
   const token = await access();
   const list = await tunnels.listAgentHostTunnels(token);
   const tunnel = pick(list, sel);
@@ -136,12 +192,12 @@ async function fetchSessions(sel?: string): Promise<{ tunnel: TunnelInfo; sessio
   } finally { await client.shutdown().catch(() => {}); }
 }
 /** probe/sync JSON summary (same facts as formatProbeLine). */
-function probeSummary(tunnel: TunnelInfo, sessions: MappedSession[], protocolVersion: string | undefined) {
+function probeSummary(tunnel: HostLabel, sessions: MappedSession[], protocolVersion: string | undefined) {
   return { host: tunnel.name, tunnelId: tunnel.tunnelId, protocolVersion: protocolVersion ?? null, sessionCount: sessions.length, breakdown: statusBreakdown(sessions), archived: sessions.filter((s) => s.isArchived).length };
 }
 async function cmdProbeSync(cmd: "probe" | "sync", rest: string[], out: Output): Promise<void> {
   gateHostCommands();
-  const { tunnel, sessions, protocolVersion } = await fetchSessions(argOf(rest)("--tunnel"));
+  const { tunnel, sessions, protocolVersion } = await fetchSessions(await resolveHost(rest));
   out.line(formatProbeLine(tunnel, sessions, protocolVersion));
   if (cmd === "probe") { out.result(probeSummary(tunnel, sessions, protocolVersion)); return; }
   if (!rest.includes("--dry-run")) throw usageError("sync currently supports --dry-run only (no artifact calls yet)", "sync currently supports --dry-run only (no artifact calls yet)");
@@ -162,10 +218,14 @@ async function cmdHosts(out: Output): Promise<void> {
 async function cmdEnrich(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
   const arg = argOf(rest);
-  const sel = arg("--tunnel"), sessionsFile = arg("--sessions-file"), outFile = arg("--out");
-  const token = await access();
-  const list = await tunnels.listAgentHostTunnels(token);
-  const targets = sel ? [pick(list, sel)] : list.filter(isOnline);
+  const sessionsFile = arg("--sessions-file"), outFile = arg("--out");
+  const host = await resolveHost(rest);
+  let token: Secret | undefined; let targets: TunnelInfo[] = [];
+  if (host.kind === "tunnel") {
+    token = await access();
+    const list = await tunnels.listAgentHostTunnels(token);
+    targets = host.sel ? [pick(list, host.sel)] : list.filter(isOnline);
+  }
   let onlyExternalKeys: Set<string> | undefined;
   if (sessionsFile) {
     const sessionsText = await readCallerFile("--sessions-file", sessionsFile);
@@ -178,19 +238,23 @@ async function cmdEnrich(rest: string[], out: Output): Promise<void> {
   }
   const record: Record<string, EnrichmentEntry> = {};
   const hosts: Array<{ host: string; tunnelId: string; online: boolean } & Partial<EnrichCounts>> = [];
+  const enrichOne = async (client: AhpClient, tunnel: HostLabel): Promise<void> => {
+    const items = await listAllSessions(client);
+    const { record: hostRecord, counts } = await enrichSessions(client, { tunnelId: tunnel.tunnelId, name: tunnel.name }, items, { onlyExternalKeys });
+    Object.assign(record, hostRecord);
+    hosts.push({ host: tunnel.name, tunnelId: tunnel.tunnelId, online: true, ...counts });
+    out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) — ${counts.enriched} sessions enriched: ${counts.openQuestions} open questions, ${counts.withPrLinks} with PRs/work items, ${counts.withUnaddressed} with unaddressed items${counts.failed ? `, ${counts.failed} summary-only (enrichment failed)` : ""}`);
+  };
+  if (host.kind === "direct") await withDirect(host, undefined, (client) => enrichOne(client, directLabel(host.target)));
   for (const tunnel of targets) {
     if (!isOnline(tunnel)) { out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) — offline, skipped`); hosts.push({ host: tunnel.name, tunnelId: tunnel.tunnelId, online: false }); continue; }
-    const target = await tunnels.resolveConnectTarget(token, tunnel); // fresh connect token per connect
+    const target = await tunnels.resolveConnectTarget(token!, tunnel); // fresh connect token per connect
     const { transport } = await openTunnelTransport(target);
     const client = new AhpClient(transport);
     try {
       client.connect();
       await initClient(client);
-      const items = await listAllSessions(client);
-      const { record: hostRecord, counts } = await enrichSessions(client, { tunnelId: tunnel.tunnelId, name: tunnel.name }, items, { onlyExternalKeys });
-      Object.assign(record, hostRecord);
-      hosts.push({ host: tunnel.name, tunnelId: tunnel.tunnelId, online: true, ...counts });
-      out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) — ${counts.enriched} sessions enriched: ${counts.openQuestions} open questions, ${counts.withPrLinks} with PRs/work items, ${counts.withUnaddressed} with unaddressed items${counts.failed ? `, ${counts.failed} summary-only (enrichment failed)` : ""}`);
+      await enrichOne(client, tunnel);
     } finally { await client.shutdown().catch(() => {}); }
   }
   const dir = join(stateDir(), "captures");
@@ -210,13 +274,14 @@ async function cmdEnrich(rest: string[], out: Output): Promise<void> {
 async function cmdRead(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
   const arg = argOf(rest);
-  const tunnelSel = arg("--tunnel"), sessionUri = arg("--session"), outFile = arg("--out");
+  const sessionUri = arg("--session"), outFile = arg("--out");
   const turnsArg = arg("--turns");
   const lastN = turnsArg !== undefined ? Number.parseInt(turnsArg, 10) : undefined;
-  if (!tunnelSel || !sessionUri || (turnsArg !== undefined && (!Number.isInteger(lastN) || (lastN as number) < 1))) {
-    throw usageError("Usage: ahp-devtunnel-cli read --tunnel <name|id> --session <ahp-session:/…> [--turns <n>] [--out <path>]", "read requires --tunnel and --session; --turns must be a positive integer");
+  if (!hasTarget(rest) || !sessionUri || (turnsArg !== undefined && (!Number.isInteger(lastN) || (lastN as number) < 1))) {
+    throw usageError("Usage: ahp-devtunnel-cli read (--tunnel <name|id> | --url <ws(s)://host:port>) --session <ahp-session:/…> [--turns <n>] [--out <path>]", "read requires --tunnel or --url, and --session; --turns must be a positive integer");
   }
-  await withHost(tunnelSel, undefined, async (client) => {
+  const host = await resolveHost(rest);
+  await withHost(host, undefined, async (client) => {
     const read = await fetchSessionTurns(client, sessionUri);
     const rendered = formatTurns(read, lastN);
     const shown = lastN !== undefined && lastN > 0 ? read.turns.slice(-lastN) : read.turns;
@@ -237,11 +302,12 @@ async function cmdRead(rest: string[], out: Output): Promise<void> {
 async function cmdFanout(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
   const arg = argOf(rest);
-  const tunnelSel = arg("--tunnel"), anchorUri = arg("--anchor");
-  if (!tunnelSel || !anchorUri) {
-    throw usageError("Usage: ahp-devtunnel-cli fanout --tunnel <name|id> --anchor <ahp-session:/…> [--json]", "fanout requires --tunnel and --anchor");
+  const anchorUri = arg("--anchor");
+  if (!hasTarget(rest) || !anchorUri) {
+    throw usageError("Usage: ahp-devtunnel-cli fanout (--tunnel <name|id> | --url <ws(s)://host:port>) --anchor <ahp-session:/…> [--json]", "fanout requires --tunnel or --url, and --anchor");
   }
-  await withHost(tunnelSel, undefined, async (client) => {
+  const host = await resolveHost(rest);
+  await withHost(host, undefined, async (client) => {
     const items = await listAllSessions(client);
     const tree = await collectFanout(client, anchorUri, items);
     out.line(formatFanout(tree));
@@ -272,11 +338,12 @@ async function loadAttachment(rest: string[], live: boolean): Promise<{ attachme
 async function cmdPrompt(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
   const arg = argOf(rest);
-  const tunnelSel = arg("--tunnel"), sessionUri = arg("--session"), textFile = arg("--text-file");
+  const sessionUri = arg("--session"), textFile = arg("--text-file");
   const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256"), expectTitle = arg("--expect-title");
-  if (!tunnelSel || !sessionUri || !textFile || (dryRun === (confirmSha !== undefined))) {
-    throw usageError("Usage: ahp-devtunnel-cli prompt --tunnel <name|id> --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--mode immediate|queue|steer|stop-and-send]", "prompt requires --tunnel, --session, --text-file and exactly one of --dry-run / --confirm-sha256");
+  if (!hasTarget(rest) || !sessionUri || !textFile || (dryRun === (confirmSha !== undefined))) {
+    throw usageError("Usage: ahp-devtunnel-cli prompt (--tunnel <name|id> | --url <ws(s)://host:port>) --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--mode immediate|queue|steer|stop-and-send]", "prompt requires --tunnel or --url, --session, --text-file and exactly one of --dry-run / --confirm-sha256");
   }
+  const host = await resolveHost(rest);
   const mode = parseModeArg(rest);
   if (mode instanceof Error) throw new CliError("usage", mode.message);
   const connectorDir = stateDir();
@@ -287,7 +354,7 @@ async function cmdPrompt(rest: string[], out: Output): Promise<void> {
   const textSha = sha256Hex(text);
   if (!dryRun && confirmSha !== textSha) throw new CliError("sha-mismatch", `sha256 mismatch: ticket ${confirmSha} vs file ${textSha} — aborting, nothing sent`);
   const loaded = await loadAttachment(rest, !dryRun);
-  const result = await runPromptFlow(out, { tunnelSel, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest), mode });
+  const result = await runPromptFlow(out, { host, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest), mode });
   out.result(result);
 }
 /** Parse --mode immediate|queue|steer|stop-and-send (default immediate).
@@ -310,12 +377,13 @@ function parseModeArg(rest: string[]): SendMode | Error {
 async function cmdArchive(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
   const arg = argOf(rest);
-  const tunnelSel = arg("--tunnel"), sessionUri = arg("--session");
+  const sessionUri = arg("--session");
   const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256"), expectTitle = arg("--expect-title");
   const isArchived = !rest.includes("--unarchive");
-  if (!tunnelSel || !sessionUri || (dryRun === (confirmSha !== undefined))) {
-    throw usageError("Usage: ahp-devtunnel-cli archive --tunnel <name|id> --session <ahp-session:/…> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>]", "archive requires --tunnel, --session and exactly one of --dry-run / --confirm-sha256");
+  if (!hasTarget(rest) || !sessionUri || (dryRun === (confirmSha !== undefined))) {
+    throw usageError("Usage: ahp-devtunnel-cli archive (--tunnel <name|id> | --url <ws(s)://host:port>) --session <ahp-session:/…> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>]", "archive requires --tunnel or --url, --session and exactly one of --dry-run / --confirm-sha256");
   }
+  const host = await resolveHost(rest);
   const direction = isArchived ? "archive" : "unarchive";
   const ticketSha = archiveTicketSha(sessionUri, isArchived);
   const connectorDir = stateDir();
@@ -323,7 +391,7 @@ async function cmdArchive(rest: string[], out: Output): Promise<void> {
   if (!sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
   if (!dryRun && !gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
   if (!dryRun && confirmSha !== ticketSha) throw new CliError("sha-mismatch", `sha256 mismatch: confirm ${confirmSha} vs ticket ${ticketSha} (${direction}) — aborting, nothing sent`);
-  await withHost(tunnelSel, gate, async (client, tunnel) => {
+  await withHost(host, gate, async (client, tunnel) => {
     const planned = await planArchive(client, { sessionUri, isArchived, expectTitle });
     out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} title=${JSON.stringify(planned.plan.title)} direction=${direction} ticketSha256=${ticketSha}`);
     const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, title: planned.plan.title, direction, ticketSha256: ticketSha };
@@ -381,9 +449,9 @@ function loadAgentArg(rest: string[]): string | undefined {
  *  dry-run print or gated dispatch + verify. Gate files are the caller's
  *  job (cmdPrompt: pre-existing files; cmdSend: withWriteGateFiles).
  *  Returns the --json result object; failures throw CliError/CanaryError. */
-async function runPromptFlow(out: Output, opts: { tunnelSel: string; sessionUri: string; text: string; textSha: string; expectTitle?: string; dryRun: boolean; gate?: WriteGate; attachments?: SimpleAttachment[]; attachSha?: string; model?: ModelSelection; agent?: string; mode?: SendMode }): Promise<Record<string, unknown>> {
-  const { tunnelSel, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments, attachSha, model, agent, mode } = opts;
-  return withHost(tunnelSel, gate, async (client, tunnel) => {
+async function runPromptFlow(out: Output, opts: { host: HostSel; sessionUri: string; text: string; textSha: string; expectTitle?: string; dryRun: boolean; gate?: WriteGate; attachments?: SimpleAttachment[]; attachSha?: string; model?: ModelSelection; agent?: string; mode?: SendMode }): Promise<Record<string, unknown>> {
+  const { host, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments, attachSha, model, agent, mode } = opts;
+  return withHost(host, gate, async (client, tunnel) => {
     const planned = await planPrompt(client, { sessionUri, text, expectTitle, attachments, model, agent, mode });
     const agentNote = planned.plan.agent ? ` agent=${planned.plan.agent.name} (${planned.plan.agent.uri})${planned.plan.agent.model ? ` agentModelPin=${planned.plan.agent.model}` : ""}` : "";
     const { plan } = planned;
@@ -459,12 +527,13 @@ async function afterGates<T extends Record<string, unknown>>(out: Output, dryRun
 async function cmdSend(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
   const arg = argOf(rest);
-  const tunnelSel = arg("--tunnel"), sessionUri = arg("--session"), textFile = arg("--text-file");
+  const sessionUri = arg("--session"), textFile = arg("--text-file");
   const ticketSha = arg("--ticket-sha256"), expectTitle = arg("--expect-title");
   const dryRun = rest.includes("--dry-run");
-  if (!tunnelSel || !sessionUri || !textFile || !ticketSha) {
-    throw usageError(`Usage: ${COMMANDS["send"].usage}`, "send requires --tunnel, --session, --text-file and --ticket-sha256");
+  if (!hasTarget(rest) || !sessionUri || !textFile || !ticketSha) {
+    throw usageError(`Usage: ${COMMANDS["send"].usage}`, "send requires --tunnel or --url, --session, --text-file and --ticket-sha256");
   }
+  const host = await resolveHost(rest);
   const mode = parseModeArg(rest);
   if (mode instanceof Error) throw new CliError("usage", `${mode.message} — aborting, nothing sent, no gate files touched`);
   const text = await readCallerFile("--text-file", textFile);
@@ -473,7 +542,7 @@ async function cmdSend(rest: string[], out: Output): Promise<void> {
   const loaded = await loadAttachment(rest, !dryRun);
   const connectorDir = stateDir();
   const result = await afterGates(out, dryRun, GATES_OFF_SEND, () => withSendGate(connectorDir, sessionUri, dryRun, (gate) =>
-    runPromptFlow(out, { tunnelSel, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest), mode })));
+    runPromptFlow(out, { host, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest), mode })));
   out.result(result);
 }
 /** Spawn spec file shape, shared by `spawn` and `spawn-send` (`agent` is
@@ -517,11 +586,12 @@ export function parseSpawnSpec(specText: string, specFile: string): SpawnSpec {
 async function cmdSpawn(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
   const arg = argOf(rest);
-  const tunnelSel = arg("--tunnel"), specFile = arg("--spec-file"), ticketSha = arg("--ticket-sha256");
+  const specFile = arg("--spec-file"), ticketSha = arg("--ticket-sha256");
   const dryRun = rest.includes("--dry-run");
-  if (!tunnelSel || !specFile || !ticketSha) {
-    throw usageError(`Usage: ${COMMANDS["spawn"].usage}`, "spawn requires --tunnel, --spec-file and --ticket-sha256");
+  if (!hasTarget(rest) || !specFile || !ticketSha) {
+    throw usageError(`Usage: ${COMMANDS["spawn"].usage}`, "spawn requires --tunnel or --url, --spec-file and --ticket-sha256");
   }
+  const host = await resolveHost(rest);
   const specText = await readCallerFile("--spec-file", specFile);
   const specSha = sha256Hex(specText);
   if (ticketSha !== specSha) throw new CliError("sha-mismatch", `sha256 mismatch: ticket ${ticketSha} vs spec ${specSha} — aborting, nothing created, no gate files touched`);
@@ -529,7 +599,7 @@ async function cmdSpawn(rest: string[], out: Output): Promise<void> {
   const sessionUri = `ahp-session:/${randomUUID()}`;
   const connectorDir = stateDir();
   const result = await afterGates(out, dryRun, GATES_OFF_SPAWN, () => withSpawnGate(connectorDir, [sessionUri], dryRun, (gate) =>
-    withHost(tunnelSel, gate, async (client, tunnel) => {
+    withHost(host, gate, async (client, tunnel) => {
       const params = buildCreateSessionParams(sessionUri, spec);
       out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(params)} specSha256=${specSha}`);
       const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, create: params, specSha256: specSha };
@@ -553,12 +623,13 @@ async function cmdSpawn(rest: string[], out: Output): Promise<void> {
 async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
   const arg = argOf(rest);
-  const tunnelSel = arg("--tunnel"), specFile = arg("--spec-file"), textFile = arg("--text-file"), ticketSha = arg("--ticket-sha256");
+  const specFile = arg("--spec-file"), textFile = arg("--text-file"), ticketSha = arg("--ticket-sha256");
   const timeoutMs = Number(arg("--timeout-ms") ?? 600_000);
   const dryRun = rest.includes("--dry-run");
-  if (!tunnelSel || !specFile || !textFile || !ticketSha) {
-    throw usageError(`Usage: ${COMMANDS["spawn-send"].usage}`, "spawn-send requires --tunnel, --spec-file, --text-file and --ticket-sha256");
+  if (!hasTarget(rest) || !specFile || !textFile || !ticketSha) {
+    throw usageError(`Usage: ${COMMANDS["spawn-send"].usage}`, "spawn-send requires --tunnel or --url, --spec-file, --text-file and --ticket-sha256");
   }
+  const host = await resolveHost(rest);
   const specText = await readCallerFile("--spec-file", specFile);
   const text = await readCallerFile("--text-file", textFile);
   const loaded = await loadAttachment(rest, !dryRun);
@@ -569,7 +640,7 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
   const chatUri = `ahp-chat:/${randomUUID()}`;
   const connectorDir = stateDir();
   const result = await afterGates(out, dryRun, GATES_OFF_SPAWN, () => withSpawnGate(connectorDir, [sessionUri, chatUri], dryRun, (gate) =>
-    withHost(tunnelSel, gate, async (client, tunnel): Promise<Record<string, unknown>> => {
+    withHost(host, gate, async (client, tunnel): Promise<Record<string, unknown>> => {
       const createParams = buildCreateSessionParams(sessionUri, spec);
       const model = loadModelSelection(rest);
       const textSha = sha256Hex(text);
@@ -626,7 +697,8 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
  *  until the user clicked Try Again, which supplies one). */
 async function cmdModels(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
-  await withHost(argOf(rest)("--tunnel"), undefined, async (client, tunnel) => {
+  const host = await resolveHost(rest);
+  await withHost(host, undefined, async (client, tunnel) => {
     const { result } = await client.subscribe("ahp-root://");
     const state = (result as { snapshot: { state: { agents?: Array<{ provider: string; displayName: string; models: Array<{ id: string; name: string; configSchema?: unknown }> }> } } }).snapshot.state;
     out.line(`Host: ${tunnel.name} (${tunnel.tunnelId})`);
@@ -651,7 +723,8 @@ async function cmdAgents(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
   const arg = argOf(rest);
   let sessionUri = arg("--session");
-  await withHost(arg("--tunnel"), undefined, async (client, tunnel) => {
+  const host = await resolveHost(rest);
+  await withHost(host, undefined, async (client, tunnel) => {
     if (!sessionUri) {
       const { result } = await client.subscribe("ahp-root://");
       const root = (result as { snapshot: { state: { activeSessions?: Array<{ resource: string; modifiedAt?: string }> } } }).snapshot.state;
@@ -674,13 +747,14 @@ async function cmdAgents(rest: string[], out: Output): Promise<void> {
 async function cmdWait(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
   const arg = argOf(rest);
-  const tunnelSel = arg("--tunnel"), sessionUri = arg("--session");
+  const sessionUri = arg("--session");
   const untilArg = arg("--until") ?? "any";
   const timeoutSecs = Number(arg("--timeout") ?? "600");
-  if (!tunnelSel || !sessionUri || !["idle", "input-needed", "any"].includes(untilArg) || !(timeoutSecs > 0)) {
-    throw usageError("Usage: ahp-devtunnel-cli wait --tunnel <name|id> --session <ahp-session:/…> [--until idle|input-needed|any] [--timeout <secs>]", "wait requires --tunnel and --session; --until idle|input-needed|any; --timeout > 0");
+  if (!hasTarget(rest) || !sessionUri || !["idle", "input-needed", "any"].includes(untilArg) || !(timeoutSecs > 0)) {
+    throw usageError("Usage: ahp-devtunnel-cli wait (--tunnel <name|id> | --url <ws(s)://host:port>) --session <ahp-session:/…> [--until idle|input-needed|any] [--timeout <secs>]", "wait requires --tunnel or --url, and --session; --until idle|input-needed|any; --timeout > 0");
   }
-  await withHost(tunnelSel, undefined, async (client) => {
+  const host = await resolveHost(rest);
+  await withHost(host, undefined, async (client) => {
     const r = await waitForSessionStatus(client, sessionUri, { until: untilArg as WaitTarget, timeoutMs: timeoutSecs * 1000 });
     out.line(`${r.reached ? "reached" : "TIMEOUT"} status=${r.status} title=${JSON.stringify(r.title)} waited=${Math.round(r.waitedMs / 1000)}s`);
     const body = { session: sessionUri, until: untilArg, reached: r.reached, status: r.status, title: r.title, waitedMs: r.waitedMs };
@@ -700,7 +774,7 @@ async function cmdHealth(out: Output): Promise<void> {
     const base = { host: t.name, tunnelId: t.tunnelId, protocolVersion: t.protocolVersion };
     if (!isOnline(t)) { out.line(`offline  ${t.name}  id=${t.tunnelId} protocolv${t.protocolVersion}`); hosts.push({ ...base, state: "offline" }); continue; }
     try {
-      const { sessions, protocolVersion } = await fetchSessions(t.tunnelId);
+      const { sessions, protocolVersion } = await fetchSessions({ kind: "tunnel", sel: t.tunnelId });
       const b = statusBreakdown(sessions);
       out.line(`online   ${t.name}  id=${t.tunnelId} protocolv${t.protocolVersion} — ${sessions.length} sessions: ${b.input_needed} input-needed, ${b.in_progress} in-progress, ${b.idle} idle, ${b.error} error`);
       hosts.push({ ...base, state: "online", ahpProtocolVersion: protocolVersion ?? null, sessionCount: sessions.length, breakdown: b });
