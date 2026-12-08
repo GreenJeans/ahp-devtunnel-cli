@@ -33,7 +33,15 @@ import { classifyError, CliError, Output, reportError, resetJsonWriter } from ".
 import type { EnrichCounts } from "./enrich.js";
 
 const auth = new GitHubDeviceAuth(); const tunnels = new DevTunnelsClient();
-const VERSIONS = (AhpTypes as { SUPPORTED_PROTOCOL_VERSIONS?: readonly string[] }).SUPPORTED_PROTOCOL_VERSIONS ?? ["1.0.0", "0.9.0"];
+/** Offer the library's current PROTOCOL_VERSION first (AHP issue #756:
+ *  SUPPORTED_PROTOCOL_VERSIONS lags at ["1.0.0","0.9.0"], so offering it
+ *  verbatim negotiates 1.0.0 and the host never sends post-1.0 actions).
+ *  Mirrors the mobile client's protocol-version ordering. */
+const VERSIONS = (() => {
+  const t = AhpTypes as { SUPPORTED_PROTOCOL_VERSIONS?: readonly string[]; PROTOCOL_VERSION?: string };
+  const supported = t.SUPPORTED_PROTOCOL_VERSIONS ?? ["1.0.0", "0.9.0"];
+  return t.PROTOCOL_VERSION ? [t.PROTOCOL_VERSION, ...supported.filter((v) => v !== t.PROTOCOL_VERSION)] : [...supported];
+})();
 /** AHP initialize clientId prefix (a UUID or role suffix is appended). */
 const CLIENT_ID_PREFIX = "ahp-devtunnel-cli";
 
