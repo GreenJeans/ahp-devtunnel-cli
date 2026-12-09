@@ -20,6 +20,9 @@ const FORBIDDEN: [string, RegExp][] = [
   ["build-tracking tag", /\bB\d+\b/],
 ];
 
+// Lines that name the sibling client as a deliberate public cross-link.
+const CROSS_LINK = /ahp-android-client|sibling to Hostline/;
+
 function files(): string[] {
   const out = ["README.md", "package.json"];
   for (const dir of ["src", "docs", "test", ".github"]) {
@@ -38,7 +41,13 @@ test("sources, tests and docs are grep-clean for internal strings", () => {
   for (const f of files()) {
     const lines = readFileSync(join(ROOT, f), "utf8").split("\n");
     lines.forEach((line, i) => {
-      for (const [label, re] of FORBIDDEN) if (re.test(line)) hits.push(`${f}:${i + 1} ${label}: ${line.trim()}`);
+      for (const [label, re] of FORBIDDEN) {
+        // The README deliberately cross-links the sibling client by name (a
+        // public repo, linked on purpose); the internal-name ban covers
+        // every other use.
+        if (label === "internal project name" && CROSS_LINK.test(line)) continue;
+        if (re.test(line)) hits.push(`${f}:${i + 1} ${label}: ${line.trim()}`);
+      }
     });
   }
   assert.deepEqual(hits, []);
@@ -61,8 +70,8 @@ test("README Node version agrees with package.json engines", () => {
   assert.match(readme, new RegExp(`engines: >=${floor}`));
 });
 
-test("README documents the deliberate Dev Tunnels GitHub app id reuse", () => {
-  const readme = readFileSync(join(ROOT, "README.md"), "utf8");
+test("docs/details.md documents the deliberate Dev Tunnels GitHub app id reuse", () => {
+  const readme = readFileSync(join(ROOT, "docs/details.md"), "utf8");
   assert.match(readme, /Iv1\.e7b89e013f801f03/);
   assert.match(readme, /reused deliberately/);
 });
