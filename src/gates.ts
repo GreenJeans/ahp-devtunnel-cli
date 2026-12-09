@@ -325,6 +325,13 @@ export function checkPayloadAgainstGate(payload: AnswerPayload, gate: PendingGat
         throw new CanaryError(`gate ${gate.id}: question "${qid}" is ${q.kind}; only choice answers (single-select, multi-select, boolean) are supported`);
       }
     }
+    if (payload.response === "accept") {
+      for (const q of gate.questions) {
+        if (q.required && !(payload.answers && q.id in payload.answers)) {
+          throw new CanaryError(`gate ${gate.id}: required question "${q.id}" is unanswered — an accept must answer every required question`);
+        }
+      }
+    }
   }
 }
 
