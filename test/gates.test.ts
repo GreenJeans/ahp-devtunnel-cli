@@ -292,6 +292,10 @@ test("checkPayloadAgainstGate: kind, options, question ids and answer shapes mus
   no('{"response":"accept","answers":{"q-multi":["x1","x1"]}}', input, /repeats/);
   no('{"response":"accept","answers":{"q-bool":"yes"}}', input, /boolean/);
   no('{"response":"accept","answers":{"q-text":"free text"}}', input, /only choice answers/);
+  no('{"response":"accept","answers":{"q-multi":["x1"]}}', input, /required question "q-single" is unanswered/);
+  no('{"response":"accept"}', input, /required question "q-single" is unanswered/);
+  ok('{"response":"accept","answers":{"q-single":"opt-a"}}', input);
+  ok('{"response":"decline"}', input);
 });
 
 test("buildAnswerAction: binary tool confirmation (never edited input) and input completion", () => {
