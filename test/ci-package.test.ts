@@ -42,8 +42,8 @@ test("tsconfig.build.json: rootDir src -> outDir dist, src only; dist gitignored
   assert.match(read("src/cli.ts"), /^#!\/usr\/bin\/env node\n/);
 });
 
-test("README has the 4-row compatibility table", () => {
-  const readme = read("README.md");
+test("docs/details.md has the 4-row compatibility table", () => {
+  const readme = read("docs/details.md");
   const start = readme.indexOf("## Compatibility");
   assert.ok(start >= 0, "Compatibility section present");
   const lines = readme.slice(start).split("\n");
