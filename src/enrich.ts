@@ -20,8 +20,9 @@
  *  READ tier only: every method used (subscribe / unsubscribe /
  *  fetchTurns / listSessions / initialize) is in the transport allowlist. */
 import { chatReducer, changesetReducer, sessionReducer } from "@microsoft/agent-host-protocol";
-import type { Changeset, ChangesetState, ChatState, SessionState, SessionSummary, StateAction, Turn } from "@microsoft/agent-host-protocol";
-import type { AhpClient, Subscription } from "@microsoft/agent-host-protocol/client";
+import type { Changeset, ChangesetState, ChatState, SessionState, SessionSummary, Turn } from "@microsoft/agent-host-protocol";
+import type { AhpClient } from "@microsoft/agent-host-protocol/client";
+import { subscribeTracker, type ChannelTracker } from "./tracker.js";
 import { fileUriToPath, mapSession, type HostRef, type MappedSession } from "./map-session.js";
 
 export const MAX_TURN_TEXT_CHARS = 60_000;
@@ -395,51 +396,6 @@ export function inputNeededPrompt(state: SessionState): string | null {
 /* ------------------------------------------------------------------ */
 /* Live enrichment (AhpClient subscriptions)                           */
 /* ------------------------------------------------------------------ */
-
-type Reducer<S> = (state: S, action: StateAction) => S;
-
-/** Holds one channel's state: seeded from the subscribe snapshot, then
- *  kept current by pumping subscription action envelopes through the
- *  channel's official reducer. (`AhpStateMirror` cannot be used for
- *  chat channels — it has no `ahp-chat:` routing.) */
-class ChannelTracker<S> {
-  state!: S; // assigned in the constructor before the pump can observe it
-  private pump: Promise<void>;
-  constructor(private client: AhpClient, private uri: string, subscription: Subscription, initial: S, reduce: Reducer<S>) {
-    this.state = initial;
-    this.pump = (async () => {
-      try {
-        for await (const ev of subscription) {
-          if (ev.type === "action") {
-            try { this.state = reduce(this.state, ev.params.action); } catch { /* rejected action: keep prior state */ }
-          }
-        }
-      } catch { /* subscription closed */ }
-    })();
-  }
-  async waitFor(pred: (s: S) => boolean, timeoutMs: number): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (pred(this.state)) return true;
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    return pred(this.state);
-  }
-  async close(): Promise<void> {
-    try { await this.client.unsubscribe(this.uri); } catch { /* best effort */ }
-    await Promise.race([this.pump, new Promise((r) => setTimeout(r, 500))]);
-  }
-}
-
-async function subscribeTracker<S>(client: AhpClient, uri: string, reduce: Reducer<S>): Promise<ChannelTracker<S> | null> {
-  const { result, subscription } = await client.subscribe(uri);
-  const snap = result.snapshot?.state as S | undefined;
-  if (!snap) {
-    try { await client.unsubscribe(uri); } catch { /* best effort */ }
-    return null;
-  }
-  return new ChannelTracker(client, uri, subscription, snap, reduce);
-}
 
 export interface EnrichOutcome { entry: EnrichmentEntry; failed: boolean; }
 
