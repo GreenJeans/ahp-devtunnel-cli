@@ -1,0 +1,110 @@
+/** Intent + outcome log: `.action-log.jsonl` in the state dir, append-only,
+ *  mode 0600 (created 0600; an existing file is tightened to 0600, never
+ *  widened). One JSON object per line.
+ *
+ *  Design: an intent line + outcome line pair per live mutation. The
+ *  intent line is written immediately before the first write frame (or
+ *  create request) leaves the process; the outcome line when the command
+ *  ends. A run killed between the two (SIGKILL, power loss, a crash past
+ *  the signal handlers) still leaves the intent line — a dispatched
+ *  mutation is never missing from the log; an intent with no matching
+ *  outcome (same `attempt`) means the outcome is UNKNOWN. Attempts that
+ *  never dispatch (refusals, pre-dispatch errors) write a single outcome
+ *  line. Every line is one `write` syscall on an O_APPEND descriptor.
+ *
+ *  Fields: ts, command, host (label: `tunnel:<selector>` or normalized
+ *  URL — never a token), session (URI or null), ticket (sha256 hex or
+ *  null), params (parameters no ticket covers — never bodies, file
+ *  contents, or tokens), result ("ok"|"refused"|"error"; null on intent
+ *  lines), certainty ("verified"|"reported"|"UNKNOWN"), phase
+ *  ("intent"|"outcome"), attempt (random id pairing the two lines).
+ *
+ *  A log write failure never fails the command: it is a stderr warning
+ *  (a louder one for refusal lines). */
+import { closeSync, constants, fchmodSync, openSync, writeSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { STATE_FILE_MODE } from "./state-dir.js";
+
+export const ACTION_LOG_FILE = ".action-log.jsonl";
+
+export type ActionResult = "ok" | "refused" | "error";
+export type ActionCertainty = "verified" | "reported" | "UNKNOWN";
+export type ParamValue = string | number | boolean | null;
+
+export interface ActionLogEntry {
+  ts: string;
+  command: string;
+  host: string | null;
+  session: string | null;
+  ticket: string | null;
+  params: Record<string, ParamValue>;
+  result: ActionResult | null;
+  certainty: ActionCertainty;
+  phase: "intent" | "outcome";
+  attempt: string;
+}
+
+/** Append one line. Returns an error message on failure (never throws). */
+export function appendActionLog(dir: string, entry: ActionLogEntry): string | undefined {
+  const line = Buffer.from(JSON.stringify(entry) + "\n", "utf8");
+  let fd: number | undefined;
+  try {
+    // O_NOFOLLOW: never append through a planted symlink (0 where unsupported).
+    fd = openSync(join(dir, ACTION_LOG_FILE), constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), STATE_FILE_MODE);
+    try { fchmodSync(fd, STATE_FILE_MODE); } catch { /* best effort (e.g. Windows) */ }
+    const n = writeSync(fd, line);
+    if (n !== line.length) return `short write (${n} of ${line.length} bytes)`;
+    return undefined;
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  } finally {
+    if (fd !== undefined) try { closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+/** How far a live mutation got. pre = nothing left the process;
+ *  dispatched = the write frame/request was sent, no ack or read-back;
+ *  accepted = the host acknowledged it (request resolved), no read-back;
+ *  verified = the command read the effect back from host state. */
+export type Stage = "pre" | "dispatched" | "accepted" | "verified";
+
+/** One command run's log record. */
+export class ActionAttempt {
+  readonly id = randomUUID();
+  host: string | null = null;
+  session: string | null = null;
+  ticket: string | null = null;
+  params: Record<string, ParamValue> = {};
+  stage: Stage = "pre";
+  private finished = false;
+  constructor(readonly command: string, private readonly dir: () => string, private readonly warn: (s: string) => void = (s) => console.error(s)) {}
+
+  private entry(phase: "intent" | "outcome", result: ActionResult | null, certainty: ActionCertainty): ActionLogEntry {
+    return { ts: new Date().toISOString(), command: this.command, host: this.host, session: this.session, ticket: this.ticket, params: { ...this.params }, result, certainty, phase, attempt: this.id };
+  }
+  private write(e: ActionLogEntry): void {
+    let dir: string; let err: string | undefined;
+    try { dir = this.dir(); err = appendActionLog(dir, e); } catch (x) { err = x instanceof Error ? x.message : String(x); }
+    if (err === undefined) return;
+    if (e.result === "refused") this.warn(`WARNING: ACTION LOG WRITE FAILED for a REFUSAL of ${e.command} (${err}) — the refusal stands, but it is NOT recorded in ${ACTION_LOG_FILE}`);
+    else this.warn(`warning: action log write failed (${err}); the ${e.command} ${e.phase} is not recorded in ${ACTION_LOG_FILE}`);
+  }
+  /** Call immediately before the first write frame / create request. */
+  intent(): void {
+    if (this.stage !== "pre") return;
+    this.write(this.entry("intent", null, "UNKNOWN"));
+    this.stage = "dispatched";
+  }
+  accepted(): void { if (this.stage === "dispatched") this.stage = "accepted"; }
+  verified(): void { if (this.stage !== "pre") this.stage = "verified"; }
+  /** Write the outcome line (once). Before dispatch nothing reached the
+   *  host, so the outcome is certain by construction ("verified"); after
+   *  dispatch, certainty follows the stage reached. */
+  finish(result: ActionResult): void {
+    if (this.finished) return;
+    this.finished = true;
+    const certainty: ActionCertainty = this.stage === "pre" || this.stage === "verified" ? "verified" : this.stage === "accepted" ? "reported" : "UNKNOWN";
+    this.write(this.entry("outcome", result, certainty));
+  }
+}
