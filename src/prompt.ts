@@ -10,8 +10,9 @@
  *  timeout means outcome unknown, reported as such. */
 import { createHash, randomUUID } from "node:crypto";
 import { chatReducer, sessionReducer } from "@microsoft/agent-host-protocol";
-import type { ChatState, SessionState, StateAction } from "@microsoft/agent-host-protocol";
-import type { AhpClient, Subscription } from "@microsoft/agent-host-protocol/client";
+import type { ChatState, SessionState } from "@microsoft/agent-host-protocol";
+import type { AhpClient } from "@microsoft/agent-host-protocol/client";
+import { subscribeTracker, type ChannelTracker } from "./tracker.js";
 
 export function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
@@ -154,45 +155,7 @@ export function resolveChatUri(state: SessionState): string | undefined {
   return state.defaultChat ?? state.chats?.[0]?.resource;
 }
 
-type Reducer<S> = (state: S, action: StateAction) => S;
-class ChannelTracker<S> {
-  state!: S;
-  private pump: Promise<void>;
-  constructor(private client: AhpClient, private uri: string, subscription: Subscription, initial: S, reduce: Reducer<S>) {
-    this.state = initial;
-    this.pump = (async () => {
-      try {
-        for await (const ev of subscription) {
-          if (ev.type === "action") {
-            try { this.state = reduce(this.state, ev.params.action); } catch { /* keep prior state */ }
-          }
-        }
-      } catch { /* subscription closed */ }
-    })();
-  }
-  async waitFor(pred: (s: S) => boolean, timeoutMs: number): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (pred(this.state)) return true;
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    return pred(this.state);
-  }
-  async close(): Promise<void> {
-    try { await this.client.unsubscribe(this.uri); } catch { /* best effort */ }
-    await Promise.race([this.pump, new Promise((r) => setTimeout(r, 500))]);
-  }
-}
-
-export async function subscribeTracker<S>(client: AhpClient, uri: string, reduce: Reducer<S>): Promise<ChannelTracker<S> | null> {
-  const { result, subscription } = await client.subscribe(uri);
-  const snap = result.snapshot?.state as S | undefined;
-  if (!snap) {
-    try { await client.unsubscribe(uri); } catch { /* best effort */ }
-    return null;
-  }
-  return new ChannelTracker(client, uri, subscription, snap, reduce);
-}
+export { subscribeTracker, ChannelTracker } from "./tracker.js";
 
 export interface PromptPlan {
   sessionUri: string;

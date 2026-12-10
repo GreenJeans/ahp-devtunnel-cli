@@ -43,7 +43,14 @@ const sessionState = (uri: string): Record<string, unknown> => {
   return {
     resource: uri, provider: s.provider, title: s.title, status: s.status, lifecycle: "ready", activeClients: [],
     chats: [{ resource: uri === S1 ? C1 : C2 }], defaultChat: uri === S1 ? C1 : C2,
-    customizations: [{ type: "agent", name: "builder", id: "builder", uri: "file:///agents/builder.md", description: "Builds things" }],
+    customizations: [
+      { type: "agent", name: "builder", id: "builder", uri: "file:///agents/builder.md", description: "Builds things" },
+      // Context visibility: only id/name/type/enabled/status may survive the projection.
+      { type: "plugin", id: "plug-1", name: "Toolkit", uri: "file:///home/someone/.plugins/toolkit", _meta: { secret: "x" }, enablement: [{ kind: "workspace", uri: "file:///work/a", enabled: true }], load: { kind: "loaded" },
+        children: [{ type: "skill", id: "sk-child", name: "Lint", uri: "file:///home/someone/.plugins/toolkit/lint", enabled: false }] },
+      { type: "mcpServer", id: "mcp-1", name: "Docs", uri: "https://mcp.example.test/sse?token=abc", channel: "mcp://docs", _meta: { headers: { Authorization: "Bearer zzz" } },
+        state: { kind: "authRequired", reason: "required", resource: { resource: "https://mcp.example.test" }, oauthClient: { clientId: "cid", clientSecret: "shh" } } },
+    ],
   };
 };
 const chatState = (uri: string): Record<string, unknown> => ({
@@ -51,7 +58,8 @@ const chatState = (uri: string): Record<string, unknown> => ({
   turns: uri === C1
     ? [
       { id: "t1", message: { text: "first question" }, responseParts: [{ kind: "markdown", content: `first answer, spawned ${S2}` }] },
-      { id: "t2", message: { text: "second question" }, responseParts: [{ kind: "markdown", content: "second answer" }] },
+      { id: "t2", message: { text: "second question" }, responseParts: [{ kind: "markdown", content: "second answer" }],
+        usage: { inputTokens: 1200, outputTokens: 340, cacheReadTokens: 800, model: "m-strong", _meta: { credits: 3 } } },
     ]
     : [{ id: "t3", message: { text: "child" }, responseParts: [{ kind: "markdown", content: "opened PR #42" }] }],
 });
@@ -209,12 +217,22 @@ test("health --json matches the human table", async () => {
   assert.equal(r.err, human.out);
 });
 
+const CONTEXT_VIEW = {
+  customizations: [
+    { id: "builder", name: "builder", type: "agent" },
+    { id: "plug-1", name: "Toolkit", type: "plugin", enabled: true, status: "loaded" },
+    { id: "sk-child", name: "Lint", type: "skill", enabled: false },
+  ],
+  mcpServers: [{ id: "mcp-1", name: "Docs", type: "mcpServer", status: "authRequired" }],
+};
 test("read --json: turns as JSON, same facts as the rendered text", async () => {
   const human = await run(["read", ...T, "--session", S1]);
   assert.match(human.out, /^session: ahp-session:\/1111.*\ntitle: Fake One\nchat: ahp-chat:\/c1\nturns: 2 of 2/);
   const r = await run(["read", ...T, "--session", S1, "--turns", "1", "--json"]);
   const v = one(r);
-  assert.deepEqual(v, { session: S1, title: TITLE, chat: C1, totalTurns: 2, renderedTurns: 1, turns: [{ userText: "second question", agentText: "second answer", openInputText: null }] });
+  // Additive fields: per-turn usage (no unitless credits), allowlisted customization/MCP view.
+  assert.deepEqual(v, { session: S1, title: TITLE, chat: C1, totalTurns: 2, renderedTurns: 1, ...CONTEXT_VIEW, turns: [{ userText: "second question", agentText: "second answer", openInputText: null, usage: { inputTokens: 1200, outputTokens: 340, cacheReadTokens: 800, model: "m-strong" } }] });
+  for (const leak of ["file:///", "token=abc", "Bearer", "clientSecret", "shh", "mcp://", "_meta", "credits"]) assert.ok(!r.out.includes(leak), `read --json leaks ${leak}`);
   assert.ok(r.err.length > 0);
 });
 
@@ -222,7 +240,7 @@ test("read --out --json: wrote-line on stderr, summary on stdout, file written",
   const outFile = join(mkdtempSync(join(tmpdir(), "ahp-cli-json-read-")), "read.txt");
   const r = await run(["read", ...T, "--session", S1, "--out", outFile, "--json"]);
   const v = one(r);
-  assert.deepEqual(v, { session: S1, title: TITLE, chat: C1, totalTurns: 2, renderedTurns: 2, out: outFile });
+  assert.deepEqual(v, { session: S1, title: TITLE, chat: C1, totalTurns: 2, renderedTurns: 2, ...CONTEXT_VIEW, out: outFile });
   assert.match(r.err, /read\.txt: 2 turns total, 2 rendered/);
   assert.match(readFileSync(outFile, "utf8"), /=== turn 2 ===/);
 });
@@ -236,6 +254,10 @@ test("enrich --out --json: wrote-lines on stderr, one summary on stdout", async 
   assert.equal(v.hosts[0].host, "fake-box"); assert.equal(v.hosts[0].online, true);
   assert.match(r.err, /enrichment\.json: \d+ sessions total/);
   assert.ok(existsSync(outFile));
+  // Additive entry fields: usage summary + allowlisted customization/MCP view.
+  const entry = (JSON.parse(readFileSync(outFile, "utf8")) as Record<string, { usage: unknown; customizations: unknown; mcpServers: unknown }>)[`${TUNNEL}::${S1}`];
+  assert.deepEqual(entry.usage, { lastTurn: { inputTokens: 1200, outputTokens: 340, cacheReadTokens: 800, model: "m-strong" }, turnsWithUsage: 1, inputTokens: 1200, outputTokens: 340, cacheReadTokens: 800 });
+  assert.deepEqual({ customizations: entry.customizations, mcpServers: entry.mcpServers }, CONTEXT_VIEW);
 });
 
 test("models --json", async () => {

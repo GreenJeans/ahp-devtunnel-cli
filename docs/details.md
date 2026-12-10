@@ -89,6 +89,10 @@ enrich [--tunnel <name|id>]                  # per-session digests -> JSON file
 read --tunnel <id> --session <uri> [--turns <n>] [--out <path>]
 fanout --tunnel <id> --anchor <uri> [--json] # anchor -> spawned children -> PR refs
 wait --tunnel <id> --session <uri> [--until idle|input-needed|gate|any] [--timeout <secs>]
+watch --tunnel <id> --session <uri> [--until idle|input-needed|gate|any] [--timeout <secs> | --follow] [--max-events <n>] [--include-deltas] [--jsonl]
+                                             # stream the session's host actions (see "Watching a session")
+term --tunnel <id> --terminal <ahp-terminal:/…|agenthost-terminal:/…> [--lines <n>] [--max-bytes <n>] [--raw] [--json]
+                                             # bounded terminal snapshot: ANSI stripped, secrets scrubbed
 gates --tunnel <id> --session <uri> [--json]   # open input requests / tool confirmations on the active turn
 models --tunnel <id>                         # model ids + config schemas
 agents --tunnel <id> [--session <uri>] [--json]  # custom agents on the host
@@ -172,7 +176,7 @@ command's usage line. Nothing is silently dropped or defaulted.
 ## JSON output (`--json`)
 
 `hosts`, `health`, `probe`, `sync`, `enrich`, `read`, `fanout`, `models`,
-`agents`, `wait`, `gates`, `prompt`, `send`, `archive`, `spawn`,
+`agents`, `wait`, `gates`, `term`, `prompt`, `send`, `archive`, `spawn`,
 `spawn-send`, and `answer` accept `--json`. The contract:
 
 - **stdout is exactly one JSON value** (always an object), parseable by
@@ -188,6 +192,11 @@ command's usage line. Nothing is silently dropped or defaulted.
   includes early errors (flag validation, the kill-switch) and passing
   `--json` to a command that doesn't support it. `--help`/`--version`
   with `--json` print `{ "usage" }` / `{ "version" }`.
+- **The one exception is `watch`**, which streams: it takes its own
+  `--jsonl` flag and never `--json` (`watch --json` is a `usage` error).
+  With `--jsonl`, stdout is one compact JSON object per line, each with a
+  `type` — see "Watching a session". Every other command keeps the
+  one-value contract above.
 
 Error codes (fixed set):
 
@@ -200,7 +209,7 @@ Error codes (fixed set):
 | `sha-mismatch` | ticket / confirm / attachment hash does not match |
 | `title-mismatch` | `--expect-title` canary failed |
 | `host-error` | Dev Tunnels / auth / host failure, tunnel offline or unknown, any other canary abort (busy chat, unknown agent, already archived, no snapshot, gate not open or changed, answer does not fit the gate) |
-| `timeout` | verify timeout (outcome UNKNOWN — never retry), stop-and-send cancel did not clear, `wait` timeout (exit 2, including `--until gate`), `spawn-send` settle timeout (exit 2), gateway timeout |
+| `timeout` | verify timeout (outcome UNKNOWN — never retry), stop-and-send cancel did not clear, `wait` timeout (exit 2, including `--until gate`), `watch --until` timeout (exit 2), `spawn-send` settle timeout (exit 2), gateway timeout |
 
 Schemas (`?` = present only when applicable; `T|null` = may be null):
 
@@ -210,13 +219,14 @@ Schemas (`?` = present only when applicable; `T|null` = may be null):
 | `health` | `{ hosts: [{ host, tunnelId, protocolVersion: number, state: "online"\|"offline"\|"probe-failed", ahpProtocolVersion?: string\|null, sessionCount?: number, breakdown?: Breakdown, error?: string }], rigs: [{ url, ok: boolean, protocolVersion?: string\|null, agents?: number\|null, error?: string }], rigsConfigured: boolean }` |
 | `probe` | `{ host: string, tunnelId: string, protocolVersion: string\|null, sessionCount: number, breakdown: Breakdown, archived: number }` |
 | `sync --dry-run` | probe fields + `{ dryRun: true, sessions: [{ externalKey: string, isArchived: boolean, sessionRecord: object }] }` (`sessions` = the array human mode prints) |
-| `enrich` | `{ targeted?: { sessionsFile: string, sessions: number }, hosts: [{ host, tunnelId, online: boolean, enriched?, openQuestions?, withPrLinks?, withUnaddressed?, failed?: number }], out: string, total: number }` — the digests themselves still go to the `--out` file |
-| `read` | `{ session: string, title: string\|null, chat: string\|null, totalTurns: number, renderedTurns: number, turns: [{ userText: string, agentText: string, openInputText: string\|null }] }`; with `--out`, `turns` is replaced by `out: string` (the file gets the rendered text) |
+| `enrich` | `{ targeted?: { sessionsFile: string, sessions: number }, hosts: [{ host, tunnelId, online: boolean, enriched?, openQuestions?, withPrLinks?, withUnaddressed?, failed?: number }], out: string, total: number }` — the digests themselves still go to the `--out` file; each digest entry also carries `usage: { lastTurn: Usage\|null, turnsWithUsage, inputTokens, outputTokens, cacheReadTokens: number }`, `customizations: Context[]` and `mcpServers: Context[]` |
+| `read` | `{ session: string, title: string\|null, chat: string\|null, totalTurns: number, renderedTurns: number, customizations: Context[], mcpServers: Context[], turns: [{ userText: string, agentText: string, openInputText: string\|null, usage?: Usage }] }`; with `--out`, `turns` is replaced by `out: string` (the file gets the rendered text) |
 | `fanout` | `{ anchor: { uri, title, status }, children: [{ uri, title, status: string, archived: boolean, initiator: string\|null, branch: string\|null, prs: [{ ref: string, statedState: string\|null }], reachable: boolean }] }` (unchanged from before) |
 | `models` | `{ host, tunnelId, agents: [{ provider: string, displayName: string, models: [{ id: string, name: string, configSchema?: object }] }] }` |
 | `agents` | `{ host, tunnelId, session: string, agents: [{ id, name, uri: string, description?: string, model?: string, enabled: boolean }] }` (unchanged from before) |
 | `wait` | `{ session, until: "idle"\|"input-needed"\|"gate"\|"any", reached: boolean, status: string, title: string, waitedMs: number }`; `--until gate` adds `chat: string\|null, gates: Gate[]`; on timeout the same fields ride on a `timeout` error (exit 2) |
 | `gates` | `{ host, tunnelId, session, title: string\|null, chat: string\|null, activeTurn: string\|null, gates: Gate[] }` — `Gate` is described in [docs/gates.md](docs/gates.md) |
+| `term` | `{ host, tunnelId, terminal: string, title: string\|null, cwd: string\|null, lifecycle: { status: string, exitCode?: number }\|null, isPty?: boolean, supportsCommandDetection?: boolean, truncated: boolean, lines: number, bytes: number, parts: [{ type: "unclassified", text } \| { type: "command", commandId?, commandLine: string, cwd?: string, output: string, isComplete?: boolean, exitCode?: number, durationMs?: number }] }` |
 | `prompt` / `send` | `{ dryRun: boolean, host, tunnelId, session, chat: string, textSha256: string, chars: number, mode: "immediate"\|"queue"\|"steer"\|"stop-and-send", pendingId?: string, cancelsTurn?: string, model: { id: string, effort?: string }\|null, agent?: { name, uri, modelPin? }, attachSha256?: string, attachChars?: number }` + dry-run: `envelope: { channel, mode, pendingId?, cancelsTurn?, preAction?, action }` (the exact object human mode prints) · live: `dispatched: { mode, sent: boolean, turnId?\|pendingId?: string, clientSeq?: number, verified?: boolean, cancelledTurnId?: string, cancelCleared?: boolean }` · `send` live: `gatesOff: true` |
 | `archive` | `{ dryRun: boolean, host, tunnelId, session, title: string, direction: "archive"\|"unarchive", ticketSha256: string }` + dry-run: `envelope: { channel, action }` · live: `dispatched: { direction, clientSeq: number, verified: boolean }` |
 | `spawn` | `{ dryRun: boolean, host, tunnelId, create: { channel, provider?, workingDirectories?, config?: object }, specSha256: string }` + live: `created: { session: string, provider: string\|null, status: number\|null }, gatesOff: true` |
@@ -224,6 +234,13 @@ Schemas (`?` = present only when applicable; `T|null` = may be null):
 | `answer` | `{ dryRun: boolean, hostScope: string, session, gate: string, gateKind: "input"\|"tool-confirmation", answerSha256: string, ticketSha256: string }` + dry-run: `envelope: { channel: null, action }` (no host contacted; channel and tool `turnId` are resolved live) · live: `host, tunnelId, chat: string, turnId: string, dispatched: { type, clientSeq: number, verified: boolean, resolution: string\|null }, gatesOff: true` |
 
 `Breakdown` = `{ idle, in_progress, input_needed, error, unknown: number }`.
+`Usage` = `{ inputTokens?, outputTokens?, cacheReadTokens?: number, model?: string, cost?: { amount: number, currency: string } }` —
+present only when the host reported usage; `cost` appears only when the
+host's usage metadata names a three-letter currency code (unitless credit
+counts are never reported). `Context` = `{ id, name, type: string,
+enabled?: boolean, status?: string }` — names and status only (`status`
+is the MCP server's `state.kind` or a container's load state); URIs,
+channels, metadata, auth details and error messages are never included.
 Field names match the human output's keys (`textSha256`, `ticketSha256`,
 `specSha256`, `mode`, `pendingId`, `cancelsTurn`). `--json` changes only
 the output format: tickets, flag + allowlist gates and gates-off-after-
@@ -340,6 +357,50 @@ outcome unknown — never blind-retry.
 `spawn-send` is unchanged: a freshly created session has no turn in
 flight, so it always sends `immediate`.
 
+## Watching a session
+
+`watch` subscribes to one session (and its chat) and forwards every host
+action as it arrives. READ tier: subscribe/unsubscribe only.
+
+```sh
+ahp-devtunnel-cli watch --tunnel <id> --session <uri> --jsonl --until gate
+```
+
+With `--jsonl`, stdout is one compact JSON object per line:
+
+| `type` | when | fields |
+|---|---|---|
+| `snapshot` | first line | `session, title, status, chat, activeTurn, turns: number, gates: Gate[], usage?: Usage, customizations, mcpServers` |
+| `action` | each host action | `action` (the protocol type, e.g. `chat/turnStarted`), `channel`, `serverSeq?`, the ids present (`turnId`, `partId`, `toolCallId`, `requestId`, `questionId`, `queuedMessageId`, `commandId`), `usage?` (on `chat/usage`), `rejected?`, plus the reduced `status`, `activeTurn` and open `gates: [{ kind, id }]` |
+| `end` | clean finish (exit 0) | `reason: "until"\|"timeout"\|"max-events"\|"signal"`, `events: number`, `until?` |
+| `error` | failure (nonzero exit) | `error` (fixed code), `message` — also used for failures before the stream starts |
+
+- `chat/delta`, `chat/reasoning` and `chat/toolCallDelta` arrive in bulk
+  and are not emitted by default (they are still applied to the state);
+  `--include-deltas` emits them.
+- Bounds: `--until` takes `wait`'s targets; `--timeout <secs>` (default
+  600) ends cleanly without `--until` and is a `timeout` error (exit 2)
+  with it; `--max-events <n>` (default 1000) counts emitted `action` lines.
+  `--follow` removes the timeout and the default cap — the only way to run
+  unbounded (an explicit `--max-events` still applies).
+- One connection, no reconnect: a dropped socket or a rejected action
+  ends the stream with a `host-error` line; restart `watch` to resume.
+- SIGINT/SIGTERM end with `{"type":"end","reason":"signal"}`. If the
+  reader closes the pipe, `watch` exits quietly.
+- Without `--jsonl` the same events print as one human line each.
+
+## Reading a terminal
+
+`term --terminal <uri>` subscribes to a terminal channel, takes its
+snapshot and unsubscribes (no stream). Both `ahp-terminal:/…` and
+`agenthost-terminal:/…` URIs are accepted. The text goes through, in
+order: ANSI stripping, secret scrubbing (`Bearer` tokens, `sk-…` keys,
+GitHub tokens, and secret-looking `key=value` / `KEY: value` pairs —
+values are redacted, lines are kept), then bounding to the last
+`--lines` lines (default 200) within `--max-bytes` (default 65536), with
+`truncated` reported. `--raw` skips only the ANSI step. `--json` keeps the
+terminal's structured parts (command line, cwd, exit code, output).
+
 ## Enrichment digests
 
 `enrich` subscribes to each unarchived session's chat + changeset
@@ -393,7 +454,10 @@ frames through the real client). `test/json-output.test.ts` runs every
 `--json` command through `main()` against a fake host (stubbed Dev
 Tunnels REST + local AHP server) and asserts stdout is exactly one JSON
 value, human text is on stderr, and error paths return `{error, message}`
-with a nonzero exit.
+with a nonzero exit. `test/watch.test.ts` scripts host actions on a fake host and asserts the
+`watch --jsonl` line sequence (snapshot, delta filtering, bounds, socket
+drop, early errors, signals); `test/term.test.ts` covers the terminal
+pipeline order and the secret scrubber.
 
 ## Notes
 

@@ -1,0 +1,5 @@
+# Synthetic fixtures in the terminal-scrubber tests: a literally-FAKE sk-
+# key and a placeholder Bearer token, present so the tests can assert the
+# scrubber redacts them. Not credentials.
+17babe3c6ebd82893bb58cad455eab39d999bd42:test/term.test.ts:curl-auth-header:28
+17babe3c6ebd82893bb58cad455eab39d999bd42:test/term.test.ts:generic-api-key:19

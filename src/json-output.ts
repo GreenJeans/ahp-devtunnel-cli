@@ -11,6 +11,12 @@
  *    CLI); with `--json` the same human lines go to stderr and stdout carries
  *    only the one JSON value.
  *
+ *  `watch` is the one streaming command and the documented exception: it
+ *  takes `--jsonl`, never `--json`. `emitJsonLine(obj)` writes one compact
+ *  JSON object per line (each with a `type`), and with `--jsonl` the error
+ *  form is a final `{"type":"error","error":<code>,"message":…}` line —
+ *  including failures before the stream starts.
+ *
  *  Commands signal a controlled failure by throwing `CliError(code, message)`;
  *  main() renders it via `reportError` (human: the message on stderr; json:
  *  failJson). Uncontrolled throws are classified by `classifyError`. */
@@ -59,8 +65,10 @@ export class CliError extends Error {
 }
 
 let emitted = false;
-/** Reset the one-value guard (main() calls this at the start of each run). */
-export function resetJsonWriter(): void { emitted = false; }
+let jsonlClosed = false;
+/** Reset the one-value guard and the line stream (main() calls this at the
+ *  start of each run). */
+export function resetJsonWriter(): void { emitted = false; jsonlClosed = false; }
 /** True once a JSON value has been written this run. */
 export function jsonEmitted(): boolean { return emitted; }
 
@@ -71,6 +79,19 @@ export function emitJson(value: unknown): void {
   emitted = true;
   console.log(JSON.stringify(value, null, 2));
 }
+
+/** THE stdout JSON-lines writer (`--jsonl`): one compact object per line,
+ *  written (and so flushed) per line; every line carries a string `type`.
+ *  After an `end` or `error` line, or once stdout is gone, further lines
+ *  are dropped — the stream never gets a second terminal line. */
+export function emitJsonLine(value: { type: string } & Record<string, unknown>): void {
+  if (jsonlClosed) return;
+  if (value === null || typeof value !== "object" || typeof value.type !== "string") throw new Error("internal: --jsonl lines must be objects with a string type");
+  console.log(JSON.stringify(value));
+  if (value.type === "end" || value.type === "error") jsonlClosed = true;
+}
+/** Stop writing lines (downstream closed stdout). */
+export function closeJsonLines(): void { jsonlClosed = true; }
 
 /** THE stdout JSON error writer: `{error, message, ...extra}`, nonzero exit. */
 export function failJson(code: ErrorCode, message: string, extra: Record<string, unknown> = {}, exitCode = 1): void {
@@ -96,9 +117,12 @@ export function classifyError(e: unknown): Classified {
 
 /** Per-run output sink. */
 export class Output {
-  constructor(readonly json: boolean) {}
-  /** Human result line: stdout without --json, stderr with --json. */
-  line(s: string): void { if (this.json) console.error(s); else console.log(s); }
+  /** `jsonl`: the run streams JSON lines (`watch --jsonl`); human lines go
+   *  to stderr and errors become a `{"type":"error"}` line. `--json` wins
+   *  when both are given (watch then fails flag validation as one value). */
+  constructor(readonly json: boolean, readonly jsonl = false) {}
+  /** Human result line: stdout in human mode, stderr with --json/--jsonl. */
+  line(s: string): void { if (this.json || this.jsonl) console.error(s); else console.log(s); }
   /** Human-only diagnostic: always stderr. */
   err(s: string): void { console.error(s); }
   /** Emit the command's JSON result (no-op without --json). */
@@ -113,6 +137,10 @@ export function reportError(out: Output, e: unknown): void {
   if (out.json) {
     console.error(c.stderrOnly ? `${c.message}\n${c.stderrOnly}` : c.message);
     failJson(c.code, c.jsonMessage ?? c.message, c.extra, c.exitCode);
+  } else if (out.jsonl) {
+    console.error(c.stderrOnly ? `${c.message}\n${c.stderrOnly}` : c.message);
+    process.exitCode = c.exitCode;
+    emitJsonLine({ ...(c.extra ?? {}), type: "error", error: c.code, message: c.jsonMessage ?? c.message });
   } else {
     if (!c.quietHuman) console.error(c.stderrOnly ? `${c.message}\n${c.stderrOnly}` : c.message);
     process.exitCode = c.exitCode;

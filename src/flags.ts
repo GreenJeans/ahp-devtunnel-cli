@@ -38,6 +38,11 @@ export const COMMANDS: Record<string, CommandFlags> = {
   models: { values: [...HOST], bools: ["--json"], usage: `ahp-devtunnel-cli models ${TGT} [--json]` },
   agents: { values: [...HOST, "--session"], bools: ["--json"], usage: `ahp-devtunnel-cli agents ${TGT} [--session <uri>] [--json]` },
   wait: { values: [...HOST, "--session", "--until", "--timeout"], bools: ["--json"], usage: `ahp-devtunnel-cli wait ${TGT} --session <ahp-session:/…> [--until idle|input-needed|gate|any] [--timeout <secs>] [--json]` },
+  watch: {
+    values: [...HOST, "--session", "--until", "--timeout", "--max-events"], bools: ["--jsonl", "--include-deltas", "--follow"],
+    usage: `ahp-devtunnel-cli watch ${TGT} --session <ahp-session:/…> [--until idle|input-needed|gate|any] [--timeout <secs> | --follow] [--max-events <n>] [--include-deltas] [--jsonl]`,
+  },
+  term: { values: [...HOST, "--terminal", "--lines", "--max-bytes"], bools: ["--raw", "--json"], usage: `ahp-devtunnel-cli term ${TGT} --terminal <ahp-terminal:/…|agenthost-terminal:/…> [--lines <n>] [--max-bytes <n>] [--raw] [--json]` },
   gates: { values: [...HOST, "--session"], bools: ["--json"], usage: `ahp-devtunnel-cli gates ${TGT} --session <ahp-session:/…> [--json]` },
   answer: {
     values: [...HOST, "--session", "--gate", "--answer-file", "--ticket-sha256"], bools: ["--dry-run", "--json"],

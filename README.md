@@ -21,6 +21,8 @@ a sibling to Hostline, not a part of it: same protocol, different job.
 - Lists your agent-host tunnels and the sessions on them, with health and status in one table.
 - Reads sessions: turns, open questions, changed files, and per-session digests, printed as text or one JSON value.
 - Waits on a session until it goes idle, needs input, or hits a gate.
+- Watches a session live: `watch` streams its host actions as JSON lines (`--jsonl`), bounded by a target, a timeout or an event cap.
+- Reads a terminal: `term` prints a bounded snapshot with ANSI escapes stripped and secrets scrubbed.
 - Sends prompts, archives sessions, spawns new ones, and answers gates, each behind a sha256 ticket over the exact text.
 - Connects through VS Code Dev Tunnels, or direct to a host URL with the same tiers and gates.
 
