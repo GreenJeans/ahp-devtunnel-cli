@@ -24,6 +24,7 @@ import type { Changeset, ChangesetState, ChatState, SessionState, SessionSummary
 import type { AhpClient } from "@microsoft/agent-host-protocol/client";
 import { subscribeTracker, type ChannelTracker } from "./tracker.js";
 import { fileUriToPath, mapSession, type HostRef, type MappedSession } from "./map-session.js";
+import { projectSessionContext, projectUsage, type ContextEntry, type TurnUsage } from "./projections.js";
 
 export const MAX_TURN_TEXT_CHARS = 60_000;
 const MAX_EXCERPT_CHARS = 240;
@@ -52,9 +53,20 @@ export interface EnrichmentSignals {
   uncommittedFiles: UncommittedSummary;
 }
 export interface SessionContext { uncommitted: string; prs: string; open_items: string; }
+export interface UsageSummary {
+  /** Usage of the newest retained turn that carries usage, or null. */
+  lastTurn: TurnUsage | null;
+  /** Sums over the retained turns that carry usage. */
+  turnsWithUsage: number; inputTokens: number; outputTokens: number; cacheReadTokens: number;
+}
 export interface EnrichmentEntry {
   host: string; title: string; digestLine: string; notesBlock: string;
   context: SessionContext; signals: EnrichmentSignals;
+  /** Token usage over the retained turns (additive). */
+  usage: UsageSummary;
+  /** Allowlisted customization / MCP-server view (additive; names + status only). */
+  customizations: ContextEntry[];
+  mcpServers: ContextEntry[];
 }
 
 /* ------------------------------------------------------------------ */
@@ -82,7 +94,7 @@ export function splitSentences(text: string): string[] {
 /* Turn text extraction                                                */
 /* ------------------------------------------------------------------ */
 
-export interface TurnText { userText: string; agentText: string; openInputText: string | null; }
+export interface TurnText { userText: string; agentText: string; openInputText: string | null; usage?: TurnUsage; }
 interface PartLike { kind: string; content?: unknown; request?: unknown; response?: unknown; }
 
 /** Prompt text of an elicitation request: its message, else first question. */
@@ -111,7 +123,8 @@ export function turnText(turn: Turn): TurnText {
       openInputText = inputRequestText(p.request) ?? "The agent is waiting on an input request.";
     }
   }
-  return { userText: turn.message?.text ?? "", agentText: md.join("\n"), openInputText };
+  const usage = projectUsage(turn.usage);
+  return { userText: turn.message?.text ?? "", agentText: md.join("\n"), openInputText, ...(usage ? { usage } : {}) };
 }
 
 /** Newest-first walk under a total character budget. A single oversized
@@ -359,13 +372,28 @@ export function buildContext(signals: EnrichmentSignals, prRefs: readonly PrRef[
   return { uncommitted, prs, open_items: truncate(openLines.join("\n"), MAX_CONTEXT_CHARS) };
 }
 
-export function buildEnrichment(mapped: MappedSession, signals: EnrichmentSignals, prRefs: readonly PrRef[], lastAgentMessage: string): EnrichmentEntry {
+/** Usage totals over turn texts (newest turn with usage = lastTurn). */
+export function summarizeUsage(turnTexts: readonly TurnText[]): UsageSummary {
+  const sum: UsageSummary = { lastTurn: null, turnsWithUsage: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
+  for (const t of turnTexts) {
+    if (!t.usage) continue;
+    sum.lastTurn = t.usage; sum.turnsWithUsage++;
+    sum.inputTokens += t.usage.inputTokens ?? 0; sum.outputTokens += t.usage.outputTokens ?? 0; sum.cacheReadTokens += t.usage.cacheReadTokens ?? 0;
+  }
+  return sum;
+}
+
+export function buildEnrichment(mapped: MappedSession, signals: EnrichmentSignals, prRefs: readonly PrRef[], lastAgentMessage: string, extra: { turnTexts?: readonly TurnText[]; sessionState?: unknown } = {}): EnrichmentEntry {
+  const ctx = projectSessionContext(extra.sessionState);
   return {
     host: mapped.host, title: mapped.title,
     digestLine: buildDigestLine({ lastActivityAt: mapped.lastActivityAt, signals }),
     notesBlock: buildNotesBlock({ lastAgentMessage, signals }),
     context: buildContext(signals, prRefs),
     signals,
+    usage: summarizeUsage(extra.turnTexts ?? []),
+    customizations: ctx.customizations,
+    mcpServers: ctx.mcpServers,
   };
 }
 
@@ -446,7 +474,7 @@ export async function enrichSession(client: AhpClient, host: HostRef, summary: S
       sessionInputText,
     });
     const lastAgentMessage = [...turnTexts].reverse().find((t) => t.agentText.trim())?.agentText ?? "";
-    return { entry: buildEnrichment(mapped, signals, prRefs, lastAgentMessage), failed: false };
+    return { entry: buildEnrichment(mapped, signals, prRefs, lastAgentMessage, { turnTexts, sessionState }), failed: false };
   } catch {
     return { entry: fallbackEnrichment(mapped, summary), failed: true };
   } finally {

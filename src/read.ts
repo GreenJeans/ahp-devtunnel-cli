@@ -8,12 +8,17 @@ import type { AhpClient } from "@microsoft/agent-host-protocol/client";
 import { subscribeTracker, type ChannelTracker } from "./tracker.js";
 import { collectTurnTexts, type TurnText } from "./enrich.js";
 import { collectPendingGates, type PendingGate } from "./gates.js";
+import { projectSessionContext, type ContextEntry } from "./projections.js";
 
 export interface SessionRead {
   sessionUri: string;
   title: string | null;
   chatUri: string | null;
+  /** Each turn carries `usage` when the host reported it. */
   turns: TurnText[];
+  /** Allowlisted customization / MCP-server view (names + status only). */
+  customizations: ContextEntry[];
+  mcpServers: ContextEntry[];
 }
 
 /** Fetch all retained turns for one session (fetchTurns pagination until
@@ -41,7 +46,8 @@ export async function fetchSessionTurns(client: AhpClient, sessionUri: string): 
         turns = collectTurnTexts(chatTracker.state.turns ?? [], Number.MAX_SAFE_INTEGER);
       }
     }
-    return { sessionUri, title: sessionState.title ?? null, chatUri, turns };
+    const ctx = projectSessionContext(sessionTracker.state);
+    return { sessionUri, title: sessionState.title ?? null, chatUri, turns, customizations: ctx.customizations, mcpServers: ctx.mcpServers };
   } finally {
     await chatTracker?.close().catch(() => {});
     await sessionTracker.close().catch(() => {});

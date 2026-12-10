@@ -29,7 +29,9 @@ import { formatProbeLine } from "./probe.js";
 import WebSocket from "ws";
 import { COMMANDS, FlagError, validateFlags } from "./flags.js";
 import { resolveStateDir, stateDir, statePath } from "./state-dir.js";
-import { classifyError, CliError, Output, reportError, resetJsonWriter } from "./json-output.js";
+import { classifyError, CliError, closeJsonLines, emitJsonLine, Output, reportError, resetJsonWriter } from "./json-output.js";
+import { formatWatchLine, runWatch, type WatchLine } from "./watch.js";
+import { DEFAULT_TERM_BYTES, DEFAULT_TERM_LINES, fetchTerminal, isTerminalUri, renderTerminal } from "./terminal.js";
 import type { EnrichCounts } from "./enrich.js";
 
 const auth = new GitHubDeviceAuth(); const tunnels = new DevTunnelsClient();
@@ -49,7 +51,7 @@ const CLIENT_ID_PREFIX = "ahp-devtunnel-cli";
  * The SDK's initialize() helper drops clientInfo, so we send the raw
  * request. Without this, hosts fall back to a wrong client label
  * (observed: sessions tagged "Ahp-android-client", 2026-12-06). */
-const CLIENT_INFO = { name: "ahp-devtunnel-cli", version: "0.2.0", title: "AHP DevTunnel CLI" };
+const CLIENT_INFO = { name: "ahp-devtunnel-cli", version: "0.3.0", title: "AHP DevTunnel CLI" };
 async function initClient(client: AhpClient): Promise<unknown> {
   return client.request("initialize", {
     channel: "ahp-root://",
@@ -297,7 +299,7 @@ async function cmdRead(rest: string[], out: Output): Promise<void> {
     const read = await fetchSessionTurns(client, sessionUri);
     const rendered = formatTurns(read, lastN);
     const shown = lastN !== undefined && lastN > 0 ? read.turns.slice(-lastN) : read.turns;
-    const summary = { session: read.sessionUri, title: read.title, chat: read.chatUri, totalTurns: read.turns.length, renderedTurns: shown.length };
+    const summary = { session: read.sessionUri, title: read.title, chat: read.chatUri, totalTurns: read.turns.length, renderedTurns: shown.length, customizations: read.customizations, mcpServers: read.mcpServers };
     if (outFile) {
       await writeCallerFile("--out", outFile, rendered);
       out.line(`${outFile}: ${read.turns.length} turns total, ${lastN ?? read.turns.length} rendered`);
@@ -787,6 +789,61 @@ async function cmdWait(rest: string[], out: Output): Promise<void> {
     out.result(body);
   });
 }
+/** Watch defaults: bounded unless --follow is given. */
+const WATCH_DEFAULT_TIMEOUT_SECS = 600;
+const WATCH_DEFAULT_MAX_EVENTS = 1000;
+/** Stream one session's host actions (READ tier). `--jsonl`: one compact
+ *  JSON object per line (snapshot, actions, then end|error); without it,
+ *  one human line per event. Bounded by --until / --timeout (default 600s)
+ *  / --max-events (default 1000); --follow drops the timeout and the
+ *  default event cap (an explicit --max-events still applies). Exit 0 on a
+ *  clean end, 2 on an --until timeout, 1 on any other failure. */
+async function cmdWatch(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const sessionUri = arg("--session");
+  const untilArg = arg("--until");
+  const follow = rest.includes("--follow");
+  const timeoutArg = arg("--timeout"), maxArg = arg("--max-events");
+  const timeoutSecs = timeoutArg !== undefined ? Number(timeoutArg) : follow ? 0 : WATCH_DEFAULT_TIMEOUT_SECS;
+  const maxEvents = maxArg !== undefined ? Number(maxArg) : follow ? 0 : WATCH_DEFAULT_MAX_EVENTS;
+  const reason = "watch requires --tunnel or --url, and --session; --until idle|input-needed|gate|any; --timeout > 0 (not with --follow); --max-events a positive integer";
+  if (!hasTarget(rest) || !sessionUri
+    || (untilArg !== undefined && !(WAIT_TARGETS as readonly string[]).includes(untilArg))
+    || (follow && timeoutArg !== undefined)
+    || (timeoutArg !== undefined && !(timeoutSecs > 0))
+    || (maxArg !== undefined && !(Number.isInteger(maxEvents) && maxEvents >= 1))) {
+    throw usageError(`Usage: ${COMMANDS["watch"].usage}`, reason);
+  }
+  const host = await resolveHost(rest);
+  const emit = (line: WatchLine) => { if (out.jsonl) emitJsonLine(line); else out.line(formatWatchLine(line)); };
+  await withHost(host, undefined, async (client) => {
+    const end = await runWatch(client, { sessionUri, until: untilArg as WaitTarget | undefined, timeoutMs: timeoutSecs * 1000, maxEvents, includeDeltas: rest.includes("--include-deltas"), emit });
+    if (end.reason === "stdout-closed") { closeJsonLines(); process.exitCode = 0; return; } // downstream gone: exit quietly
+    emit({ type: "end", reason: end.reason, events: end.events, ...(untilArg ? { until: untilArg } : {}) });
+  });
+}
+/** Bounded terminal snapshot (READ tier: subscribe → snapshot →
+ *  unsubscribe). ANSI stripped (not with --raw), secrets scrubbed, then
+ *  the last --lines lines (default 200) within --max-bytes (default 64 KiB). */
+async function cmdTerm(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const uri = arg("--terminal");
+  const linesArg = arg("--lines"), bytesArg = arg("--max-bytes");
+  const maxLines = linesArg !== undefined ? Number(linesArg) : DEFAULT_TERM_LINES;
+  const maxBytes = bytesArg !== undefined ? Number(bytesArg) : DEFAULT_TERM_BYTES;
+  if (!hasTarget(rest) || !uri || !isTerminalUri(uri) || !(Number.isInteger(maxLines) && maxLines >= 1) || !(Number.isInteger(maxBytes) && maxBytes >= 1)) {
+    throw usageError(`Usage: ${COMMANDS["term"].usage}`, "term requires --tunnel or --url, and --terminal <ahp-terminal:/…|agenthost-terminal:/…>; --lines and --max-bytes must be positive integers");
+  }
+  const host = await resolveHost(rest);
+  await withHost(host, undefined, async (client, tunnel) => {
+    const r = await fetchTerminal(client, uri, { raw: rest.includes("--raw"), maxLines, maxBytes });
+    out.err(`Host: ${tunnel.name} (${tunnel.tunnelId}) terminal=${uri} lines=${r.lines} bytes=${r.bytes} truncated=${r.truncated}${r.lifecycle ? ` status=${r.lifecycle.status}${r.lifecycle.exitCode !== undefined ? ` exitCode=${r.lifecycle.exitCode}` : ""}` : ""}`);
+    if (out.json) out.result({ host: tunnel.name, tunnelId: tunnel.tunnelId, ...r });
+    else console.log(renderTerminal(r).replace(/\n$/, ""));
+  });
+}
 /** List the open gates on a session's active turn (READ tier): unanswered
  *  input requests and tool calls pending confirmation, with the ids
  *  `answer --gate` takes. */
@@ -945,6 +1002,7 @@ export function generalUsage(): string {
     "  help [command] | --help | -h     show this help (or one command's usage)",
     "  --version | -V                   print the version",
     `  --json                           exactly one JSON value on stdout, human text on stderr (${JSON_COMMANDS.join(", ")})`,
+    "  --jsonl                          watch only: one compact JSON object per line (snapshot, actions, end|error)",
     "",
     `State directory: ${dir} (override with AHP_DEVTUNNEL_HOME)`,
   ].join("\n");
@@ -956,7 +1014,7 @@ export function generalUsage(): string {
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
   resetJsonWriter();
   const [cmd, ...rest] = argv;
-  const out = new Output(rest.includes("--json"));
+  const out = new Output(rest.includes("--json"), cmd === "watch" && rest.includes("--jsonl") && !rest.includes("--json"));
   try {
     await dispatch(cmd, rest, out);
   } catch (e) {
@@ -1018,6 +1076,8 @@ async function dispatch(cmd: string | undefined, rest: string[], out: Output): P
   if (cmd === "read") return cmdRead(rest, out);
   if (cmd === "wait") return cmdWait(rest, out);
   if (cmd === "gates") return cmdGates(rest, out);
+  if (cmd === "watch") return cmdWatch(rest, out);
+  if (cmd === "term") return cmdTerm(rest, out);
   if (cmd === "answer") return cmdAnswer(rest, out);
   if (cmd === "health") return cmdHealth(out);
   throw new CliError("usage", `unknown command: ${cmd}`, { stderrOnly: generalUsage() });
