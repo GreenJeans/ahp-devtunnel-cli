@@ -564,6 +564,13 @@ test("log: an intent line is on disk before the outcome is known (a run killed m
   assert.equal(lines.length, 1); assert.equal(lines[0].phase, "intent"); assert.equal(lines[0].certainty, "UNKNOWN");
   a.finish("ok");
   assert.equal(logOf(dir).at(-1)!.certainty, "UNKNOWN", "dispatched without read-back stays UNKNOWN even on ok");
+  // A second write in the same attempt (spawn-send's first turn after an accepted create) resets to UNKNOWN.
+  const b = new ActionAttempt("spawn-send", () => dir, () => {});
+  b.intent(); b.accepted(); b.dispatchAgain(); b.finish("error");
+  assert.equal(logOf(dir).at(-1)!.certainty, "UNKNOWN");
+  const c = new ActionAttempt("spawn-send", () => dir, () => {});
+  c.intent(); c.accepted(); c.dispatchAgain(); c.verified(); c.finish("ok");
+  assert.equal(logOf(dir).at(-1)!.certainty, "verified");
 });
 
 test("log: no body text, file contents, or token material in a produced log", async () => {

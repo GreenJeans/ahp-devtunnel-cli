@@ -96,6 +96,9 @@ export class ActionAttempt {
     this.write(this.entry("intent", null, "UNKNOWN"));
     this.stage = "dispatched";
   }
+  /** A further write in the same attempt (e.g. spawn-send's first turn
+   *  after createSession): its outcome is unknown again until acked/read. */
+  dispatchAgain(): void { if (this.stage !== "pre") this.stage = "dispatched"; }
   accepted(): void { if (this.stage === "dispatched") this.stage = "accepted"; }
   verified(): void { if (this.stage !== "pre") this.stage = "verified"; }
   /** Write the outcome line (once). Before dispatch nothing reached the

@@ -749,13 +749,16 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
       const state = (result as { snapshot: { state: SessionState } }).snapshot.state;
       const hasChat = Boolean(state.defaultChat ?? state.chats?.[0]?.resource);
       if (!hasChat) {
+        attempt?.dispatchAgain();
         await client.request("createChat", { channel: sessionUri, chat: chatUri } as never);
+        attempt?.accepted();
         out.line(`created chat=${chatUri} (session had none)`);
         head.createdChat = chatUri;
       }
       await client.unsubscribe(sessionUri).catch(() => {});
       const planned = await planPrompt(client, { sessionUri, text, ...(loaded ? { attachments: [loaded.attachment] } : {}), model, agent: spec.agent });
       gate.channels.add(planned.plan.chatUri);
+      attempt?.dispatchAgain();
       const dispatched = await dispatchPrompt(client, planned);
       if (dispatched.verified) attempt?.verified();
       out.line(`created session=${sessionUri} chat=${planned.plan.chatUri} turnId=${dispatched.turnId} verified=${dispatched.verified}`);
