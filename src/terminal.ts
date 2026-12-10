@@ -86,6 +86,29 @@ const num = (v: unknown): number | undefined => (typeof v === "number" && Number
 /** The text a part contributes to the flat terminal stream. */
 const partText = (p: TermPart): string => (p.type === "command" ? p.output : p.text);
 
+const countNewlines = (text: string): number => text.split("\n").length - 1;
+
+/** Keep the head of a command line: at most `maxExtraLines` newlines and
+ *  at most `maxBytes` UTF-8 bytes (a cut never splits a character). */
+export function boundHeaderText(text: string, maxExtraLines: number, maxBytes: number): { text: string; truncated: boolean } {
+  let truncated = false;
+  let out = text;
+  const lines = out.split("\n");
+  if (lines.length - 1 > maxExtraLines) { truncated = true; out = lines.slice(0, maxExtraLines + 1).join("\n"); }
+  const buf = Buffer.from(out, "utf8");
+  if (buf.length > maxBytes) {
+    truncated = true;
+    let end = Math.max(0, maxBytes);
+    while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+    out = buf.subarray(0, end).toString("utf8");
+  }
+  return { text: out, truncated };
+}
+
+/** The rendered surface: command parts show as `$ <commandLine>` lines. */
+const renderParts = (parts: TermPart[]): string =>
+  parts.map((p) => (p.type === "command" ? `$ ${p.commandLine}\n${p.output}` : p.text)).join("");
+
 /** Run the pipeline over a terminal snapshot. Parts are cleaned one by
  *  one, then bounded newest-first across parts: older parts are dropped,
  *  the oldest kept part is cut from its start. */
@@ -108,22 +131,36 @@ export function processTerminal(uri: string, state: unknown, opts: TermOptions):
     }
     return { type: "unclassified", text: cleanText(str(p?.value), opts.raw) };
   });
-  // Step 3: bound newest-first.
+  // Step 3: bound newest-first. A command part's rendered header
+  // (`$ <commandLine>` + newline) is charged against BOTH budgets —
+  // its bytes, and its lines (the command line's own newlines + 1) —
+  // and the header itself is truncated or dropped when it does not
+  // fit. Reported lines/bytes describe the rendered surface.
   let linesLeft = opts.maxLines, bytesLeft = opts.maxBytes, truncated = false;
   const kept: TermPart[] = [];
   for (let i = cleaned.length - 1; i >= 0; i--) {
     if (linesLeft <= 0 || bytesLeft <= 0) { truncated = true; break; }
     const p = cleaned[i];
-    const header = p.type === "command" ? Buffer.byteLength(p.commandLine, "utf8") : 0;
-    const b = boundTail(partText(p), linesLeft, Math.max(0, bytesLeft - header));
+    let headerLines = 0, headerBytes = 0, commandLine = "";
+    if (p.type === "command") {
+      // The framing is "$ " + "\n" (3 bytes, +1 line); the command
+      // line's content gets what remains of both budgets.
+      if (linesLeft < 1 || bytesLeft < 3) { truncated = true; break; }
+      const hb = boundHeaderText(p.commandLine, linesLeft - 1, bytesLeft - 3);
+      if (hb.truncated) truncated = true;
+      commandLine = hb.text;
+      headerLines = countNewlines(commandLine) + 1;
+      headerBytes = 3 + Buffer.byteLength(commandLine, "utf8");
+    }
+    const b = boundTail(partText(p), linesLeft - headerLines, bytesLeft - headerBytes);
     if (b.truncated) truncated = true;
-    const kept1: TermPart = p.type === "command" ? { ...p, output: b.text } : { ...p, text: b.text };
+    const kept1: TermPart = p.type === "command" ? { ...p, commandLine, output: b.text } : { ...p, text: b.text };
     kept.unshift(kept1);
-    linesLeft -= countLines(b.text);
-    bytesLeft -= header + Buffer.byteLength(b.text, "utf8");
+    linesLeft -= headerLines + countLines(b.text);
+    bytesLeft -= headerBytes + Buffer.byteLength(b.text, "utf8");
     if (b.truncated) { if (i > 0) truncated = true; break; }
   }
-  const flat = kept.map(partText).join("");
+  const rendered = renderParts(kept);
   const life = s.lifecycle && typeof s.lifecycle.status === "string"
     ? { status: s.lifecycle.status, ...(num(s.lifecycle.exitCode) !== undefined ? { exitCode: num(s.lifecycle.exitCode) } : {}) }
     : null;
@@ -135,8 +172,8 @@ export function processTerminal(uri: string, state: unknown, opts: TermOptions):
     ...(typeof s.isPty === "boolean" ? { isPty: s.isPty } : {}),
     ...(typeof s.supportsCommandDetection === "boolean" ? { supportsCommandDetection: s.supportsCommandDetection } : {}),
     truncated,
-    lines: countLines(flat),
-    bytes: Buffer.byteLength(flat, "utf8"),
+    lines: countLines(rendered),
+    bytes: Buffer.byteLength(rendered, "utf8"),
     parts: kept,
   };
 }
@@ -149,7 +186,7 @@ function countLines(text: string): number {
 
 /** Human rendering: the flat stream, command lines shown as `$ <line>`. */
 export function renderTerminal(r: TermResult): string {
-  return r.parts.map((p) => (p.type === "command" ? `$ ${p.commandLine}\n${p.output}` : p.text)).join("");
+  return renderParts(r.parts);
 }
 
 /** Subscribe to the terminal channel, take the snapshot, unsubscribe. */

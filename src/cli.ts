@@ -820,7 +820,13 @@ async function cmdWatch(rest: string[], out: Output): Promise<void> {
   await withHost(host, undefined, async (client) => {
     const end = await runWatch(client, { sessionUri, until: untilArg as WaitTarget | undefined, timeoutMs: timeoutSecs * 1000, maxEvents, includeDeltas: rest.includes("--include-deltas"), emit });
     if (end.reason === "stdout-closed") { closeJsonLines(); process.exitCode = 0; return; } // downstream gone: exit quietly
+    // runWatch's finally removed its stdout EPIPE listener; guard this
+    // final write the same way — a closed downstream is a quiet exit 0.
+    const swallowEpipe = (e: NodeJS.ErrnoException) => { if (e?.code === "EPIPE") process.exitCode = 0; };
+    process.stdout.on("error", swallowEpipe);
     emit({ type: "end", reason: end.reason, events: end.events, ...(untilArg ? { until: untilArg } : {}) });
+    await new Promise<void>((resolve) => { process.stdout.write("", () => resolve()); }); // flush before unguarding
+    process.stdout.off("error", swallowEpipe);
   });
 }
 /** Bounded terminal snapshot (READ tier: subscribe → snapshot →

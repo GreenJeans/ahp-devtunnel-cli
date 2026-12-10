@@ -8,7 +8,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { main } from "../src/cli.js";
 import { TOKEN_ENV } from "../src/direct.js";
 import { REDACTED, scrubSecrets } from "../src/scrub.js";
-import { boundTail, isTerminalUri, processTerminal, stripAnsi } from "../src/terminal.js";
+import { boundTail, isTerminalUri, processTerminal, renderTerminal, stripAnsi } from "../src/terminal.js";
 import { READ_METHODS } from "../src/capability.js";
 
 const HOME = mkdtempSync(join(tmpdir(), "ahp-cli-term-state-"));
@@ -139,10 +139,35 @@ test("bounding across parts: older parts dropped, truncated reported", () => {
   ];
   const r = processTerminal(T1, { content }, { raw: false, maxLines: 2, maxBytes: 1000 });
   assert.equal(r.truncated, true);
-  assert.deepEqual(r.parts, [{ type: "command", commandLine: "ls", output: "x\ny\n", isComplete: true, exitCode: 0 }]);
+  // The `$ ls` header costs one of the 2 lines, so only one output line fits.
+  assert.deepEqual(r.parts, [{ type: "command", commandLine: "ls", output: "y\n", isComplete: true, exitCode: 0 }]);
   assert.equal(r.lines, 2);
   const all = processTerminal(T1, { content }, { raw: false, maxLines: 10, maxBytes: 1000 });
   assert.equal(all.truncated, false); assert.equal(all.parts.length, 2);
+});
+
+test("command headers are bounded by --max-bytes: a 50 KiB command line under a 1-byte budget", () => {
+  const big = "x".repeat(50 * 1024);
+  const r = processTerminal(T1, { content: [{ type: "command", commandLine: big, output: "ok\n" }] }, { raw: false, maxLines: 200, maxBytes: 1 });
+  assert.equal(r.truncated, true);
+  const rendered = renderTerminal(r);
+  assert.ok(Buffer.byteLength(rendered, "utf8") <= 1, `rendered ${Buffer.byteLength(rendered, "utf8")} bytes within budget`);
+  assert.equal(r.bytes, Buffer.byteLength(rendered, "utf8"), "reported bytes describe the rendered surface");
+});
+
+test("command headers count against --lines: multi-line and empty-output commands under a small line budget", () => {
+  const content = [
+    { type: "command", commandLine: "one", output: "" },
+    { type: "command", commandLine: "two\ncontinued", output: "" },
+    { type: "command", commandLine: "three", output: "" },
+  ];
+  // The rendered headers alone cost 1 + 2 + 1 = 4 lines; the budget is 2.
+  const r = processTerminal(T1, { content }, { raw: false, maxLines: 2, maxBytes: 100000 });
+  assert.equal(r.truncated, true);
+  assert.ok(r.lines <= 2, `reported lines ${r.lines} within budget`);
+  const rendered = renderTerminal(r);
+  assert.equal(r.bytes, Buffer.byteLength(rendered, "utf8"), "reported bytes describe the rendered surface");
+  assert.ok(!rendered.includes("one"), "the oldest header was dropped or truncated away");
 });
 
 test("terminal URI forms", () => {
