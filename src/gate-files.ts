@@ -18,14 +18,25 @@
  *    (or a crashed send left one) — never stomp it.
  *  - Restores `.write-sessions` byte-for-byte (or deletes it if this call
  *    created it), so pre-existing allowlist entries survive untouched.
+ *  - Refuses while the `.read-only` latch is present (envelope.ts), before
+ *    any gate file is touched — every caller inherits the latch.
  *  - The gate only opens the file-level tier; the per-connection chat
  *    allowlist + canary + ticket-hash checks in prompt.ts are unchanged. */
 import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { STATE_FILE_MODE } from "./state-dir.js";
-import { loadWriteGate, WRITE_FLAG_FILE, WRITE_SESSIONS_FILE, type WriteGate } from "./capability.js";
+import { loadWriteGate, READ_ONLY_FILE, WRITE_FLAG_FILE, WRITE_SESSIONS_FILE, type WriteGate } from "./capability.js";
 
 export class GateFilesError extends Error {}
+
+/** The `.read-only` latch, checked before any gate file is touched. The
+ *  CLI refuses earlier (envelope.ts) with the same meaning; this is the
+ *  backstop every gate-helper caller inherits. */
+function assertNotReadOnly(dir: string): void {
+  if (existsSync(join(dir, READ_ONLY_FILE))) {
+    throw new GateFilesError(`read-only latch is set (${join(dir, READ_ONLY_FILE)} present) — refusing to open a write gate; remove the file to allow writes again`);
+  }
+}
 
 /** writeFileSync's `mode` applies only when the file is created; chmod
  *  afterwards so a pre-existing lax-mode file is tightened to 0600 too. */
@@ -70,6 +81,7 @@ async function withSignalRestore<T>(restore: () => void, fn: () => Promise<T>, o
  *  is constructed in code by the caller; `.write-sessions` is prompt's
  *  list and stays untouched. */
 export async function withWriteFlag<T>(dir: string, fn: () => Promise<T>, opts: GateOptions = {}): Promise<T> {
+  assertNotReadOnly(dir);
   const flagPath = join(dir, WRITE_FLAG_FILE);
   if (existsSync(flagPath)) {
     throw new GateFilesError(
@@ -86,6 +98,7 @@ export async function withWriteGateFiles<T>(
   fn: () => Promise<T>,
   opts: GateOptions = {},
 ): Promise<T> {
+  assertNotReadOnly(dir);
   const flagPath = join(dir, WRITE_FLAG_FILE);
   const sessionsPath = join(dir, WRITE_SESSIONS_FILE);
   if (existsSync(flagPath)) {
