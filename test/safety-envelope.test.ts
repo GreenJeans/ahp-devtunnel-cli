@@ -8,7 +8,7 @@
  *  (AHP_DEVTUNNEL_HOME is resolved per call), so policy/latch/log files
  *  never leak between tests. */
 import { test, mock, before, after } from "node:test"; import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os"; import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { IncomingMessage } from "node:http";
@@ -21,7 +21,7 @@ import { assertExplicitTarget, canonicalJson, hostBoundPreimage, hostBoundTicket
 import { ACTION_LOG_FILE, ActionAttempt, type ActionLogEntry } from "../src/action-log.js";
 import { loadWriteGate } from "../src/capability.js";
 import { GateFilesError, withWriteFlag, withWriteGateFiles } from "../src/gate-files.js";
-import { isDisconnected } from "../src/connection.js";
+import { isDisconnected, setConnected } from "../src/connection.js";
 
 const ROOT_TMP = mkdtempSync(join(tmpdir(), "ahp-cli-envelope-"));
 delete process.env[TOKEN_ENV];
@@ -600,4 +600,41 @@ test("log: a failed log write never fails the mutation; a failed REFUSAL write w
   const refused = await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(BODY), "--json"]);
   assert.equal(jsonOf(refused).error, "gate-disabled", "the refusal stands");
   assert.match(refused.err, /WARNING: ACTION LOG WRITE FAILED for a REFUSAL of send/);
+});
+
+// ---- re-review required edits (2026-12-10) ----
+
+test("disconnect: a legacy package-root flag neither stops nor is removed by a home-pinned client dir", () => {
+  const legacy = mkdtempSync(join(ROOT_TMP, "legacy-"));
+  writeFileSync(join(legacy, ".disconnected"), "disconnected at an earlier install\n");
+  const pinned = { env: { AHP_DEVTUNNEL_HOME: home() }, legacyDir: legacy };
+  assert.equal(isDisconnected(undefined, pinned), false);
+  setConnected(undefined, pinned);
+  assert.equal(existsSync(join(legacy, ".disconnected")), true);
+  // Unpinned, the same legacy flag still fails closed (unchanged behaviour).
+  assert.equal(isDisconnected(undefined, { env: {}, legacyDir: legacy }), true);
+  // …and an unpinned connect still clears it.
+  setConnected(undefined, { env: {}, legacyDir: legacy, home: mkdtempSync(join(ROOT_TMP, "home-")) });
+  assert.equal(existsSync(join(legacy, ".disconnected")), false);
+});
+
+test("log: under a policy, an unrecordable intent refuses the mutation before dispatch (fail closed)", async () => {
+  const f = tmpFiles({ "text.md": BODY });
+  const good = hostBoundTicketSha(NURL(), { command: "send", sessionUri: S1, text: BODY });
+  const base = ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(BODY), "--confirm-sha256", good, "--json"];
+  // Log path is a directory: the intent append fails (EISDIR).
+  const dirA = home({ allow: [S1], policy: POLICY_OURS() });
+  mkdirSync(join(dirA, ACTION_LOG_FILE));
+  const ra = await run(dirA, base);
+  assert.equal(jsonOf(ra).error, "gate-disabled", ra.err); assert.equal(ra.writes, 0);
+  // Log path is a planted symlink: O_NOFOLLOW refuses the append (ELOOP).
+  const dirB = home({ allow: [S1], policy: POLICY_OURS() });
+  symlinkSync(join(dirB, "elsewhere.jsonl"), join(dirB, ACTION_LOG_FILE));
+  const rb = await run(dirB, base);
+  assert.equal(jsonOf(rb).error, "gate-disabled", rb.err); assert.equal(rb.writes, 0);
+  // Without a policy the same sabotage stays warn-only: the send proceeds.
+  const dirC = home();
+  mkdirSync(join(dirC, ACTION_LOG_FILE));
+  const rc = await run(dirC, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(BODY), "--json"]);
+  assert.equal(rc.exitCode, undefined, rc.err); assert.equal(rc.writes, 1);
 });

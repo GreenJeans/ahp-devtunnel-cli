@@ -181,7 +181,10 @@ test("kill-switch gating: connection reports state; connect/disconnect toggle th
   let r = await runCli(["connection"], ["disconnected"]);
   assert.match(r.out, /^disconnected —/); assert.equal(r.exitCode, undefined);
   r = await runCli(["connect"], ["disconnected"]);
-  assert.deepEqual(r.connectorWrites, [`rm ${FLAG.disconnected}`, `rm ${FLAG.legacyDisconnected}`]);
+  // The harness pins the state dir via AHP_DEVTUNNEL_HOME, so connect
+  // removes only that dir's flag — a pinned client dir never reaches
+  // outside itself to delete the legacy package-root flag.
+  assert.deepEqual(r.connectorWrites, [`rm ${FLAG.disconnected}`]);
   r = await runCli(["disconnect"], []);
   assert.deepEqual(r.connectorWrites, [`write ${FLAG.disconnected}`, `chmod ${FLAG.disconnected}`]);
   assert.equal(r.fetches, 0);

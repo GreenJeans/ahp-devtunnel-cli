@@ -25,6 +25,7 @@ import { closeSync, constants, fchmodSync, openSync, writeSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { STATE_FILE_MODE } from "./state-dir.js";
+import { EnvelopeRefusal } from "./envelope.js";
 
 export const ACTION_LOG_FILE = ".action-log.jsonl";
 
@@ -78,22 +79,29 @@ export class ActionAttempt {
   params: Record<string, ParamValue> = {};
   stage: Stage = "pre";
   private finished = false;
-  constructor(readonly command: string, private readonly dir: () => string, private readonly warn: (s: string) => void = (s) => console.error(s)) {}
+  constructor(readonly command: string, private readonly dir: () => string, private readonly warn: (s: string) => void = (s) => console.error(s), private readonly policyActive: () => boolean = () => false) {}
 
   private entry(phase: "intent" | "outcome", result: ActionResult | null, certainty: ActionCertainty): ActionLogEntry {
     return { ts: new Date().toISOString(), command: this.command, host: this.host, session: this.session, ticket: this.ticket, params: { ...this.params }, result, certainty, phase, attempt: this.id };
   }
-  private write(e: ActionLogEntry): void {
+  private write(e: ActionLogEntry): string | undefined {
     let dir: string; let err: string | undefined;
     try { dir = this.dir(); err = appendActionLog(dir, e); } catch (x) { err = x instanceof Error ? x.message : String(x); }
-    if (err === undefined) return;
+    if (err === undefined) return undefined;
     if (e.result === "refused") this.warn(`WARNING: ACTION LOG WRITE FAILED for a REFUSAL of ${e.command} (${err}) — the refusal stands, but it is NOT recorded in ${ACTION_LOG_FILE}`);
     else this.warn(`warning: action log write failed (${err}); the ${e.command} ${e.phase} is not recorded in ${ACTION_LOG_FILE}`);
+    return err;
   }
-  /** Call immediately before the first write frame / create request. */
+  /** Call immediately before the first write frame / create request.
+   *  Fail-closed under a target policy: if the intent line cannot be
+   *  recorded, the mutation must not dispatch unlogged — throw before
+   *  the stage advances. Without a policy the failure stays warn-only. */
   intent(): void {
     if (this.stage !== "pre") return;
-    this.write(this.entry("intent", null, "UNKNOWN"));
+    const err = this.write(this.entry("intent", null, "UNKNOWN"));
+    if (err !== undefined && this.policyActive()) {
+      throw new EnvelopeRefusal("gate-disabled", `${this.command}: the intent could not be recorded in ${ACTION_LOG_FILE} (${err}) — a target policy is in force, so the mutation is refused before dispatch rather than sent unlogged`);
+    }
     this.stage = "dispatched";
   }
   /** A further write in the same attempt (e.g. spawn-send's first turn

@@ -1140,7 +1140,7 @@ async function dispatch(cmd: string | undefined, rest: string[], out: Output): P
   // Action log: every live mutation attempt, and every envelope refusal
   // (any command), gets an entry; see src/action-log.ts.
   const live = MUTATING_COMMANDS.has(cmd) && !rest.includes("--dry-run");
-  const a = new ActionAttempt(cmd, () => stateDir());
+  const a = new ActionAttempt(cmd, () => stateDir(), undefined, () => activePolicy !== null);
   attempt = a;
   const ref = targetRefOf(rest);
   a.host = ref ? hostScopeOf(ref) : null;
