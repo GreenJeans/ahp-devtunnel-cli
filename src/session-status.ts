@@ -16,9 +16,11 @@
  *  polled the session, resets it. Every derived timestamp carries its
  *  source (`sinceSource`, `statusSinceSource`) so a reader can tell.
  *
- *  Answerer (who clears the gate) is DERIVED from the gate kind — the host
- *  carries no answerer field and the CLI has no human-ticketed marker to
- *  read, so `answererBasis` is always "kind" today (ANSWERER_BY_KIND). */
+ *  Answerer (who clears the gate) is DERIVED — the host carries no answerer
+ *  field. The human-ticketed marker is the attend policy file
+ *  (src/attend.ts): a session it marks `humanTicketed: true` derives
+ *  answerer "human" with `answererBasis: "policy"`; every other session
+ *  derives from the gate kind (`answererBasis: "kind"`, ANSWERER_BY_KIND). */
 import { chatReducer, sessionReducer } from "@microsoft/agent-host-protocol";
 import type { ChatState, SessionState } from "@microsoft/agent-host-protocol";
 import type { AhpClient } from "@microsoft/agent-host-protocol/client";
@@ -35,16 +37,19 @@ export type Answerer = "attend" | "human" | "coordinator";
 /** Derivation table (gate kind → who answers). Kinds are the `gates`
  *  vocabulary. `tool-confirmation` is attend-answered (a supervised answer
  *  agent holding a declared policy) unless the session is human-ticketed —
- *  no such marker exists on the host or in the CLI's state, so the CLI
- *  derives by kind alone. `input` (elicitation: a question for a person)
- *  is never attend's. Any kind the CLI does not recognize goes to the
- *  coordinator, who must clear (or classify) it. */
+ *  the marker is the attend policy (deriveAnswerer's `humanTicketed`).
+ *  `input` (elicitation: a question for a person) is never attend's. Any
+ *  kind the CLI does not recognize goes to the coordinator, who must clear
+ *  (or classify) it. */
 export const ANSWERER_BY_KIND: Readonly<Record<string, Answerer>> = {
   "tool-confirmation": "attend",
   input: "human",
 };
 export const ANSWERER_FALLBACK: Answerer = "coordinator";
-export function deriveAnswerer(kind: string): { answerer: Answerer; basis: "kind" } {
+export type AnswererBasis = "kind" | "policy";
+/** Human-ticketed (the policy marker) → human/policy; else by kind. */
+export function deriveAnswerer(kind: string, marker: { humanTicketed?: boolean } = {}): { answerer: Answerer; basis: AnswererBasis } {
+  if (marker.humanTicketed === true) return { answerer: "human", basis: "policy" };
   return { answerer: Object.hasOwn(ANSWERER_BY_KIND, kind) ? ANSWERER_BY_KIND[kind] : ANSWERER_FALLBACK, basis: "kind" };
 }
 
@@ -60,7 +65,7 @@ export interface Waiting {
   sinceSource: SinceSource;
   turnId: string;
   answerer: Answerer;
-  answererBasis: "kind";
+  answererBasis: AnswererBasis;
   /** Open gates on the active turn; `waiting` describes the longest-open. */
   pendingGates: number;
 }
@@ -169,8 +174,9 @@ function turnDerivedStatusSince(obs: Observation): string | undefined {
 }
 
 /** Compose one session's status from an observation and the prior tracked
- *  entry. Returns the composed status and the entry to persist. */
-export function composeStatus(obs: Observation, prev: TrackedSession | undefined, now: Date = new Date()): { composed: ComposedStatus; next: TrackedSession } {
+ *  entry. Returns the composed status and the entry to persist. `marker`
+ *  carries the attend policy's human-ticketed fact for this session. */
+export function composeStatus(obs: Observation, prev: TrackedSession | undefined, now: Date = new Date(), marker: { humanTicketed?: boolean } = {}): { composed: ComposedStatus; next: TrackedSession } {
   const nowIso = now.toISOString();
   // Status first-seen: carried while the status holds; reset on a change.
   const sameStatus = prev !== undefined && prev.status === obs.status;
@@ -187,7 +193,7 @@ export function composeStatus(obs: Observation, prev: TrackedSession | undefined
   if (obs.gates.length) {
     // Longest-open first; stream order breaks ties.
     const oldest = obs.gates.reduce((a, b) => (Date.parse(gates[b.id].firstSeen) < Date.parse(gates[a.id].firstSeen) ? b : a));
-    const { answerer, basis } = deriveAnswerer(oldest.kind);
+    const { answerer, basis } = deriveAnswerer(oldest.kind, marker);
     waiting = { kind: oldest.kind, gateId: oldest.id, since: gates[oldest.id].firstSeen, sinceSource: "first-seen", turnId: oldest.turnId, answerer, answererBasis: basis, pendingGates: obs.gates.length };
   }
   // statusSince: the turn-history value when the turns can answer, unless

@@ -265,8 +265,10 @@ watch --tunnel <id> --session <uri> [--until idle|input-needed|gate|any] [--time
 term --tunnel <id> --terminal <ahp-terminal:/…|agenthost-terminal:/…> [--lines <n>] [--max-bytes <n>] [--raw] [--json]
                                              # bounded terminal snapshot: ANSI stripped, secrets scrubbed
 gates --tunnel <id> --session <uri> [--json]   # open input requests / tool confirmations on the active turn
-sessions --tunnel <id> [--blocked | --session <uri>] [--json]
+sessions --tunnel <id> [--blocked | --session <uri>] [--policy <path>] [--json]
                                              # composed status per session; --blocked = every session waiting on a gate
+attend --tunnel <id> [--policy <path>] [--dry-run] [--max-cycles <n>] [--json]
+                                             # long-running: answer the gates a declared policy covers, escalate the rest (see "Attend")
 models --tunnel <id>                         # model ids + config schemas
 agents --tunnel <id> [--session <uri>] [--json]  # custom agents on the host
 prompt --tunnel <id> --session <uri> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <t>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send]
@@ -741,7 +743,7 @@ null` for an unregistered ad-hoc spawn), else `null`.
 { "status": "input_needed", "activeTurnId": "<turn id>|null",
   "waiting": { "kind": "tool-confirmation|input", "gateId": "<id>", "since": "<ISO>",
                "sinceSource": "first-seen", "turnId": "<id>",
-               "answerer": "attend|human|coordinator", "answererBasis": "kind",
+               "answerer": "attend|human|coordinator", "answererBasis": "kind|policy",
                "pendingGates": 1 } | null,
   "statusSince": "<ISO>", "statusSinceSource": "turn|first-seen",
   "lastTurnAt": "<ISO>|null" }
@@ -765,7 +767,11 @@ per session: `blocked <uri> dwell=<age> (<sinceSource>) kind=… gate=…
 answerer=… turn=… status=… statusSince=… lastTurnAt=… build=…`.
 
 **Answerer derivation.** The host carries no answerer field; the CLI
-derives it from the gate kind:
+derives it. A session the attend policy marks `humanTicketed: true` (see
+"Attend" below — the policy file is the human-ticketed marker) derives
+`answerer: "human"` with `answererBasis: "policy"`, whatever the gate
+kind. Every other session derives from the gate kind
+(`answererBasis: "kind"`):
 
 | Gate kind | `answerer` | Why |
 |---|---|---|
@@ -773,9 +779,13 @@ derives it from the gate kind:
 | `input` (elicitation) | `human` | a question for a person; never an answer agent's |
 | anything else | `coordinator` | a kind the CLI cannot classify — the coordinator clears or classifies it |
 
-A tool confirmation on a human-ticketed session should read `human`, but
-neither the host nor the CLI's state carries a human-ticketed marker
-today, so `answererBasis` is always `"kind"`.
+`sessions` reads the marker from the same policy path `attend` uses
+(`--policy`, else `AHP_ATTEND_POLICY`, else `attend-policy.json` in the
+state dir). No policy file: no marker, derivation by kind only. A
+malformed policy file: a stderr warning, derivation by kind only, and
+`answererPolicy: {path, loaded: false, error}` in `--json`; a loaded one
+adds `answererPolicy: {path, loaded: true}`. The human line marks a
+policy-derived answerer as `answerer=human(policy)`.
 
 **First-seen tracking.** Where the host gives no timestamp, the CLI
 records the moment it first saw a fact — a gate id (per kind and turn)
@@ -802,3 +812,160 @@ and a new gate id starts its own clock.
 - **Default chat only.** Gates and turns are read from the session's
   default chat (else its first chat); a gate raised in another chat of a
   multi-chat session is not seen.
+
+### Attend (policy-gated gate answering)
+
+`attend` is a long-running process that watches **one** target host's
+gates and answers the ones its declared policy covers. It is CLI-side
+only (no host change) and it never widens authority: every answer goes
+through the ticketed `answer` verb, unchanged.
+
+```
+attend --tunnel <id> [--policy <path>] [--dry-run] [--max-cycles <n>] [--json]
+attend --url <ws(s)://host:port> [--token-file <path>] [--policy <path>] [--dry-run] [--max-cycles <n>] [--json]
+```
+
+It runs until SIGINT / SIGTERM (finishes the current step, writes a final
+`state: "stopped"` heartbeat, releases its lock, exits 0) or until
+`--max-cycles` cycles have run. Run it under a supervisor (systemd /
+launchd) for a standing lane. In tunnel mode `--tunnel` must be the tunnel
+**id**, as `answer` requires (a name stops attend with a usage error on
+the first cycle).
+
+**Policy file** (required — no policy, no attend). Path: `--policy`, else
+`AHP_ATTEND_POLICY`, else `attend-policy.json` in the state dir.
+
+```json
+{
+  "sessions": {
+    "ahp-session:/<uuid>": { "answer": ["tool-confirmation"] },
+    "ahp-session:/<other>": { "answer": ["tool-confirmation"], "humanTicketed": true },
+    "*": { "answer": [] }
+  },
+  "escalateDefault": true,
+  "cadenceS": 20,
+  "heartbeat": "attend-heartbeat.json"
+}
+```
+
+- `sessions`: keyed by session URI or `"*"` (every session without an
+  exact entry; an exact entry always wins). Per entry: `answer` — gate
+  kinds attend may answer there (default `[]`); `humanTicketed` — the
+  session's gates are paced by a person under their own ticket (default
+  `false`).
+- `escalateDefault`: may be omitted; if present it must be `true`. There
+  is no answer-by-default mode.
+- `cadenceS`: poll interval in seconds (positive integer, default 20).
+- `heartbeat`: heartbeat path (default `attend-heartbeat.json`; a
+  relative path is relative to the state dir).
+- Unknown keys, a wrong type, or `escalateDefault: false` refuse the start
+  (usage error) — a typo never silently drops a claim. The policy is read
+  once at start; restart attend to apply an edit.
+
+**Decision per open gate — escalate is the default.** Each cycle reads
+the composed status of every session on the host (the same enumeration
+and composition as `sessions`: host listing + this state dir's spawn
+ledger) and decides each open gate once per run, in this order:
+
+| Condition | Decision | `basis` |
+|---|---|---|
+| kind is `input` (elicitation) | escalate — **never answered, even if a policy lists it** | `kind-excluded` |
+| no policy entry for the session (exact or `*`) | escalate | `session-uncovered` |
+| the entry is `humanTicketed: true` | escalate | `human-ticketed` |
+| kind is not `tool-confirmation`, or not in the entry's `answer` | escalate | `kind-uncovered` |
+| `tool-confirmation`, listed, not human-ticketed | **answer** | `policy-covered` |
+
+Escalate means: logged (action log + a stdout line), never answered.
+Attend only ever answers a tool confirmation, and only with the exact
+payload `{"approve":true}` (no trailing newline): approve this one call,
+never selecting a server-offered option, so never "allow always".
+
+**Answering = the `answer` verb.** For a covered gate attend writes that
+payload to a private temp file, derives the ticket from those exact
+bytes as the manual verb does —
+`sha256("<hostScope>\n<sessionUri>\n<gateId>\n{"approve":true}")`, where
+`hostScope` is `tunnel:<id>` or the normalized `--url` — and runs this
+CLI's own `answer` command as a child process with the same targeting
+flags. Every rail of `answer` applies to every attend answer: the kill
+switch, the read-only latch, the target policy, the `.write-sessions`
+allowlist (attend never adds to it — a session must be allowlisted by
+its operator), the `.write-enabled` flag (refuse-if-present), the live
+canary + re-check, a single dispatch, the bounded verify, and its own
+intent/outcome lines in `.action-log.jsonl`. A failed answer (refused,
+error, or verify timeout = outcome UNKNOWN) is logged and then escalated
+(`basis: "answer-failed"`); it is never retried in that run.
+
+**Action log contract** — `attend-actions.jsonl` in the state dir,
+append-only, 0600, one JSON object per decision. Every decision is
+logged, escalations included (silence is not a decision):
+
+```json
+{ "at": "<ISO>", "target": "<hostScope>", "sessionUri": "ahp-session:/…",
+  "gateId": "<id>", "turnId": "<id>", "kind": "tool-confirmation|input|…",
+  "decision": "answered|escalated|would-answer|would-escalate",
+  "basis": "policy-covered|kind-excluded|session-uncovered|human-ticketed|kind-uncovered|answer-failed",
+  "policyEntry": "<session URI>|*|null",
+  "answerOutcome": null | { "result": "ok|refused|error|unknown", "code": "<answer error code>|null",
+    "exitCode": 0, "verified": true, "resolution": "<how the gate cleared>|null",
+    "message": "<answer's error message>|null", "ticketSha256": "<hex>" } }
+```
+
+A failed answer writes two lines for the gate: `answered` (with the
+outcome), then `escalated` with `basis: "answer-failed"`. If the log line
+cannot be written, attend stops (it never runs unlogged).
+
+**Heartbeat contract** — the driver surface a census reads. Path: the
+policy's `heartbeat` (default `attend-heartbeat.json` in the state dir),
+rewritten atomically (tmp + rename, 0600) at start, after every decision,
+and at the end of every cycle:
+
+```json
+{ "kind": "attend", "host": "<label>|null", "hostSource": "tunnel|env|config|hostname|pending",
+  "target": "<hostScope>", "lastBeat": "<ISO>", "cadenceS": 20,
+  "pid": 12345, "startedAt": "<ISO>", "state": "running|stopped", "dryRun": false,
+  "policy": "<policy path>", "actionLog": "<path>", "cycles": 3,
+  "lastCycle": { "at": "<ISO>", "ok": true, "sessions": 5, "waiting": 2, "decisions": 1 }
+              | { "at": "<ISO>", "ok": false, "error": "<message>" } | null }
+```
+
+- `host` is the label derivation from "Build registration on spawn": the
+  Dev Tunnel name when connected via a tunnel (`pending` until the first
+  connect), else the local host label (`AHP_CLI_HOST_LABEL`, the state
+  dir's `.host-label`, else the OS hostname).
+- **Dead rule:** a reader treats the driver as dead when
+  `now − lastBeat > 3 × cadenceS`. A clean stop leaves `state: "stopped"`.
+  A cycle whose host read fails still beats (`lastCycle.ok: false`): the
+  driver is alive but the target is not answering. A cycle that hangs
+  stops the beat, and the dead rule catches it.
+- One target per heartbeat path: attend refuses to start when the path
+  holds a running heartbeat of a live attend for a different target —
+  declare a separate `heartbeat` in that target's policy.
+
+**Safety rails.**
+
+- `--dry-run`: the same reads and decisions, logged as `would-answer` /
+  `would-escalate`; nothing is answered (allowed under the read-only
+  latch; the heartbeat says `dryRun: true`).
+- No policy file, or a malformed one: refused before any host I/O.
+- Live attend under the `.read-only` latch: refused before any host I/O.
+- One attend per target: a lock file `attend-<target slug>-<hash>.lock`
+  in the state dir (created exclusively, holding `{pid, target,
+  startedAt}`). A lock whose pid is alive refuses the start; a lock whose
+  pid is dead is stale and is replaced (noted on stderr). The lock is
+  removed on exit.
+
+**Named limits.**
+
+- **Poll-based.** Attend polls the composed status every `cadenceS`
+  seconds. The stall-prevention design's principle is event-driven
+  wherever possible; this verb's cadence is the named exception until the
+  host grows push. The recorded follow-on is integrating
+  `watch --follow` (the host action stream) so a gate is seen when it is
+  raised, not on the next poll. Not built here.
+- **Decided once per run.** A gate is decided once per attend process.
+  A restart re-decides open gates (the `answer` canary refuses a gate that
+  has already cleared).
+- **Default chat only**, as for `sessions`.
+- **Allow-once only.** Attend has no per-tool allowlist beyond gate
+  kind; a session it covers has every tool confirmation approved.
+  Narrow the coverage with exact session entries.
