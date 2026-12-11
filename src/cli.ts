@@ -38,6 +38,7 @@ import { ActionAttempt, type ActionResult } from "./action-log.js";
 import { DisconnectedError } from "./connection.js";
 import { CapabilityDeniedError } from "./capability.js";
 import { GateFilesError } from "./gate-files.js";
+import { appendSpawnLedger, assertArtifactFamily, assertNameFree, buildRecord, buildsDir, deriveAhpdHost, hostClassOf, isoLocal, parseBuildBlock, recordPathOf, writeBuildRecord, type BuildBlock, type DerivedHost } from "./build-registry.js";
 
 const auth = new GitHubDeviceAuth(); const tunnels = new DevTunnelsClient();
 /** Offer the library's current PROTOCOL_VERSION first (AHP issue #756:
@@ -634,7 +635,7 @@ async function cmdSend(rest: string[], out: Output): Promise<void> {
  *  client-side schema check — the host decides what it accepts. It is
  *  covered by the spec ticket hash like every other spec field, so a
  *  tampered config aborts on sha256 mismatch. */
-export type SpawnSpec = { provider?: string; workingDirectories?: string[]; agent?: string; config?: Record<string, unknown> };
+export type SpawnSpec = { provider?: string; workingDirectories?: string[]; agent?: string; config?: Record<string, unknown>; build?: BuildBlock };
 
 /** Builds the `createSession` params for a spawn spec: channel, provider,
  *  working directories (omitted when empty), and `config` verbatim when
@@ -656,7 +657,69 @@ export function parseSpawnSpec(specText: string, specFile: string): SpawnSpec {
   if (raw.config !== undefined && !isPlainObject(raw.config)) throw bad(`spec "config" must be a JSON object`);
   if (raw.workingDirectories !== undefined && !(Array.isArray(raw.workingDirectories) && raw.workingDirectories.every((d) => typeof d === "string"))) throw bad(`spec "workingDirectories" must be an array of strings`);
   for (const k of ["provider", "agent"] as const) if (raw[k] !== undefined && typeof raw[k] !== "string") throw bad(`spec "${k}" must be a string`);
+  parseBuildBlock(raw.build, bad);
   return raw as SpawnSpec;
+}
+
+/** Spawn-side registration state for one spawn / spawn-send run
+ *  (src/build-registry.ts). `derived` is the ahpd_host label: known before
+ *  any I/O for a build.ahpdHost override or direct mode, else set from the
+ *  picked tunnel (withHost's afterPick — before any socket opens). */
+type SpawnRegistration = { build?: BuildBlock; derived?: DerivedHost; buildsDir: string; stateDir: string; target: string };
+/** Pre-flight, before any gate file or socket: the registry name must be
+ *  free, and (when the host label is already known) the artifact family
+ *  must match the host class. A refusal here creates no session. */
+function preflightRegistration(spec: SpawnSpec, host: HostSel, connectorDir: string): SpawnRegistration {
+  const reg: SpawnRegistration = { build: spec.build, buildsDir: buildsDir(), stateDir: connectorDir, target: scopeOf(host) };
+  if (reg.build) assertNameFree(reg.buildsDir, reg.build.name);
+  if (reg.build?.ahpdHost || host.kind === "direct") setDerivedHost(reg, undefined);
+  return reg;
+}
+function setDerivedHost(reg: SpawnRegistration, tunnelName: string | undefined): void {
+  reg.derived = deriveAhpdHost({ override: reg.build?.ahpdHost, tunnelName, stateDir: reg.stateDir });
+  if (reg.build) assertArtifactFamily(reg.build.artifact, reg.derived);
+}
+/** afterPick hook (tunnel mode): derive from the tunnel actually picked. */
+const registrationAfterPick = (reg: SpawnRegistration) => (t: TunnelInfo): void => { if (!reg.derived || reg.derived.source !== "override") setDerivedHost(reg, t.name); };
+/** The JSON `build` fact for dry-run (nothing written) — null without a block. */
+function registrationPreview(reg: SpawnRegistration): Record<string, unknown> | null {
+  if (!reg.build || !reg.derived) return null;
+  return { name: reg.build.name, record: recordPathOf(reg.buildsDir, reg.build.name), ahpdHost: reg.derived.label, ahpdHostSource: reg.derived.source, hostClass: hostClassOf(reg.derived.label), written: false };
+}
+/** Register a just-created session — same action as the createSession
+ *  accept. With a build block: the registry record (failure is loud: a
+ *  `registration-failed` error carrying the session URI and the write
+ *  error, never a silent unregistered spawn). Every spawn also appends to
+ *  the state-dir spawn ledger; without a block that line (`build: null`)
+ *  IS the registration, so its failure is equally loud. */
+function registerSpawn(out: Output, command: "spawn" | "spawn-send", sessionUri: string, reg: SpawnRegistration): { build: Record<string, unknown> | null; ledger: string | null } {
+  const derived = reg.derived ?? deriveAhpdHost({ override: reg.build?.ahpdHost, stateDir: reg.stateDir });
+  const notSent = command === "spawn-send" ? " The first turn was NOT sent." : "";
+  let build: Record<string, unknown> | null = null;
+  if (reg.build) {
+    const b = reg.build;
+    const path = recordPathOf(reg.buildsDir, b.name);
+    let record: Record<string, unknown>;
+    try {
+      record = buildRecord({ build: b, sessionUri, host: derived, target: reg.target, command });
+      writeBuildRecord(reg.buildsDir, record);
+    } catch (e) {
+      const msg = (e as Error).message;
+      throw new CliError("registration-failed", `session ${sessionUri} WAS CREATED but its build record could not be written to ${path}: ${msg} — this build is UNREGISTERED.${notSent} Register it with the registry's backfill tool (session ${sessionUri}) or archive the session.`, { extra: { session: sessionUri, build: { name: b.name, record: path, written: false, error: msg } } });
+    }
+    build = { name: b.name, record: path, written: true, ahpdHost: derived.label, ahpdHostSource: derived.source, hostClass: hostClassOf(derived.label), expectedMin: record.expected_min, estimated: record.estimated, unconditioned: record.unconditioned };
+    out.line(`registered build=${b.name} record=${path} ahpd_host=${derived.label} (${derived.source})`);
+  }
+  const entry = { sessionUri, build: build ? { name: String(build.name), record: String(build.record) } : null, host: derived.label, hostSource: derived.source, target: reg.target, command, spawnedAt: isoLocal() };
+  try {
+    const ledger = appendSpawnLedger(reg.stateDir, entry);
+    if (!build) out.line(`ledger: session=${sessionUri} build=null host=${derived.label}`);
+    return { build, ledger };
+  } catch (e) {
+    const msg = (e as Error).message;
+    if (build) { out.err(`WARNING: build record written, but the spawn ledger append failed: ${msg}`); return { build, ledger: null }; }
+    throw new CliError("registration-failed", `session ${sessionUri} WAS CREATED (no build block) but its spawn-ledger entry (build: null) could not be written: ${msg}.${notSent}`, { extra: { session: sessionUri, build: null, ledgerError: msg } });
+  }
 }
 
 /** Create one session from a ticketed spec file. Spec JSON:
@@ -683,21 +746,23 @@ async function cmdSpawn(rest: string[], out: Output): Promise<void> {
   const sessionUri = `ahp-session:/${randomUUID()}`;
   if (attempt) attempt.session = sessionUri;
   const connectorDir = stateDir();
+  const reg = preflightRegistration(spec, host, connectorDir);
   const result = await afterGates(out, dryRun, GATES_OFF_SPAWN, () => withSpawnGate(connectorDir, [sessionUri], dryRun, (gate) =>
     withHost(host, gate, async (client, tunnel) => {
       const params = buildCreateSessionParams(sessionUri, spec);
       out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(params)} specSha256=${specSha}`);
       const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, create: params, specSha256: specSha };
-      if (dryRun || !gate) { out.line("dry-run: nothing created"); return { ...head, ...bound }; }
+      if (dryRun || !gate) { out.line("dry-run: nothing created"); return { ...head, ...bound, build: registrationPreview(reg) }; }
       attempt?.intent();
       await client.request("createSession", params as never);
       attempt?.accepted();
+      const registered = registerSpawn(out, "spawn", sessionUri, reg);
       const { result } = await client.subscribe(sessionUri);
       const state = (result as { snapshot: { state: { status?: number; provider?: string } } }).snapshot.state;
       if (state) attempt?.verified();
       out.line(`created session=${sessionUri} provider=${state.provider ?? "?"} status=${state.status ?? "?"}`);
-      return { ...head, created: { session: sessionUri, provider: state.provider ?? null, status: state.status ?? null } };
-    })));
+      return { ...head, created: { session: sessionUri, provider: state.provider ?? null, status: state.status ?? null }, build: registered.build, ledger: registered.ledger };
+    }, registrationAfterPick(reg))));
   out.result(result);
 }
 /** One-connection spawn + first turn (observed host behaviour: the VS
@@ -734,6 +799,7 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
     attempt.params = { model: m?.id ?? null, effort: typeof effort === "string" ? effort : null, timeoutMs, attachSha256: loaded?.attachSha ?? null };
   }
   const connectorDir = stateDir();
+  const reg = preflightRegistration(spec, host, connectorDir);
   const result = await afterGates(out, dryRun, GATES_OFF_SPAWN, () => withSpawnGate(connectorDir, [sessionUri, chatUri], dryRun, (gate) =>
     withHost(host, gate, async (client, tunnel): Promise<Record<string, unknown>> => {
       const createParams = buildCreateSessionParams(sessionUri, spec);
@@ -741,10 +807,14 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
       const textSha = sha256Hex(text);
       out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(createParams)} then send textSha256=${textSha} chars=${text.length}${modelNote(model)}${spec.agent ? ` agent=${spec.agent}` : ""}`);
       const head: Record<string, unknown> = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, create: createParams, textSha256: textSha, chars: text.length, model: modelJson(model), agent: spec.agent ?? null, ...(loaded ? { attachSha256: loaded.attachSha } : {}) };
-      if (dryRun || !gate) { out.line("dry-run: nothing created, nothing sent"); return { ...head, ...bound }; }
+      if (dryRun || !gate) { out.line("dry-run: nothing created, nothing sent"); return { ...head, ...bound, build: registrationPreview(reg) }; }
       attempt?.intent();
       await client.request("createSession", createParams as never);
       attempt?.accepted();
+      // Registered before the first turn: a record-write failure stops here
+      // (session exists, nothing sent) — no unwatched build ever runs.
+      const registered = registerSpawn(out, "spawn-send", sessionUri, reg);
+      Object.assign(head, { build: registered.build, ledger: registered.ledger });
       const { result } = await client.subscribe(sessionUri);
       const state = (result as { snapshot: { state: SessionState } }).snapshot.state;
       const hasChat = Boolean(state.defaultChat ?? state.chats?.[0]?.resource);
@@ -788,7 +858,7 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
       // Settle timeout: exit 2, no extra stderr line (human-mode behaviour).
       if (timedOut) throw new CliError("timeout", `turn did not settle within ${timeoutMs}ms (status=${status})`, { exitCode: 2, extra: head, quietHuman: true });
       return head;
-    })));
+    }, registrationAfterPick(reg))));
   out.result(result);
 }
 /** List agents + models + per-model config schemas from root state (read-only).
