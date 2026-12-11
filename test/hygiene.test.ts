@@ -20,6 +20,10 @@ const FORBIDDEN: [string, RegExp][] = [
   ["build-tracking tag", /\bB\d+\b/],
 ];
 
+// The build registry's lane value is a fixed schema literal; it is spelled
+// on exactly one line (src/build-registry.ts REGISTRY_LANE) and exempt there.
+const SCHEMA_LITERAL = /^export const REGISTRY_LANE = "ahpd";$/;
+
 // Lines that name the sibling client as a deliberate public cross-link.
 const CROSS_LINK = /ahp-android-client|sibling to Hostline/;
 
@@ -46,6 +50,7 @@ test("sources, tests and docs are grep-clean for internal strings", () => {
         // public repo, linked on purpose); the internal-name ban covers
         // every other use.
         if (label === "internal project name" && CROSS_LINK.test(line)) continue;
+        if (label === "internal host name" && f === join("src", "build-registry.ts") && SCHEMA_LITERAL.test(line.trim())) continue;
         if (re.test(line)) hits.push(`${f}:${i + 1} ${label}: ${line.trim()}`);
       }
     });

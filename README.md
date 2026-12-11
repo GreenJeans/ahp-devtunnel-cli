@@ -24,6 +24,7 @@ a sibling to Hostline, not a part of it: same protocol, different job.
 - Watches a session live: `watch` streams its host actions as JSON lines (`--jsonl`), bounded by a target, a timeout or an event cap.
 - Reads a terminal: `term` prints a bounded snapshot with ANSI escapes stripped and secrets scrubbed.
 - Sends prompts, archives sessions, spawns new ones, and answers gates, each behind a sha256 ticket over the exact text.
+- Registers builds as a side effect of spawning: an optional `build` block in the spawn spec writes the build-registry record in the same action (artifact path checked against the host first); a spawn without one is logged in a local spawn ledger as `build: null`. See [docs/details.md](docs/details.md#build-registration-on-spawn).
 - Connects through VS Code Dev Tunnels, or direct to a host URL with the same tiers and gates.
 
 ## Safety model (the point of the tool)

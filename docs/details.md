@@ -380,6 +380,7 @@ Error codes (fixed set):
 | `sha-mismatch` | ticket / confirm / host-bound / attachment hash does not match |
 | `title-mismatch` | `--expect-title` canary failed |
 | `host-error` | Dev Tunnels / auth / host failure, tunnel offline or unknown, any other canary abort (busy chat, unknown agent, already archived, no snapshot, gate not open or changed, answer does not fit the gate) |
+| `registration-failed` | `spawn` / `spawn-send` created the session but could not write its build record (or, without a `build` block, its spawn-ledger line); the error carries `session` and the write failure — the session exists and is unregistered (`spawn-send` sends no first turn) |
 | `timeout` | verify timeout (outcome UNKNOWN — never retry), stop-and-send cancel did not clear, `wait` timeout (exit 2, including `--until gate`), `watch --until` timeout (exit 2), `spawn-send` settle timeout (exit 2), gateway timeout |
 
 Schemas (`?` = present only when applicable; `T|null` = may be null):
@@ -400,10 +401,11 @@ Schemas (`?` = present only when applicable; `T|null` = may be null):
 | `term` | `{ host, tunnelId, terminal: string, title: string\|null, cwd: string\|null, lifecycle: { status: string, exitCode?: number }\|null, isPty?: boolean, supportsCommandDetection?: boolean, truncated: boolean, lines: number, bytes: number, parts: [{ type: "unclassified", text } \| { type: "command", commandId?, commandLine: string, cwd?: string, output: string, isComplete?: boolean, exitCode?: number, durationMs?: number }] }` |
 | `prompt` / `send` | `{ dryRun: boolean, host, tunnelId, session, chat: string, textSha256: string, chars: number, mode: "immediate"\|"queue"\|"steer"\|"stop-and-send", pendingId?: string, cancelsTurn?: string, model: { id: string, effort?: string }\|null, agent?: { name, uri, modelPin? }, attachSha256?: string, attachChars?: number }` + dry-run: `envelope: { channel, mode, pendingId?, cancelsTurn?, preAction?, action }` (the exact object human mode prints) · live: `dispatched: { mode, sent: boolean, turnId?\|pendingId?: string, clientSeq?: number, verified?: boolean, cancelledTurnId?: string, cancelCleared?: boolean }` · `send` live: `gatesOff: true` · `send` dry-run: `hostScope: string, confirmSha256: string` (the host-bound ticket) |
 | `archive` | `{ dryRun: boolean, host, tunnelId, session, title: string, direction: "archive"\|"unarchive", ticketSha256: string, hostScope?: string }` (`hostScope` and a host-bound `ticketSha256` while a target policy is in force) + dry-run: `envelope: { channel, action }` · live: `dispatched: { direction, clientSeq: number, verified: boolean }` |
-| `spawn` | `{ dryRun: boolean, host, tunnelId, create: { channel, provider?, workingDirectories?, config?: object }, specSha256: string }` + dry-run: `hostScope: string, confirmSha256: string` · live: `created: { session: string, provider: string\|null, status: number\|null }, gatesOff: true` |
-| `spawn-send` | `{ dryRun: boolean, host, tunnelId, create, textSha256: string, chars: number, model: {id, effort?}\|null, agent: string\|null, attachSha256?: string }` + dry-run: `hostScope: string, confirmSha256: string` · live: `createdChat?: string, session, chat, turnId: string, verified: boolean, settled: { status: string, timedOut: boolean }, gatesOff: true` |
+| `spawn` | `{ dryRun: boolean, host, tunnelId, create: { channel, provider?, workingDirectories?, config?: object }, specSha256: string, build: Build\|null }` + dry-run: `hostScope: string, confirmSha256: string` · live: `created: { session: string, provider: string\|null, status: number\|null }, ledger: string\|null, gatesOff: true` |
+| `spawn-send` | `{ dryRun: boolean, host, tunnelId, create, textSha256: string, chars: number, model: {id, effort?}\|null, agent: string\|null, attachSha256?: string, build: Build\|null }` + dry-run: `hostScope: string, confirmSha256: string` · live: `ledger: string\|null, createdChat?: string, session, chat, turnId: string, verified: boolean, settled: { status: string, timedOut: boolean }, gatesOff: true` |
 | `answer` | `{ dryRun: boolean, hostScope: string, session, gate: string, gateKind: "input"\|"tool-confirmation", answerSha256: string, ticketSha256: string }` + dry-run: `envelope: { channel: null, action }` (no host contacted; channel and tool `turnId` are resolved live) · live: `host, tunnelId, chat: string, turnId: string, dispatched: { type, clientSeq: number, verified: boolean, resolution: string\|null }, gatesOff: true` |
 
+`Build` = `{ name, record: string (registry file path), ahpdHost: string, ahpdHostSource: "override"\|"tunnel"\|"env"\|"config"\|"hostname", hostClass: "mac"\|"linux", written: boolean }`; live adds `expectedMin: number, estimated: boolean, unconditioned: boolean`. `null` = the spec had no `build` block (see "Build registration on spawn").
 `Breakdown` = `{ idle, in_progress, input_needed, error, unknown: number }`.
 `Usage` = `{ inputTokens?, outputTokens?, cacheReadTokens?: number, model?: string, cost?: { amount: number, currency: string } }` —
 present only when the host reported usage; `cost` appears only when the
@@ -441,7 +443,7 @@ approved by reading the dry-run print, not by the hash.
 | `archive` (target policy present) | `--confirm-sha256` | `"<hostScope>\n<archive\|unarchive>\n<sessionUri>"` |
 | any of the above | `--attach-sha256` | attachment file UTF-8 string (separate hash, checked on live sends) |
 
-Spawn spec shape (JSON object): `{provider?, workingDirectories?: string[], config?: object, agent? (spawn-send)}`.
+Spawn spec shape (JSON object): `{provider?, workingDirectories?: string[], config?: object, agent? (spawn-send), build?: object}` (`build`: see "Build registration on spawn"; it is never sent to the host).
 A spec that is not a JSON object, a non-object `config`, a
 `workingDirectories` that is not an array of strings, or a non-string
 `provider`/`agent` is refused as a `usage` error after the hash check,
@@ -644,3 +646,64 @@ pipeline order and the secret scrubber.
   Tunnels GitHub App**, reused deliberately: the tool authenticates as
   that app (the same one VS Code uses for tunnels) rather than registering
   its own, so its tokens are accepted by the Dev Tunnels service.
+
+### Build registration on spawn
+
+A spawn spec (`spawn` and `spawn-send` alike) may carry an optional
+`build` block, covered by the spec ticket hash like every other field:
+
+```json
+{ "provider": "copilotcli",
+  "build": { "name": "demo-build", "room": "<room id>", "artifact": "/abs/path/DONE.md",
+             "doneCondition": "<verifiable condition>" | "none",
+             "expectedMin": 45, "ahpdHost": "<label>", "label": "<display label>" } }
+```
+
+- `name`, `room`, `artifact` (absolute path) and `doneCondition` are
+  required. `doneCondition` must be a non-empty string; the literal
+  `"none"` records a deliberately unconditioned build
+  (`unconditioned: true`). A missing or empty `doneCondition` — or any
+  other malformed or unknown key — is a `usage` error before any gate
+  file or network I/O.
+- `expectedMin` (positive integer) is optional; absent, the record is
+  stamped `expected_min: 60, estimated: false`.
+- `ahpdHost` and `label` are optional (`label` defaults to `name`).
+
+**Host label.** The record's `ahpd_host` is derived in this order, and
+its source is stamped as `ahpd_host_source`: `build.ahpdHost` →
+the Dev Tunnel's name when connected via a tunnel → the local host label
+(env `AHP_CLI_HOST_LABEL`, else the first line of `.host-label` in the
+state dir, else the OS hostname). An unrecognized label is not an error.
+
+**Artifact family.** A label that is exactly `mac` or ends in `-mac`
+(case-insensitive) is mac-class; every other label is linux-class. A
+mac-class host needs an artifact under `/Users/`; a linux-class host
+must not have one. A mismatch is a `usage` error naming the artifact and
+the host class, raised before any session is created (tunnel mode:
+after the tunnel is picked, before any socket opens). A Mac reached
+through a tunnel whose name is not mac-class needs `build.ahpdHost`.
+
+**Record.** In the same action that the host accepts `createSession`,
+the CLI writes `<registry>/<name>.json` (registry = env
+`AHP_BUILDS_DIR`, else `~/workspace/builds`) in the registry's schema:
+`name, lane, room_chat_id, label, workdir, log, session_name (= name),
+state: "running", started_at, finished_at: null, exit_code: null,
+wrapper_pid: null, expected_min, estimated, last_progress_at,
+last_signal: "registered", reported: false, done_condition, note,
+ahpd_session (the new session URI), artifact, ahpd_host`, plus
+`unconditioned, ahpd_host_source, ahpd_target` (the host scope actually
+connected to) and `registered_by`. A name whose existing record is still
+`running` is refused before any session; a finished record is replaced.
+`spawn-send` registers before sending the first turn.
+
+**Ledger.** Every live spawn appends one line to `.spawn-ledger.jsonl`
+in the state dir (0600): `{sessionUri, build: {name, record} | null,
+host, hostSource, target, command, spawnedAt}`. Without a `build` block
+this line (`build: null`) is the registration — a positive fact, not an
+absence.
+
+**Failure.** If the record (or, without a block, the ledger line) cannot
+be written after the session was created, the command exits non-zero
+with `registration-failed`, naming the created session URI and the write
+error; `spawn-send` does not send its first turn. Dry-runs validate and
+preview (`build.written: false`) but write nothing.
