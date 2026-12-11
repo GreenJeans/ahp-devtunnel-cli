@@ -159,7 +159,7 @@ test("spawn spec shape: malformed specs refuse as usage errors after the hash ch
 test("kill-switch gating: every host command refuses while disconnected, zero network, zero gate writes", async () => {
   const f = tmpFiles({ "text.md": TEXT, "spec.json": SPEC });
   const cmds: string[][] = [
-    ["probe"], ["sync", "--dry-run"], ["enrich"], ["health"],
+    ["probe"], ["sync", "--dry-run"], ["enrich"],
     ["prompt", "--tunnel", "t", "--session", SESSION_URI, "--text-file", f["text.md"], "--dry-run"],
     ["send", "--tunnel", "t", "--session", SESSION_URI, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(TEXT)],
     ["spawn", "--tunnel", "t", "--spec-file", f["spec.json"], "--ticket-sha256", sha256Hex(SPEC)],
@@ -175,6 +175,13 @@ test("kill-switch gating: every host command refuses while disconnected, zero ne
     assert.equal(r.out, "", argv[0]);
     assert.equal(r.fetches, 0, argv[0]); assert.deepEqual(r.connectorWrites, [], argv[0]);
   }
+  // health is the one exception to "empty stdout": it prints its state-dir
+  // roll-up first (a local read), then refuses with the same message.
+  const h = await runCli(["health"], ["disconnected"]);
+  assert.equal(h.exitCode, 1);
+  assert.match(h.out, /^state {4}.*\npolicy .*\nlatch .*\nswitch {3}DISCONNECTED \(state-dir flag\)\nlog /);
+  assert.equal(h.err, DISCONNECTED_MESSAGE);
+  assert.equal(h.fetches, 0); assert.deepEqual(h.connectorWrites, []);
 });
 
 test("kill-switch gating: connection reports state; connect/disconnect toggle the flag", async () => {

@@ -113,9 +113,9 @@ default port filled in) and compared normalized. While the file exists:
 - A command that names no target (`probe`, `models`, `agents`, `enrich`,
   `sync` without `--tunnel`/`--url`) is refused with `usage` instead of
   discovering a default host — discovery would need the network before the
-  target could be checked. `health`, which probes every tunnel and
-  `AHP_HEALTH_RIGS` host, is refused (`not-allowlisted`). `hosts` (a
-  Dev Tunnels listing that connects to no host) is unaffected.
+  target could be checked. `health` is scoped instead: it probes only
+  the policy's targets (see "Health"). `hosts` (a Dev Tunnels listing
+  that connects to no host) is unaffected.
 - In tunnel mode, after the tunnel list is fetched, a selector that matches
   more than one tunnel (one's id and another's name) is refused
   (`not-allowlisted`) instead of taking the first match.
@@ -216,8 +216,8 @@ An append-only JSON-lines log in the state directory, created mode 0600
 (an existing file is tightened to 0600, never widened; appends refuse to
 follow a symlink). One record per live mutation attempt, and one per
 envelope refusal of any command (off-policy target, missing target under
-a policy, latch, missing/wrong host-bound ticket, `health` under a
-policy). Successful reads and `--dry-run` runs are not logged.
+a policy, latch, missing/wrong host-bound ticket, an `AHP_HEALTH_RIGS`
+entry outside the policy). Successful reads and `--dry-run` runs are not logged.
 
 ```json
 {"ts":"2026-12-10T18:04:11.201Z","command":"send","host":"tunnel:client-box","session":"ahp-session:/…","ticket":"<sha256 hex>","params":{"mode":"immediate","model":null,"effort":null,"agent":null,"expectTitle":null,"attachSha256":null},"result":"ok","certainty":"verified","phase":"outcome","attempt":"<uuid>"}
@@ -253,8 +253,9 @@ still stands).
 ## Commands
 
 ```
-auth | hosts | health | probe [--tunnel <name|id> | --url <ws(s)://host:port>]
+auth | hosts | probe [--tunnel <name|id> | --url <ws(s)://host:port>]
                                              # --json on every data/write command: see "JSON output"
+health [--rigs-only] [--token-file <path>]   # state-dir roll-up + every in-scope host (see "Health")
 sync --dry-run [--tunnel <name|id>]          # mapped session JSON (no writes)
 enrich [--tunnel <name|id>]                  # per-session digests -> JSON file
 read --tunnel <id> --session <uri> [--turns <n>] [--out <path>]
@@ -335,6 +336,57 @@ AHP_DEVTUNNEL_TOKEN=… ahp-devtunnel-cli read --url wss://agents.example.net --
   both `host` and `tunnelId` in `--json` — so JSON shapes are identical
   across modes. Sync/enrich external keys become `<url label>::<session URI>`.
 
+## Health
+
+`health [--rigs-only] [--token-file <path>] [--json]` is a read: it opens
+no write gate and creates nothing (not even a missing state directory).
+
+1. **State-directory roll-up, first, always** — a local read: the
+   resolved directory and where it came from; the target policy (none /
+   in force with its tunnel and url *counts* / malformed — never the
+   targets themselves); the `.read-only` latch; the kill switch and which
+   flag holds it (state dir, legacy package root, or both; a directory
+   pinned with `AHP_DEVTUNNEL_HOME` ignores the legacy flag); and the
+   action log: the last 20 distinct attempts counted by result and
+   certainty (an intent with no outcome counts as `unknown` / `UNKNOWN`),
+   the latest timestamp, unparseable lines, and whether older entries
+   were left out. Only the last 64 KiB of the log is read, and a
+   symlinked log is reported, not followed. No host, session, ticket, or
+   parameter value is printed.
+2. **Refusals, before any I/O**, each with the roll-up attached (human
+   mode prints the roll-up, then the error on stderr; exit 1): the kill
+   switch (`disconnected`, checked first), a malformed policy
+   (`not-allowlisted`), an `AHP_HEALTH_RIGS` entry that is invalid or
+   not a policy url while a policy is in force (`not-allowlisted`), and a
+   configured token that is empty, malformed, or unreadable (`usage`).
+3. **Tunnels** — only when in scope: not with `--rigs-only`, and not when
+   a policy is in force that lists no tunnel. Otherwise: one sign-in read
+   and **one** tunnel list call; with no policy every agent-host tunnel
+   is probed, under a policy only its tunnel selectors are (a selector
+   matching two tunnels refuses the run before any host is contacted; one
+   matching none is reported `not-found`; unlisted tunnels on the account
+   are never printed). Out of scope means no sign-in read, no token
+   refresh, and no Dev Tunnels call at all.
+4. **Rigs** (direct-WebSocket hosts): under a policy, the policy's `url`
+   targets — `AHP_HEALTH_RIGS` may name a subset of them (compared
+   normalized); with no policy, `AHP_HEALTH_RIGS` (comma-separated
+   `ws(s)://` URLs). Rig URLs follow the `--url` rules (see "Direct
+   connection mode") and are printed normalized; with no policy an
+   invalid entry is reported as `<invalid-url>` — its text is never
+   echoed. Rigs are probed concurrently through the direct transport,
+   each bounded at 5 s for open + initialize, and printed in input order
+   with their auth mode:
+   - a token is configured (`--token-file`, else `AHP_DEVTUNNEL_TOKEN`):
+     it is sent as `Authorization: Bearer` to **every** rig probed. With
+     no policy in force that is every `AHP_HEALTH_RIGS` host, so list
+     only hosts that should receive that token (or use a policy);
+   - no token configured: only loopback IP literals (`127.0.0.0/8`,
+     `::1`) are probed, with no Authorization header (`auth: "none"`);
+     any other rig is an error on its own line, and no socket is opened.
+
+Per-host and per-rig failures are reported on their line and do not
+change the exit code.
+
 `--model`/`--effort` and `--agent` select per message (protocol
 `ModelSelection` / `AgentSelection`). Agent names resolve against the
 target session's customizations at plan time; an unknown agent aborts —
@@ -380,7 +432,7 @@ Error codes (fixed set):
 | `usage` | bad/missing/unknown flag, unknown command, unreadable input file, invalid spec or answer JSON, `answer --tunnel` given something other than the picked tunnel's id, no target named while a target policy is in force, a live `send`/`spawn`/`spawn-send` without `--confirm-sha256` under a policy, live `prompt` under a policy |
 | `disconnected` | the kill-switch is off (`.disconnected` present) |
 | `gate-disabled` | `.write-enabled` absent, a stale `.write-enabled` blocks opening the gate, the `.read-only` latch is set, or the transport refused a frame |
-| `not-allowlisted` | session not in `.write-sessions`; target not in `.target-policy.json` (or the policy is malformed, or the tunnel selector is ambiguous under it); `health` while a policy is in force |
+| `not-allowlisted` | session not in `.write-sessions`; target not in `.target-policy.json` (or the policy is malformed, or the tunnel selector is ambiguous under it); `health` with an `AHP_HEALTH_RIGS` entry that is invalid or not a policy url while a policy is in force |
 | `sha-mismatch` | ticket / confirm / host-bound / attachment hash does not match |
 | `title-mismatch` | `--expect-title` canary failed |
 | `host-error` | Dev Tunnels / auth / host failure, tunnel offline or unknown, any other canary abort (busy chat, unknown agent, already archived, no snapshot, gate not open or changed, answer does not fit the gate) |
@@ -392,7 +444,7 @@ Schemas (`?` = present only when applicable; `T|null` = may be null):
 | command | result object |
 |---|---|
 | `hosts` | `{ tunnels: [{ name: string, tunnelId: string, clusterId: string, online: boolean, protocolVersion: number, hostConnectionCount: number, ports: number[] }] }` |
-| `health` | `{ hosts: [{ host, tunnelId, protocolVersion: number, state: "online"\|"offline"\|"probe-failed", ahpProtocolVersion?: string\|null, sessionCount?: number, breakdown?: Breakdown, error?: string }], rigs: [{ url, ok: boolean, protocolVersion?: string\|null, agents?: number\|null, error?: string }], rigsConfigured: boolean }` |
+| `health` | `{ stateDir: StateRollup, tunnelSweep: boolean, hosts: [{ host, tunnelId?, protocolVersion?: number, state: "online"\|"offline"\|"probe-failed"\|"not-found", ahpProtocolVersion?: string\|null, sessionCount?: number, breakdown?: Breakdown, error?: string }], rigs: [{ url: string, auth?: "bearer"\|"none", ok: boolean, protocolVersion?: string\|null, agents?: number\|null, error?: string }], rigsConfigured: boolean }` — `url` is the normalized URL, or `"<invalid-url>"`; a `not-found` host carries only `host` (the policy selector). A whole-run `health` error (`disconnected`, `not-allowlisted`, `usage`, …) carries `stateDir` too. `StateRollup` = `{ dir, source: "env"\|"xdg"\|"platform"\|"legacy", policy: { state: "none"\|"in-force"\|"malformed", path, tunnelCount: number\|null, urlCount: number\|null }, readOnly: boolean, disconnected: { active: boolean, source: "state-dir"\|"legacy"\|"both"\|"none" }, actionLog: { present: boolean, windowAttempts: number, truncated: boolean, parseErrors: number, lastTs: string\|null, byResult: { ok, refused, error, unknown }, byCertainty: { verified, reported, UNKNOWN }, error?: string } }` |
 | `probe` | `{ host: string, tunnelId: string, protocolVersion: string\|null, sessionCount: number, breakdown: Breakdown, archived: number }` |
 | `sync --dry-run` | probe fields + `{ dryRun: true, sessions: [{ externalKey: string, isArchived: boolean, sessionRecord: object }] }` (`sessions` = the array human mode prints) |
 | `enrich` | `{ targeted?: { sessionsFile: string, sessions: number }, hosts: [{ host, tunnelId, online: boolean, enriched?, openQuestions?, withPrLinks?, withUnaddressed?, failed?: number }], out: string, total: number }` — the digests themselves still go to the `--out` file; each digest entry also carries `usage: { lastTurn: Usage\|null, turnsWithUsage, inputTokens, outputTokens, cacheReadTokens: number }`, `customizations: Context[]` and `mcpServers: Context[]` |

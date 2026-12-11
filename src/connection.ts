@@ -38,6 +38,15 @@ export function isDisconnected(flagPath?: string, o: StateDirEnv = {}): boolean 
   if (homePinned(o)) return existsSync(defaultFlagPath(o));
   return existsSync(defaultFlagPath(o)) || existsSync(legacyFlagPath(o));
 }
+/** Which flag(s) hold the kill-switch off, with the same scoping as
+ *  isDisconnected(): a pinned state dir (AHP_DEVTUNNEL_HOME) never sees the
+ *  legacy flag. Read-only (never creates the state dir). */
+export type DisconnectedSource = "state-dir" | "legacy" | "both" | "none";
+export function disconnectedSource(o: StateDirEnv = {}): DisconnectedSource {
+  const dir = existsSync(defaultFlagPath(o));
+  const legacy = !homePinned(o) && existsSync(legacyFlagPath(o));
+  return dir && legacy ? "both" : dir ? "state-dir" : legacy ? "legacy" : "none";
+}
 /** Throws DisconnectedError when the kill-switch is off. Call before any network work. */
 export function assertConnected(flagPath?: string, o: StateDirEnv = {}): void {
   if (isDisconnected(flagPath, o)) throw new DisconnectedError();

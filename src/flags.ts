@@ -11,6 +11,8 @@ export interface CommandFlags {
   /** Boolean switches (no value). */
   bools: readonly string[];
   usage: string;
+  /** Extra text for `help <command>` / `<command> --help` (after the usage line). */
+  notes?: string;
 }
 
 const T = "--tunnel";
@@ -26,7 +28,23 @@ const MODEL = ["--model", "--effort"] as const;
 export const COMMANDS: Record<string, CommandFlags> = {
   auth: { values: [], bools: [], usage: "ahp-devtunnel-cli auth" },
   hosts: { values: [], bools: ["--json"], usage: "ahp-devtunnel-cli hosts [--json]" },
-  health: { values: [], bools: ["--json"], usage: "ahp-devtunnel-cli health [--json]" },
+  health: {
+    values: ["--token-file"], bools: ["--rigs-only", "--json"], usage: "ahp-devtunnel-cli health [--rigs-only] [--token-file <path>] [--json]",
+    notes: [
+      "Prints the state-directory roll-up first (target policy, read-only latch, kill switch, recent action-log outcomes), then probes:",
+      "  tunnels  every agent-host Dev Tunnel on the account, or only the target policy's tunnels when a policy is in force;",
+      "           skipped (no sign-in read, no Dev Tunnels call) with --rigs-only or when the policy lists no tunnel",
+      "  rigs     direct-WebSocket hosts: the target policy's url targets when a policy is in force (AHP_HEALTH_RIGS may name",
+      "           a subset of them; any other entry refuses the run), else AHP_HEALTH_RIGS (comma-separated ws(s):// URLs)",
+      "Rig auth: the --token-file token, else AHP_DEVTUNNEL_TOKEN, is sent as Authorization: Bearer to EVERY rig probed — with",
+      "no policy in force that is every AHP_HEALTH_RIGS host. With no token configured, only loopback IP literals",
+      "(127.0.0.0/8, ::1) are probed, unauthenticated; any other rig is reported as an error without connecting.",
+      "A configured token that is empty, malformed, or unreadable is a usage error before any connection.",
+      "Changed: rig URLs follow the --url rules (wss:// for host names; ws:// only to loopback/private IP literals; no",
+      "userinfo/query/fragment) — a ws:// rig naming a host name is rejected as a usage-rule error, and a non-loopback rig",
+      "with no token configured is an error for that rig (both were probed unauthenticated before).",
+    ].join("\n"),
+  },
   connect: { values: [], bools: [], usage: "ahp-devtunnel-cli connect" },
   disconnect: { values: [], bools: [], usage: "ahp-devtunnel-cli disconnect" },
   connection: { values: [], bools: [], usage: "ahp-devtunnel-cli connection" },

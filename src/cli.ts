@@ -10,7 +10,7 @@ import { GitHubDeviceAuth, Secret } from "./github-device-auth.js";
 import { DevTunnelsClient, isOnline, type TunnelInfo } from "./devtunnels-client.js";
 import { openTunnelTransport } from "./tunnel-transport.js";
 import { openDirectTransport } from "./direct-transport.js";
-import { parseDirectUrl, resolveDirectToken, type DirectTarget } from "./direct.js";
+import { isLoopbackLiteral, parseDirectUrl, resolveDirectToken, TOKEN_ENV, type DirectTarget } from "./direct.js";
 import type { AhpTransport } from "@microsoft/agent-host-protocol/client";
 import { decodeStatus, mapSession, statusBreakdown, toSessionRecordArgs, type MappedSession } from "./map-session.js";
 import type { SessionState } from "@microsoft/agent-host-protocol";
@@ -26,9 +26,10 @@ import { archiveTicketSha, dispatchArchive, planArchive } from "./archive.js";
 import { WAIT_TARGETS, waitForGate, waitForSessionStatus, type WaitTarget } from "./wait.js";
 import { collectFanout, formatFanout } from "./fanout.js";
 import { formatProbeLine } from "./probe.js";
-import WebSocket from "ws";
 import { COMMANDS, FlagError, validateFlags } from "./flags.js";
-import { resolveStateDir, stateDir, statePath } from "./state-dir.js";
+import { resolveStateDir, stateDir, statePath, stateReadPath } from "./state-dir.js";
+import { formatRollup, INVALID_RIG, resolveRigs, RIGS_ENV, stateRollup, type StateRollup } from "./health.js";
+import { GatewayTimeout } from "./tunnel-gateway.js";
 import { classifyError, CliError, closeJsonLines, emitJsonLine, Output, reportError, resetJsonWriter } from "./json-output.js";
 import { formatWatchLine, runWatch, type WatchLine } from "./watch.js";
 import { DEFAULT_TERM_BYTES, DEFAULT_TERM_LINES, fetchTerminal, isTerminalUri, renderTerminal } from "./terminal.js";
@@ -180,14 +181,18 @@ async function resolveHost(rest: string[]): Promise<HostSel> {
   const { token } = await resolveDirectToken(tokenFile);
   return { kind: "direct", target, token };
 }
-/** Initialize over an open transport, run fn, always shut down. */
-async function runClient<T>(transport: AhpTransport, fn: (client: AhpClient, init: unknown) => Promise<T>): Promise<T> {
+/** Initialize over an open transport, run fn, always shut down.
+ *  `initTimeoutMs` bounds the initialize round-trip (timeout error). */
+async function runClient<T>(transport: AhpTransport, fn: (client: AhpClient, init: unknown) => Promise<T>, initTimeoutMs?: number): Promise<T> {
   const client = new AhpClient(transport);
+  let timer: NodeJS.Timeout | undefined;
   try {
     client.connect();
-    const init = await initClient(client);
+    const initP = initClient(client);
+    const init = initTimeoutMs === undefined ? await initP
+      : await Promise.race([initP, new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new GatewayTimeout("initialize")), initTimeoutMs); })]);
     return await fn(client, init);
-  } finally { await client.shutdown().catch(() => {}); }
+  } finally { clearTimeout(timer); await client.shutdown().catch(() => {}); }
 }
 /** Open a direct transport (kill-switch checked inside) and run fn. */
 async function withDirect<T>(host: Extract<HostSel, { kind: "direct" }>, gate: WriteGate | undefined, fn: (client: AhpClient, init: unknown) => Promise<T>): Promise<T> {
@@ -223,10 +228,12 @@ async function fetchSessions(host: HostSel): Promise<{ tunnel: HostLabel; sessio
       return { tunnel: label, sessions: items.map((s) => mapSession(label, s)), protocolVersion: (init as { protocolVersion?: string } | undefined)?.protocolVersion };
     });
   }
-  const sel = host.sel;
   const token = await access();
-  const list = await tunnels.listAgentHostTunnels(token);
-  const tunnel = pick(list, sel);
+  const tunnel = pick(await tunnels.listAgentHostTunnels(token), host.sel);
+  return { tunnel, ...await tunnelSessions(token, tunnel) };
+}
+/** Sessions on one already-listed tunnel (no second list call). */
+async function tunnelSessions(token: Secret, tunnel: TunnelInfo): Promise<{ sessions: MappedSession[]; protocolVersion: string | undefined }> {
   const target = await tunnels.resolveConnectTarget(token, tunnel); // fresh connect token per connect
   const { transport } = await openTunnelTransport(target);
   const client = new AhpClient(transport);
@@ -235,7 +242,7 @@ async function fetchSessions(host: HostSel): Promise<{ tunnel: HostLabel; sessio
     const init = await initClient(client);
     const protocolVersion = (init as { protocolVersion?: string } | undefined)?.protocolVersion;
     const items = await listAllSessions(client);
-    return { tunnel, sessions: items.map((s) => mapSession({ tunnelId: tunnel.tunnelId, name: tunnel.name }, s)), protocolVersion };
+    return { sessions: items.map((s) => mapSession({ tunnelId: tunnel.tunnelId, name: tunnel.name }, s)), protocolVersion };
   } finally { await client.shutdown().catch(() => {}); }
 }
 /** probe/sync JSON summary (same facts as formatProbeLine). */
@@ -1297,22 +1304,122 @@ async function cmdAttend(rest: string[], out: Output): Promise<void> {
     lock.release();
   }
 }
-/** One table: every tunnel host (online?, session counts) + any direct-ws
- *  WebSocket hosts listed in AHP_HEALTH_RIGS (comma-separated ws:// URLs). */
-async function cmdHealth(out: Output): Promise<void> {
-  gateHostCommands();
-  // health probes every tunnel plus AHP_HEALTH_RIGS with no target of its
-  // own, so it cannot be held to a target policy: refuse before any I/O.
-  const policy = loadTargetPolicy(resolveStateDir().dir);
-  if (policy) throw new EnvelopeRefusal("not-allowlisted", `health: a target policy is in force (${policy.path}) — health probes every host and is refused; use probe --tunnel/--url for a listed target`);
-  const token = await access();
+/** Per-rig bound on open + initialize (the rigs are probed concurrently). */
+const RIG_TIMEOUT_MS = 5000;
+/** Health (READ tier; creates no state). In order:
+ *  1. the state-dir roll-up — assembled and printed first, always (pure
+ *     local read; src/health.ts);
+ *  2. pre-IO refusals: kill switch, then a malformed target policy, then a
+ *     rig list that conflicts with the policy, then a configured token that
+ *     is empty/malformed/unreadable — each carries the roll-up;
+ *  3. the tunnel sweep, only when tunnels are in scope (not --rigs-only,
+ *     and the policy, if any, lists a tunnel): one sign-in read, ONE tunnel
+ *     list call, then only the policy's tunnels (or every listed tunnel
+ *     with no policy);
+ *  4. the rigs (policy urls, else AHP_HEALTH_RIGS), concurrently, each over
+ *     the direct transport with a 5s bound: Bearer when a token is
+ *     configured; with none, loopback IP literals only (unauthenticated),
+ *     and every other rig is a per-rig error with no socket opened. */
+async function cmdHealth(rest: string[], out: Output): Promise<void> {
+  const arg = argOf(rest);
+  const rigsOnly = rest.includes("--rigs-only");
+  const tokenFile = arg("--token-file");
+  const { rollup, policy, policyError } = stateRollup();
+  for (const l of formatRollup(rollup)) out.line(l);
+  try {
+    if (rollup.disconnected.active) throw new DisconnectedError();
+    if (policyError) throw policyError;
+    activePolicy = policy;
+    const rigList = resolveRigs(policy, process.env[RIGS_ENV]);
+    const tunnelScope = !rigsOnly && (!policy || policy.tunnels.size > 0);
+    const token = tokenFile !== undefined || process.env[TOKEN_ENV] !== undefined ? await healthToken(tokenFile) : undefined;
+    const hosts: Record<string, unknown>[] = tunnelScope ? await healthTunnels(policy, out) : [];
+    if (!tunnelScope) out.line(`(tunnel sweep skipped: ${rigsOnly ? "--rigs-only" : "the target policy lists no tunnel"} — no sign-in read, no Dev Tunnels call)`);
+    const authMode = token ? "bearer" : "none";
+    const settled = await Promise.allSettled(rigList.map(async (r): Promise<{ line: string; rec: Record<string, unknown> }> => {
+      if (r.kind === "invalid") return { line: `rig      ${INVALID_RIG} — ${r.reason}`, rec: { url: INVALID_RIG, ok: false, error: r.reason } };
+      const { url } = r.target;
+      if (!token && !isLoopbackLiteral(new URL(url).hostname)) {
+        const error = `no connection token configured — only loopback IP literals are probed without one (pass --token-file <path> or set ${TOKEN_ENV})`;
+        return { line: `rig      ${url} [none] — error: ${error}`, rec: { url, auth: authMode, ok: false, error } };
+      }
+      try {
+        const init = await probeRig(r.target, token);
+        return { line: `rig      ${url} [${authMode}] — negotiated ${init.protocolVersion ?? "?"} agents=${init.agents ?? "?"}`, rec: { url, auth: authMode, ok: true, ...init } };
+      } catch (e) {
+        const error = e instanceof Error ? e.message : String(e);
+        return { line: `rig      ${url} [${authMode}] — error: ${error}`, rec: { url, auth: authMode, ok: false, error } };
+      }
+    }));
+    const rigs: Record<string, unknown>[] = [];
+    for (const s of settled) {
+      // The per-rig function catches everything; a rejection here is a bug, still reported per rig.
+      const v = s.status === "fulfilled" ? s.value : { line: `rig      ${INVALID_RIG} — error: ${String(s.reason)}`, rec: { url: INVALID_RIG, ok: false, error: String(s.reason) } };
+      out.line(v.line); rigs.push(v.rec);
+    }
+    if (!rigList.length) {
+      out.line(policy
+        ? "(no direct-ws rigs: the target policy lists no url target)"
+        : `(no direct-ws rigs configured — set ${RIGS_ENV}=wss://host[:port][,…] (ws:// for loopback/private IP literals) to include direct-WebSocket hosts)`);
+    }
+    out.result({ stateDir: rollup, tunnelSweep: tunnelScope, hosts, rigs, rigsConfigured: rigList.length > 0 });
+  } catch (e) {
+    throw withRollup(e, rollup);
+  }
+}
+/** A whole-run health failure carries the roll-up (`stateDir`) in its
+ *  --json error object. CliErrors (incl. envelope refusals) keep their
+ *  class; anything else is classified as main() would, then wrapped. */
+function withRollup(e: unknown, rollup: StateRollup): unknown {
+  if (e instanceof CliError) { e.extra = { ...(e.extra ?? {}), stateDir: rollup }; return e; }
+  const c = classifyError(e);
+  return new CliError(c.code, c.message, { exitCode: c.exitCode, extra: { ...(c.extra ?? {}), stateDir: rollup }, jsonMessage: c.jsonMessage, stderrOnly: c.stderrOnly, quietHuman: c.quietHuman });
+}
+/** health's rig token (--token-file, else AHP_DEVTUNNEL_TOKEN), resolved
+ *  only when one is configured. Any problem with a configured token is a
+ *  usage error before any I/O — never a silent fall back to no token. */
+async function healthToken(tokenFile: string | undefined): Promise<Secret> {
+  try { return (await resolveDirectToken(tokenFile)).token; }
+  catch (e) {
+    if (e instanceof CliError) throw e;
+    const errno = (e as { code?: unknown } | null)?.code;
+    throw new CliError("usage", `--token-file ${tokenFile}: unreadable (${typeof errno === "string" ? errno : "read error"})`);
+  }
+}
+/** One rig: direct transport (Bearer, or none for a loopback literal),
+ *  initialize, done — open + initialize bounded by RIG_TIMEOUT_MS. */
+async function probeRig(target: DirectTarget, token: Secret | undefined): Promise<{ protocolVersion: string | null; agents: number | null }> {
+  const deadline = Date.now() + RIG_TIMEOUT_MS;
+  const transport = await openDirectTransport(target, { token, timeoutMs: RIG_TIMEOUT_MS });
+  return runClient(transport, async (_client, init) => {
+    const r = (init ?? {}) as { protocolVersion?: unknown; agents?: unknown; snapshots?: { resource?: unknown; state?: { agents?: unknown } }[] };
+    const agents = Array.isArray(r.agents) ? r.agents
+      : (Array.isArray(r.snapshots) ? r.snapshots.find((x) => x?.resource === "ahp-root://")?.state?.agents : undefined);
+    return { protocolVersion: typeof r.protocolVersion === "string" ? r.protocolVersion : null, agents: Array.isArray(agents) ? agents.length : null };
+  }, Math.max(1, deadline - Date.now()));
+}
+/** The tunnel sweep: one sign-in read (never creates the state dir), ONE
+ *  tunnel list call. Under a policy only its tunnel selectors are probed —
+ *  each must match at most one listed tunnel (checked for all of them
+ *  before any host is contacted); one that matches none is reported
+ *  `not-found`; unlisted account tunnels are never printed. */
+async function healthTunnels(policy: TargetPolicy | null, out: Output): Promise<Record<string, unknown>[]> {
+  const token = await freshAccessToken(stateReadPath(".tokens.json"), auth);
   const list = await tunnels.listAgentHostTunnels(token);
-  const hosts: Record<string, unknown>[] = [];
-  for (const t of list) {
+  let targets: { sel?: string; tunnel?: TunnelInfo }[];
+  if (policy) {
+    for (const sel of policy.tunnels) assertUnambiguousPick(list, sel);
+    targets = [...policy.tunnels].map((sel) => ({ sel, tunnel: list.find((x) => x.tunnelId === sel || x.name === sel) }));
+  } else targets = list.map((tunnel) => ({ tunnel }));
+  const hosts: Record<string, unknown>[] = []; const seen = new Set<string>();
+  for (const { sel, tunnel: t } of targets) {
+    if (!t) { out.line(`missing  ${sel}  — in the target policy, not found among the account's agent-host tunnels`); hosts.push({ host: sel, state: "not-found" }); continue; }
+    if (seen.has(t.tunnelId)) continue; // the policy names one tunnel by both id and name
+    seen.add(t.tunnelId);
     const base = { host: t.name, tunnelId: t.tunnelId, protocolVersion: t.protocolVersion };
     if (!isOnline(t)) { out.line(`offline  ${t.name}  id=${t.tunnelId} protocolv${t.protocolVersion}`); hosts.push({ ...base, state: "offline" }); continue; }
     try {
-      const { sessions, protocolVersion } = await fetchSessions({ kind: "tunnel", sel: t.tunnelId });
+      const { sessions, protocolVersion } = await tunnelSessions(token, t);
       const b = statusBreakdown(sessions);
       out.line(`online   ${t.name}  id=${t.tunnelId} protocolv${t.protocolVersion} — ${sessions.length} sessions: ${b.input_needed} input-needed, ${b.in_progress} in-progress, ${b.idle} idle, ${b.error} error`);
       hosts.push({ ...base, state: "online", ahpProtocolVersion: protocolVersion ?? null, sessionCount: sessions.length, breakdown: b });
@@ -1322,29 +1429,7 @@ async function cmdHealth(out: Output): Promise<void> {
       hosts.push({ ...base, state: "probe-failed", error: msg });
     }
   }
-  const rigsEnv = (process.env.AHP_HEALTH_RIGS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-  const rigs: Record<string, unknown>[] = [];
-  for (const url of rigsEnv) {
-    const { line, rec } = await new Promise<{ line: string; rec: Record<string, unknown> }>((resolve) => {
-      const ws = new WebSocket(url);
-      const done = (line: string, rec: Record<string, unknown>) => { try { ws.close(); } catch { /* noop */ } resolve({ line, rec: { url, ...rec } }); };
-      const timer = setTimeout(() => done(`rig      ${url} — no answer in 5s`, { ok: false, error: "no answer in 5s" }), 5000);
-      ws.once("error", (e) => { clearTimeout(timer); done(`rig      ${url} — error: ${e.message}`, { ok: false, error: e.message }); });
-      ws.once("open", () => ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientId: `${CLIENT_ID_PREFIX}-health`, protocolVersions: VERSIONS, clientInfo: CLIENT_INFO } })));
-      ws.once("message", (data) => {
-        clearTimeout(timer);
-        try {
-          const msg = JSON.parse(data.toString()) as { result?: { protocolVersion?: string; agents?: unknown[] }; error?: { message?: string } };
-          if (msg.error) done(`rig      ${url} — initialize error: ${msg.error.message ?? "unknown"}`, { ok: false, error: `initialize error: ${msg.error.message ?? "unknown"}` });
-          else done(`rig      ${url} — negotiated ${msg.result?.protocolVersion ?? "?"} agents=${msg.result?.agents?.length ?? "?"}`, { ok: true, protocolVersion: msg.result?.protocolVersion ?? null, agents: msg.result?.agents?.length ?? null });
-        } catch { done(`rig      ${url} — unparseable initialize reply`, { ok: false, error: "unparseable initialize reply" }); }
-      });
-    });
-    out.line(line);
-    rigs.push(rec);
-  }
-  if (!rigsEnv.length) out.line("(no direct-ws rigs configured — set AHP_HEALTH_RIGS=ws://host:port[,…] to include direct-WebSocket hosts)");
-  out.result({ hosts, rigs, rigsConfigured: rigsEnv.length > 0 });
+  return hosts;
 }
 const HELP = new Set(["--help", "-h", "help"]);
 /** package.json version (one level up from src/ or dist/). */
@@ -1371,6 +1456,11 @@ export function generalUsage(): string {
     `State directory: ${dir} (override with AHP_DEVTUNNEL_HOME)`,
   ].join("\n");
 }
+/** One command's help: its usage line, plus its notes when it has any. */
+function commandHelp(cmd: string): string {
+  const c = COMMANDS[cmd];
+  return c.notes ? `Usage: ${c.usage}\n\n${c.notes}` : `Usage: ${c.usage}`;
+}
 /** Entry point. Exported (with argv injectable) so tests can drive the
  *  guard paths in-process; the module itself has no side effects on import.
  *  Every failure is rendered here (reportError): human mode prints the
@@ -1390,14 +1480,14 @@ async function dispatch(cmd: string | undefined, rest: string[], out: Output): P
   // --help / --version: exit 0, no gates, no state dir created, no I/O.
   if (cmd === undefined || HELP.has(cmd)) {
     const sub = cmd === "help" ? rest.find((a) => a !== "--json") : undefined;
-    const text = sub && Object.hasOwn(COMMANDS, sub) ? `Usage: ${COMMANDS[sub].usage}` : generalUsage();
+    const text = sub && Object.hasOwn(COMMANDS, sub) ? commandHelp(sub) : generalUsage();
     out.line(text);
     out.result({ usage: text });
     return;
   }
   if (cmd === "--version" || cmd === "-V") { out.line(packageVersion()); out.result({ version: packageVersion() }); return; }
   if (Object.hasOwn(COMMANDS, cmd) && rest.some((a) => a === "--help" || a === "-h")) {
-    const text = `Usage: ${COMMANDS[cmd].usage}`;
+    const text = commandHelp(cmd);
     out.line(text); out.result({ command: cmd, usage: text }); return;
   }
   if (!Object.hasOwn(COMMANDS, cmd)) throw new CliError("usage", `unknown command: ${cmd}`, { stderrOnly: generalUsage() });
@@ -1477,7 +1567,7 @@ async function runCommand(cmd: string, rest: string[], out: Output): Promise<voi
   if (cmd === "term") return cmdTerm(rest, out);
   if (cmd === "answer") return cmdAnswer(rest, out);
   if (cmd === "attend") return cmdAttend(rest, out);
-  if (cmd === "health") return cmdHealth(out);
+  if (cmd === "health") return cmdHealth(rest, out);
   throw new CliError("usage", `unknown command: ${cmd}`, { stderrOnly: generalUsage() });
 }
 /** True when this module is the process entry (node/tsx src/cli.ts, or a

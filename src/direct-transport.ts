@@ -2,7 +2,8 @@
  *  Same frame handling and capability check as the tunnel transport (the
  *  send path refuses anything outside the READ tier unless a WriteGate
  *  allows it), minus the Dev Tunnels parts: no gateway handshake, no
- *  tunnel auth header. The host's token rides as `Authorization: Bearer`.
+ *  tunnel auth header. The host's token rides as `Authorization: Bearer`;
+ *  with no token, only a loopback IP literal may be reached.
  *  No proxy: the socket goes straight to the URL's host and port. */
 import WebSocket from "ws";
 import type { AhpTransport } from "@microsoft/agent-host-protocol/client";
@@ -11,19 +12,26 @@ import { GatewayTimeout } from "./tunnel-gateway.js";
 import type { WriteGate } from "./capability.js";
 import { assertConnected } from "./connection.js";
 import type { Secret } from "./github-device-auth.js";
-import type { DirectTarget } from "./direct.js";
+import { isLoopbackLiteral, TOKEN_ENV, type DirectTarget } from "./direct.js";
+import { CliError } from "./json-output.js";
 
 /** The tunnel transport's frame/queue/capability logic is transport-
  *  agnostic (it wraps an already-open `ws`); direct mode reuses it as-is. */
 export class DirectTransport extends TunnelTransport implements AhpTransport {}
 
-export interface DirectOpenOptions { token: Secret; writeGate?: WriteGate; timeoutMs?: number; flagPath?: string; }
+/** `token` omitted = an unauthenticated connection: allowed only to a
+ *  loopback IP literal (checked here, before any socket), and sent with no
+ *  Authorization header at all (never an empty Bearer). */
+export interface DirectOpenOptions { token?: Secret; writeGate?: WriteGate; timeoutMs?: number; flagPath?: string; }
 
 export async function openDirectTransport(target: DirectTarget, opts: DirectOpenOptions): Promise<DirectTransport> {
   // Kill-switch: refuse before any socket exists, exactly as tunnel mode does.
   assertConnected(opts.flagPath);
+  if (!opts.token && !isLoopbackLiteral(new URL(target.url).hostname)) {
+    throw new CliError("usage", `${target.label}: no connection token — an unauthenticated connection is allowed only to a loopback IP literal (127.0.0.0/8, ::1); pass --token-file <path> or set ${TOKEN_ENV}`);
+  }
   const timeoutMs = opts.timeoutMs ?? 30000;
-  const ws = new WebSocket(target.url, { headers: { Authorization: `Bearer ${opts.token.reveal()}` } });
+  const ws = new WebSocket(target.url, opts.token ? { headers: { Authorization: `Bearer ${opts.token.reveal()}` } } : {});
   const queued: string[] = [];
   ws.on("message", (data: WebSocket.RawData) => { queued.push(data.toString()); });
   let timer: NodeJS.Timeout | undefined;

@@ -245,14 +245,23 @@ test("policy: off-policy target refused with zero token/transport calls — ever
   }
 });
 
-test("policy: no target named → refused before discovery (reads and health included); malformed policy fails closed", async () => {
+test("policy: no target named → refused before discovery (reads included); health is scoped to the policy; malformed policy fails closed", async () => {
   for (const argv of [["probe"], ["models"], ["agents"], ["enrich"], ["sync", "--dry-run"]]) {
     const dir = home({ tokens: true, policy: POLICY_OURS() });
     refusedNoIo(await run(dir, [...argv, "--json"]), "usage", /a target policy is in force .* name the target with --tunnel or --url/);
   }
+  // Supersedes the earlier outright refusal of health under a policy: health
+  // now probes ONLY the policy's targets (its tunnels, and its urls as rigs)
+  // and is no longer refused or logged. Full coverage: test/health.test.ts.
   const dir = home({ tokens: true, policy: POLICY_OURS() });
-  refusedNoIo(await run(dir, ["health", "--json"]), "not-allowlisted", /health probes every host and is refused/);
-  assert.equal(outcome(dir)?.command, "health");
+  extraTunnels = [{ ...tunnelRec("unlisted-tunnel", "unlisted-box") }];
+  const h = await run(dir, ["health", "--json", "--token-file", TOKEN_FILE]);
+  assert.equal(h.exitCode, undefined, h.err);
+  const hv = jsonOf(h) as { hosts: { tunnelId?: string; state: string }[]; rigs: { url: string; ok: boolean; auth: string }[] };
+  assert.deepEqual(hv.hosts.map((x) => [x.tunnelId, x.state]), [[TUNNEL, "online"]]);
+  assert.deepEqual(hv.rigs.map((x) => [x.url, x.ok, x.auth]), [[NURL(), true, "bearer"]]);
+  assert.ok(!h.out.includes("unlisted") && !h.err.includes("unlisted"), "unlisted account tunnel never printed");
+  assert.equal(outcome(dir), undefined, "a successful health run is not logged");
   const bad = home({ tokens: true, policy: "{oops" });
   refusedNoIo(await run(bad, ["probe", ...T(), "--json"]), "not-allowlisted", /is malformed/);
 });
