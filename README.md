@@ -24,6 +24,7 @@ a sibling to Hostline, not a part of it: same protocol, different job.
 - Watches a session live: `watch` streams its host actions as JSON lines (`--jsonl`), bounded by a target, a timeout or an event cap.
 - Reads a terminal: `term` prints a bounded snapshot with ANSI escapes stripped and secrets scrubbed.
 - Sends prompts, archives sessions, spawns new ones, and answers gates, each behind a sha256 ticket over the exact text.
+- Reports composed session status: `sessions` lists every session it can know about on a host (the host listing merged with its own spawn ledger), each with status, the gate it is waiting on, who answers it, and since when; `sessions --blocked` returns every waiting session in one call. Gate dwell is first-seen by this CLI (the host gives no raised-at time). See [docs/details.md](docs/details.md#composed-session-status-sessions).
 - Registers builds as a side effect of spawning: an optional `build` block in the spawn spec writes the build-registry record in the same action (artifact path checked against the host first); a spawn without one is logged in a local spawn ledger as `build: null`. See [docs/details.md](docs/details.md#build-registration-on-spawn).
 - Connects through VS Code Dev Tunnels, or direct to a host URL with the same tiers and gates.
 

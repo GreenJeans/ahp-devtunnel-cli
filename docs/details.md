@@ -265,6 +265,8 @@ watch --tunnel <id> --session <uri> [--until idle|input-needed|gate|any] [--time
 term --tunnel <id> --terminal <ahp-terminal:/…|agenthost-terminal:/…> [--lines <n>] [--max-bytes <n>] [--raw] [--json]
                                              # bounded terminal snapshot: ANSI stripped, secrets scrubbed
 gates --tunnel <id> --session <uri> [--json]   # open input requests / tool confirmations on the active turn
+sessions --tunnel <id> [--blocked | --session <uri>] [--json]
+                                             # composed status per session; --blocked = every session waiting on a gate
 models --tunnel <id>                         # model ids + config schemas
 agents --tunnel <id> [--session <uri>] [--json]  # custom agents on the host
 prompt --tunnel <id> --session <uri> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <t>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send]
@@ -347,7 +349,7 @@ command's usage line. Nothing is silently dropped or defaulted.
 ## JSON output (`--json`)
 
 `hosts`, `health`, `probe`, `sync`, `enrich`, `read`, `fanout`, `models`,
-`agents`, `wait`, `gates`, `term`, `prompt`, `send`, `archive`, `spawn`,
+`agents`, `wait`, `gates`, `sessions`, `term`, `prompt`, `send`, `archive`, `spawn`,
 `spawn-send`, and `answer` accept `--json`. The contract:
 
 - **stdout is exactly one JSON value** (always an object), parseable by
@@ -707,3 +709,96 @@ be written after the session was created, the command exits non-zero
 with `registration-failed`, naming the created session URI and the write
 error; `spawn-send` does not send its first turn. Dry-runs validate and
 preview (`build.written: false`) but write nothing.
+
+### Composed session status (`sessions`)
+
+`sessions` answers "what state is each session in, waiting on what, and
+since when" in one READ-tier call, composed CLI-side from the host's
+existing surface — the session snapshot (status), the default chat's
+active turn (open gates, parsed exactly as `gates` parses them) and the
+chat's retained turns (turn timestamps). No host-side change.
+
+```
+sessions --tunnel <id> [--json]              # every known session on the host, composed
+sessions --tunnel <id> --blocked [--json]    # only sessions waiting on an open gate
+sessions --tunnel <id> --session <uri> [--json]  # one composed read
+```
+
+**Enumeration.** The rows are the host's `listSessions` merged with this
+state dir's spawn ledger (`.spawn-ledger.jsonl`, see "Build registration
+on spawn") for the same host, de-duplicated by session URI. Ledger lines
+match the connected host by their recorded `target` (tunnel id or name;
+the normalized direct URL). Archived listed sessions that are not in the
+ledger are skipped and counted (`archivedSkipped`). A ledger session the
+host no longer has is reported with `readError` and null status fields.
+Each row carries `sources` (`listed`, `ledger`) and `ledger` —
+`{build, spawnedAt, command}` for a session this CLI spawned (`build:
+null` for an unregistered ad-hoc spawn), else `null`.
+
+**Composed shape** (per row, and `--session`'s `session`):
+
+```json
+{ "status": "input_needed", "activeTurnId": "<turn id>|null",
+  "waiting": { "kind": "tool-confirmation|input", "gateId": "<id>", "since": "<ISO>",
+               "sinceSource": "first-seen", "turnId": "<id>",
+               "answerer": "attend|human|coordinator", "answererBasis": "kind",
+               "pendingGates": 1 } | null,
+  "statusSince": "<ISO>", "statusSinceSource": "turn|first-seen",
+  "lastTurnAt": "<ISO>|null" }
+```
+
+- `waiting` is null when the active turn has no open gate — including a
+  *settled* `input_needed` (a finished turn, not a park). With several
+  open gates it describes the longest-open one; `pendingGates` counts
+  them all. `kind` uses the `gates` vocabulary.
+- `lastTurnAt`: the active turn's start, else the end of the last
+  retained turn (`startedAt + duration`, or `startedAt` alone); null when
+  no turn carries a timestamp.
+- `statusSince`: from turn history where it can answer (`in_progress` →
+  the active turn's start; a settled status with no active turn → the
+  last turn's end), unless the CLI itself observed the status change
+  later than that; otherwise the CLI's first-seen time for the status.
+
+`--blocked` returns every row whose `waiting` is non-null, ad-hoc
+`build: null` spawns included, under `blocked` (JSON) or one human line
+per session: `blocked <uri> dwell=<age> (<sinceSource>) kind=… gate=…
+answerer=… turn=… status=… statusSince=… lastTurnAt=… build=…`.
+
+**Answerer derivation.** The host carries no answerer field; the CLI
+derives it from the gate kind:
+
+| Gate kind | `answerer` | Why |
+|---|---|---|
+| `tool-confirmation` | `attend` | a supervised answer agent holding a declared allow-once policy clears it |
+| `input` (elicitation) | `human` | a question for a person; never an answer agent's |
+| anything else | `coordinator` | a kind the CLI cannot classify — the coordinator clears or classifies it |
+
+A tool confirmation on a human-ticketed session should read `human`, but
+neither the host nor the CLI's state carries a human-ticketed marker
+today, so `answererBasis` is always `"kind"`.
+
+**First-seen tracking.** Where the host gives no timestamp, the CLI
+records the moment it first saw a fact — a gate id (per kind and turn)
+or a status — in `.session-status.json` in the state dir (0600, written
+tmp + rename, merged with entries other runs saved; entries unseen for
+30 days are dropped), keyed by host and session URI. Repeated polls and
+later CLI runs report the same `since`; a gate that clears is forgotten,
+and a new gate id starts its own clock.
+
+**Named limits.**
+
+- **Gate `since` is first-seen, not raised-at.** The host does not stamp
+  gates with a raised-at time, so `since` is an upper bound: it is only
+  as early as the first `sessions` / `--blocked` poll from this state dir
+  that saw the gate. A host restart that re-mints gate ids, or a
+  different state dir, restarts the clock. Host-persisted raised-at and
+  status-since timestamps (surviving host restarts) are an upstream ask;
+  when the host provides them, `sinceSource` becomes `host`.
+- **Enumeration may be ledger-only.** If the host's `listSessions` fails,
+  only sessions spawned from this state dir are visible:
+  `enumeration.mode` is `"ledger-only"` with a `limit` string in
+  `--json`, and the human output prints a `limit:` line. Even in
+  `listed+ledger` mode the ledger only knows this state dir's spawns.
+- **Default chat only.** Gates and turns are read from the session's
+  default chat (else its first chat); a gate raised in another chat of a
+  multi-chat session is not seen.

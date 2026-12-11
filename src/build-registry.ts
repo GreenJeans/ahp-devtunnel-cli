@@ -190,3 +190,21 @@ export function appendSpawnLedger(stateDirPath: string, entry: LedgerEntry): str
   if (fresh) { try { chmodSync(p, STATE_FILE_MODE); } catch { /* best effort */ } }
   return p;
 }
+
+/** Read the state-dir spawn ledger. Malformed lines are skipped and
+ *  counted (an append torn by a crash must not hide every other spawn).
+ *  An absent ledger is an empty one. */
+export function readSpawnLedger(stateDirPath: string): { entries: LedgerEntry[]; malformed: number } {
+  let text: string;
+  try { text = readFileSync(join(stateDirPath, SPAWN_LEDGER_FILE), "utf8"); } catch { return { entries: [], malformed: 0 }; }
+  const entries: LedgerEntry[] = []; let malformed = 0;
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const e = JSON.parse(line) as Partial<LedgerEntry>;
+      if (typeof e?.sessionUri !== "string" || !e.sessionUri) { malformed++; continue; }
+      entries.push(e as LedgerEntry);
+    } catch { malformed++; }
+  }
+  return { entries, malformed };
+}

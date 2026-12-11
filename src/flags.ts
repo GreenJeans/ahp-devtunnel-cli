@@ -44,6 +44,7 @@ export const COMMANDS: Record<string, CommandFlags> = {
   },
   term: { values: [...HOST, "--terminal", "--lines", "--max-bytes"], bools: ["--raw", "--json"], usage: `ahp-devtunnel-cli term ${TGT} --terminal <ahp-terminal:/…|agenthost-terminal:/…> [--lines <n>] [--max-bytes <n>] [--raw] [--json]` },
   gates: { values: [...HOST, "--session"], bools: ["--json"], usage: `ahp-devtunnel-cli gates ${TGT} --session <ahp-session:/…> [--json]` },
+  sessions: { values: [...HOST, "--session"], bools: ["--blocked", "--json"], usage: `ahp-devtunnel-cli sessions ${TGT} [--blocked | --session <ahp-session:/…>] [--json]` },
   answer: {
     values: [...HOST, "--session", "--gate", "--answer-file", "--ticket-sha256"], bools: ["--dry-run", "--json"],
     usage: "ahp-devtunnel-cli answer (--tunnel <id> | --url <ws(s)://host:port> [--token-file <path>]) --session <ahp-session:/…> --gate <id> --answer-file <path> --ticket-sha256 <hex> [--dry-run] [--json]",
