@@ -38,7 +38,8 @@ import { ActionAttempt, type ActionResult } from "./action-log.js";
 import { DisconnectedError } from "./connection.js";
 import { CapabilityDeniedError } from "./capability.js";
 import { GateFilesError } from "./gate-files.js";
-import { appendSpawnLedger, assertArtifactFamily, assertNameFree, buildRecord, buildsDir, deriveAhpdHost, hostClassOf, isoLocal, parseBuildBlock, recordPathOf, writeBuildRecord, type BuildBlock, type DerivedHost } from "./build-registry.js";
+import { appendSpawnLedger, assertArtifactFamily, assertNameFree, buildRecord, buildsDir, deriveAhpdHost, hostClassOf, isoLocal, parseBuildBlock, readSpawnLedger, recordPathOf, writeBuildRecord, type BuildBlock, type DerivedHost, type LedgerEntry } from "./build-registry.js";
+import { composeStatus, formatDwell, loadTracking, mapLimit, mergeEnumeration, observeSession, saveTracking, trackingKey, type ComposedStatus, type EnumeratedSession, type TrackedSession } from "./session-status.js";
 
 const auth = new GitHubDeviceAuth(); const tunnels = new DevTunnelsClient();
 /** Offer the library's current PROTOCOL_VERSION first (AHP issue #756:
@@ -1025,6 +1026,97 @@ async function cmdGates(rest: string[], out: Output): Promise<void> {
     out.result({ host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, title: r.title, chat: r.chatUri, activeTurn: r.activeTurnId, gates: r.gates });
   });
 }
+/** Spawn-ledger lines that belong to the connected daemon: the ledger's
+ *  `target` is the host scope the spawn connected to (`tunnel:<as typed>`
+ *  or the direct URL), so a tunnel matches by id or name, and a direct
+ *  host by its normalized URL. */
+function ledgerForHost(entries: LedgerEntry[], host: HostSel, label: HostLabel): LedgerEntry[] {
+  if (host.kind === "direct") return entries.filter((e) => e.target === host.target.url || e.target === host.target.label);
+  const scopes = new Set([`tunnel:${label.tunnelId}`, `tunnel:${label.name}`]);
+  return entries.filter((e) => scopes.has(e.target) || (e.hostSource === "tunnel" && e.host === label.name && e.target?.startsWith("tunnel:")));
+}
+/** Concurrent composed reads per `sessions` run (subscribe/unsubscribe pairs in flight). */
+const SESSIONS_READ_CONCURRENCY = 4;
+type SessionRow = Omit<EnumeratedSession, "isArchived"> & { host: string; tunnelId: string } & (ComposedStatus | ({ [K in keyof ComposedStatus]: null } & { readError: string }));
+/** Composed session status (READ tier). Three forms:
+ *  - `sessions`: every session the CLI can know about on the target —
+ *    the host's `listSessions` merged with this state dir's spawn ledger
+ *    for that host (de-duplicated by URI; archived listed sessions not in
+ *    the ledger are skipped and counted) — each with its composed status;
+ *  - `sessions --blocked`: only rows whose composed `waiting` is non-null,
+ *    ledger `build: null` spawns included;
+ *  - `sessions --session <uri>`: one composed read.
+ *  If the host cannot list, enumeration is ledger-only and the output says
+ *  so (`enumeration.mode`). First-seen gate/status times persist in the
+ *  state dir (src/session-status.ts). */
+async function cmdSessions(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const one = arg("--session"); const blocked = rest.includes("--blocked");
+  if (!hasTarget(rest) || (one !== undefined && blocked)) {
+    throw usageError(`Usage: ${COMMANDS["sessions"].usage}`, "sessions requires --tunnel or --url; --blocked and --session are mutually exclusive");
+  }
+  const host = await resolveHost(rest);
+  const dir = stateDir();
+  const tracking = loadTracking(dir);
+  const updates: Record<string, TrackedSession> = {};
+  await withHost(host, undefined, async (client, label) => {
+    const compose = async (row: Omit<EnumeratedSession, "isArchived">): Promise<SessionRow> => {
+      const base = { ...row, host: label.name, tunnelId: label.tunnelId };
+      try {
+        const obs = await observeSession(client, row.uri);
+        const key = trackingKey(label.tunnelId, row.uri);
+        const { composed, next } = composeStatus(obs, tracking.sessions[key]);
+        updates[key] = next;
+        return { ...base, title: row.title ?? obs.title, ...composed };
+      } catch (e) {
+        return { ...base, status: null, activeTurnId: null, waiting: null, statusSince: null, statusSinceSource: null, lastTurnAt: null, readError: (e as Error).message };
+      }
+    };
+    const now = new Date();
+    const flush = () => { if (Object.keys(updates).length) saveTracking(dir, updates); };
+    if (one !== undefined) {
+      const ledger = ledgerForHost(readSpawnLedger(dir).entries, host, label).filter((e) => e.sessionUri === one).at(-1);
+      const row = await compose({ uri: one, title: null, sources: ledger ? ["ledger"] : [], ledger: ledger ? { build: ledger.build ?? null, spawnedAt: ledger.spawnedAt, command: ledger.command } : null });
+      flush();
+      if ("readError" in row) throw new CliError("host-error", `${row.readError}`, { extra: { session: one } });
+      out.line(`Host: ${label.name} (${label.tunnelId})`);
+      out.line(formatSessionRow(row, now));
+      out.result({ host: label.name, tunnelId: label.tunnelId, session: row });
+      return;
+    }
+    const { entries, malformed } = readSpawnLedger(dir);
+    const mine = ledgerForHost(entries, host, label);
+    let listed: { uri: string; title: string | null; isArchived: boolean }[] | null = null; let listError: string | null = null;
+    try { listed = (await listAllSessions(client)).map((s) => ({ uri: s.resource, title: s.title ?? null, isArchived: decodeStatus(s.status as unknown as number).isArchived })); }
+    catch (e) { listError = (e as Error).message; }
+    const merged = mergeEnumeration(listed, mine);
+    const archivedSkipped = merged.sessions.filter((s) => s.isArchived && !s.ledger).length;
+    const toRead = merged.sessions.filter((s) => !(s.isArchived && !s.ledger)).map(({ isArchived: _a, ...r }) => r);
+    const rows = await mapLimit(toRead, SESSIONS_READ_CONCURRENCY, compose);
+    flush();
+    const enumeration = {
+      mode: merged.mode, listed: listed?.length ?? null, ledger: mine.length, archivedSkipped,
+      ...(malformed ? { ledgerMalformedLines: malformed } : {}),
+      ...(merged.mode === "ledger-only" ? { limit: `ledger-only: the host's session listing failed (${listError}); only sessions spawned from this state dir are visible` } : {}),
+    };
+    const shown = blocked ? rows.filter((r) => r.waiting !== null) : rows;
+    out.line(`Host: ${label.name} (${label.tunnelId}) enumeration=${merged.mode} sessions=${rows.length}${blocked ? ` blocked=${shown.length}` : ""} unreadable=${rows.filter((r) => "readError" in r).length}${archivedSkipped ? ` archivedSkipped=${archivedSkipped}` : ""}`);
+    if (enumeration.limit) out.line(`limit: ${enumeration.limit}`);
+    for (const r of shown) out.line(blocked ? formatBlockedRow(r, now) : formatSessionRow(r, now));
+    out.result({ host: label.name, tunnelId: label.tunnelId, enumeration, ...(blocked ? { blocked: shown } : { sessions: shown }) });
+  });
+}
+const buildTag = (r: SessionRow): string => (r.ledger ? (r.ledger.build ? `build=${r.ledger.build.name}` : "build=null") : "build=-");
+function formatSessionRow(r: SessionRow, now: Date): string {
+  if ("readError" in r) return `unreadable ${r.uri} ${buildTag(r)} error=${JSON.stringify(r.readError)}`;
+  const w = r.waiting ? ` waiting=${r.waiting.kind}:${r.waiting.gateId} answerer=${r.waiting.answerer} dwell=${formatDwell(r.waiting.since, now)}` : "";
+  return `${r.status} ${r.uri} for=${formatDwell(r.statusSince, now)}${w} ${buildTag(r)} title=${JSON.stringify(r.title ?? "")}`;
+}
+function formatBlockedRow(r: SessionRow, now: Date): string {
+  const w = r.waiting!;
+  return `blocked ${r.uri} dwell=${formatDwell(w.since, now)} (${w.sinceSource}) kind=${w.kind} gate=${w.gateId} answerer=${w.answerer} turn=${w.turnId}${w.pendingGates > 1 ? ` gates=${w.pendingGates}` : ""} status=${r.status} statusSince=${r.statusSince} lastTurnAt=${r.lastTurnAt ?? "-"} ${buildTag(r)} title=${JSON.stringify(r.title ?? "")}`;
+}
 /** Answer one open gate (WRITE tier): approve/deny a tool call pending
  *  confirmation (`chat/toolCallConfirmed`) or complete an input request
  *  (`chat/inputCompleted`), from a ticketed answer file.
@@ -1278,6 +1370,7 @@ async function runCommand(cmd: string, rest: string[], out: Output): Promise<voi
   if (cmd === "read") return cmdRead(rest, out);
   if (cmd === "wait") return cmdWait(rest, out);
   if (cmd === "gates") return cmdGates(rest, out);
+  if (cmd === "sessions") return cmdSessions(rest, out);
   if (cmd === "watch") return cmdWatch(rest, out);
   if (cmd === "term") return cmdTerm(rest, out);
   if (cmd === "answer") return cmdAnswer(rest, out);
