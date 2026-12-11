@@ -1,0 +1,427 @@
+/** Attend facility (stall-prevention item 2b): policy parsing + refusal,
+ *  the escalate-default decision table (input never answered, even when a
+ *  policy lists it; human-ticketed escalated; uncovered escalated), the
+ *  human-ticketed marker in the composed read (answerer human / basis
+ *  policy), answering via the ticketed `answer` path (stubbed runner: the
+ *  call shape; default runner: the real `answer` verb as a child process
+ *  against a fake host), dry-run, the action log, the heartbeat, and the
+ *  one-instance-per-target lock. Fake host: a local WebSocketServer in
+ *  direct mode, as in sessions.test.ts. */
+import { test, mock, before, after } from "node:test"; import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os"; import { join } from "node:path";
+import { WebSocketServer, type WebSocket } from "ws";
+import type { IncomingMessage } from "node:http";
+import { main, setAttendAnswerRunner } from "../src/cli.js";
+import { TOKEN_ENV, parseDirectUrl } from "../src/direct.js";
+import { answerTicketSha } from "../src/gates.js";
+import { ACTION_LOG_FILE } from "../src/action-log.js";
+import {
+  ATTEND_ACTIONS_FILE, ATTEND_ANSWER_PAYLOAD, ATTEND_POLICY_ENV, ATTEND_POLICY_FILE, DEFAULT_CADENCE_S, DEFAULT_HEARTBEAT_FILE,
+  acquireLock, answerArgv, decideGate, heartbeatDead, isHumanTicketed, lockFileFor, outcomeFromAnswerJson, parseAttendPolicy,
+  resolvePolicyPath, runAttendLoop, type AnswerRequest, type AttendAction, type Heartbeat,
+} from "../src/attend.js";
+import { composeStatus, deriveAnswerer } from "../src/session-status.js";
+
+const ROOT_TMP = mkdtempSync(join(tmpdir(), "ahp-cli-attend-"));
+delete process.env[TOKEN_ENV];
+delete process.env[ATTEND_POLICY_ENV];
+after(() => rmSync(ROOT_TMP, { recursive: true, force: true }));
+
+// ---- policy parsing ------------------------------------------------------
+
+test("policy: parses the declared schema with defaults; heartbeat relative to the state dir", () => {
+  const p = parseAttendPolicy(JSON.stringify({ sessions: { "ahp-session:/a": { answer: ["tool-confirmation"] }, "*": { humanTicketed: true } }, escalateDefault: true }), "/p.json", "/state");
+  assert.deepEqual(p.sessions, { "ahp-session:/a": { answer: ["tool-confirmation"], humanTicketed: false }, "*": { answer: [], humanTicketed: true } });
+  assert.equal(p.cadenceS, DEFAULT_CADENCE_S);
+  assert.equal(p.cadenceS, 20);
+  assert.equal(p.heartbeat, join("/state", DEFAULT_HEARTBEAT_FILE));
+  assert.equal(p.escalateDefault, true);
+  const q = parseAttendPolicy(JSON.stringify({ sessions: {}, cadenceS: 5, heartbeat: "/run/hb.json" }), "/p.json", "/state");
+  assert.deepEqual([q.cadenceS, q.heartbeat, q.escalateDefault], [5, "/run/hb.json", true]);
+});
+
+test("policy: malformed shapes are refused loudly (usage), escalateDefault:false included", () => {
+  const cases: [unknown, RegExp][] = [
+    ["not json", /not valid JSON/],
+    [[], /must be a JSON object/],
+    [{}, /"sessions" must be an object/],
+    [{ sessions: {}, escalateDefault: false }, /"escalateDefault" must be true/],
+    [{ sessions: {}, answerDefault: true }, /unknown key "answerDefault"/],
+    [{ sessions: { "*": { answer: "tool-confirmation" } } }, /answer must be an array/],
+    [{ sessions: { "*": { humanTicketed: "yes" } } }, /humanTicketed must be true or false/],
+    [{ sessions: { "*": { anwser: [] } } }, /unknown key "anwser"/],
+    [{ sessions: {}, cadenceS: 0 }, /"cadenceS" must be a positive integer/],
+    [{ sessions: {}, cadenceS: 2.5 }, /"cadenceS" must be a positive integer/],
+    [{ sessions: {}, heartbeat: "" }, /"heartbeat" must be a non-empty path/],
+  ];
+  for (const [raw, re] of cases) {
+    assert.throws(() => parseAttendPolicy(typeof raw === "string" ? raw : JSON.stringify(raw), "/p.json", "/s"), (e: any) => e.code === "usage" && re.test(e.message) && /no attend/.test(e.message), JSON.stringify(raw));
+  }
+});
+
+test("policy path precedence: --policy flag → env → state-dir default", () => {
+  assert.equal(resolvePolicyPath("/x/flag.json", "/state", { [ATTEND_POLICY_ENV]: "/x/env.json" }), "/x/flag.json");
+  assert.equal(resolvePolicyPath(undefined, "/state", { [ATTEND_POLICY_ENV]: "/x/env.json" }), "/x/env.json");
+  assert.equal(resolvePolicyPath(undefined, "/state", {}), join("/state", ATTEND_POLICY_FILE));
+});
+
+// ---- decision table --------------------------------------------------------
+
+test("decideGate: escalate is the default; input/elicitation never answered even when listed; exact entry beats *", () => {
+  const pol = parseAttendPolicy(JSON.stringify({ sessions: {
+    "ahp-session:/cov": { answer: ["tool-confirmation", "input", "elicitation"] },
+    "ahp-session:/human": { answer: ["tool-confirmation"], humanTicketed: true },
+    "ahp-session:/none": { answer: [] },
+    "*": { answer: ["tool-confirmation"] },
+  } }), "/p", "/s");
+  const strict = parseAttendPolicy(JSON.stringify({ sessions: { "ahp-session:/cov": { answer: ["tool-confirmation"] } } }), "/p", "/s");
+  const table: [typeof pol, string, string, boolean, string, string | null][] = [
+    [pol, "ahp-session:/cov", "tool-confirmation", true, "policy-covered", "ahp-session:/cov"],
+    [pol, "ahp-session:/cov", "input", false, "kind-excluded", null],
+    [pol, "ahp-session:/cov", "elicitation", false, "kind-excluded", null],
+    [pol, "ahp-session:/human", "tool-confirmation", false, "human-ticketed", "ahp-session:/human"],
+    [pol, "ahp-session:/none", "tool-confirmation", false, "kind-uncovered", "ahp-session:/none"],
+    [pol, "ahp-session:/other", "tool-confirmation", true, "policy-covered", "*"],
+    [pol, "ahp-session:/other", "input", false, "kind-excluded", null],
+    [pol, "ahp-session:/other", "tool-client-execution", false, "kind-uncovered", "*"],
+    [strict, "ahp-session:/other", "tool-confirmation", false, "session-uncovered", null],
+  ];
+  for (const [p, uri, kind, answer, basis, entry] of table) assert.deepEqual(decideGate(p, uri, kind), { answer, basis, policyEntry: entry }, `${uri} ${kind}`);
+  assert.equal(isHumanTicketed(pol, "ahp-session:/human"), true);
+  assert.equal(isHumanTicketed(pol, "ahp-session:/cov"), false);
+  assert.equal(isHumanTicketed(null, "ahp-session:/human"), false);
+});
+
+test("composed answerer: human-ticketed sessions derive human with basis 'policy'; others by kind", () => {
+  assert.deepEqual(deriveAnswerer("tool-confirmation", { humanTicketed: true }), { answerer: "human", basis: "policy" });
+  assert.deepEqual(deriveAnswerer("tool-confirmation", { humanTicketed: false }), { answerer: "attend", basis: "kind" });
+  assert.deepEqual(deriveAnswerer("tool-confirmation"), { answerer: "attend", basis: "kind" });
+  const obs = { status: "input_needed" as const, title: null, activeTurn: { id: "t" }, lastTurn: null, gates: [{ kind: "tool-confirmation" as const, id: "g", turnId: "t" }] };
+  assert.deepEqual([composeStatus(obs, undefined, new Date(), { humanTicketed: true }).composed.waiting?.answerer, composeStatus(obs, undefined, new Date(), { humanTicketed: true }).composed.waiting?.answererBasis], ["human", "policy"]);
+  assert.equal(composeStatus(obs, undefined).composed.waiting?.answererBasis, "kind");
+});
+
+// ---- answer-verb plumbing (pure) -------------------------------------------
+
+test("answerArgv: the answer verb with target flags, the gate, the answer file, the ticket, --json", () => {
+  const req: AnswerRequest = { sessionUri: "ahp-session:/s", gateId: "tc-1", payloadText: ATTEND_ANSWER_PAYLOAD, ticketSha256: "ab".repeat(32) };
+  assert.deepEqual(answerArgv("/pkg/dist/cli.js", ["--url", "ws://h:1"], req, "/tmp/a.json"),
+    ["/pkg/dist/cli.js", "answer", "--url", "ws://h:1", "--session", "ahp-session:/s", "--gate", "tc-1", "--answer-file", "/tmp/a.json", "--ticket-sha256", "ab".repeat(32), "--json"]);
+  assert.deepEqual(answerArgv("/pkg/src/cli.ts", [], req, "/a").slice(0, 3), ["--import", "tsx", "/pkg/src/cli.ts"]);
+  assert.equal(ATTEND_ANSWER_PAYLOAD, '{"approve":true}'); // exact bytes: no option (never allow-always), no trailing newline
+});
+
+test("outcomeFromAnswerJson classifies the answer verb's result", () => {
+  const t = "f".repeat(64);
+  assert.deepEqual(outcomeFromAnswerJson(JSON.stringify({ dispatched: { verified: true, resolution: "running" } }), 0, t), { result: "ok", code: null, exitCode: 0, verified: true, resolution: "running", message: null, ticketSha256: t });
+  assert.equal(outcomeFromAnswerJson(JSON.stringify({ error: "not-allowlisted", message: "m" }), 1, t).result, "refused");
+  assert.equal(outcomeFromAnswerJson(JSON.stringify({ error: "timeout", message: "m" }), 1, t).result, "unknown");
+  assert.equal(outcomeFromAnswerJson(JSON.stringify({ error: "host-error", message: "m" }), 1, t).result, "error");
+  assert.equal(outcomeFromAnswerJson("", 1, t).result, "error");
+  // The answer verb pretty-prints its one JSON value.
+  assert.equal(outcomeFromAnswerJson(JSON.stringify({ dispatched: { verified: true } }, null, 2) + "\n", 0, t).result, "ok");
+});
+
+// ---- the loop (injected deps) ----------------------------------------------
+
+test("runAttendLoop: heartbeat carries kind/host/target/cadenceS, lastBeat refreshed every cycle, stopped on exit; F-d dead rule", async () => {
+  const dir = mkdtempSync(join(ROOT_TMP, "loop-"));
+  const policy = parseAttendPolicy(JSON.stringify({ sessions: {}, cadenceS: 7 }), join(dir, "p.json"), dir);
+  let clock = Date.parse("2026-12-10T21:00:00.000Z");
+  const beats: Heartbeat[] = [];
+  const summary = await runAttendLoop({
+    policy, target: "ws://h:1", stateDir: dir, dryRun: false, maxCycles: 3,
+    read: async () => { beats.push(JSON.parse(readFileSync(policy.heartbeat, "utf8"))); clock += 7000; return { sessions: 0, waiting: [], host: { label: "box", source: "config" } }; },
+    ticketFor: () => { throw new Error("no answers expected"); }, answer: async () => { throw new Error("no answers expected"); },
+    host: { label: "box", source: "config" }, now: () => new Date(clock), sleep: async () => {},
+  });
+  assert.equal(summary.cycles, 3);
+  const final = JSON.parse(readFileSync(policy.heartbeat, "utf8")) as Heartbeat;
+  assert.equal(final.kind, "attend"); assert.equal(final.host, "box"); assert.equal(final.target, "ws://h:1");
+  assert.equal(final.cadenceS, 7); assert.equal(final.state, "stopped"); assert.equal(final.cycles, 3); assert.equal(final.pid, process.pid);
+  const seen = [...beats.map((b) => b.lastBeat), final.lastBeat].map((s) => Date.parse(s));
+  for (let i = 1; i < seen.length; i++) assert.ok(seen[i] > seen[i - 1], `lastBeat refreshed (${i})`);
+  assert.equal(statSync(policy.heartbeat).mode & 0o777, 0o600);
+  assert.equal(heartbeatDead({ lastBeat: "2026-12-10T21:00:00.000Z", cadenceS: 7 }, new Date("2026-12-10T21:00:21.000Z")), false);
+  assert.equal(heartbeatDead({ lastBeat: "2026-12-10T21:00:00.000Z", cadenceS: 7 }, new Date("2026-12-10T21:00:21.001Z")), true);
+});
+
+test("runAttendLoop: a gate is decided once per run; a failed answer is logged answered+outcome then escalated (answer-failed), never retried", async () => {
+  const dir = mkdtempSync(join(ROOT_TMP, "loop-fail-"));
+  const policy = parseAttendPolicy(JSON.stringify({ sessions: { "*": { answer: ["tool-confirmation"] } } }), join(dir, "p.json"), dir);
+  const calls: AnswerRequest[] = [];
+  const summary = await runAttendLoop({
+    policy, target: "ws://h:1", stateDir: dir, dryRun: false, maxCycles: 3, sleep: async () => {},
+    read: async () => ({ sessions: 1, waiting: [{ uri: "ahp-session:/s", gates: [{ kind: "tool-confirmation", id: "tc", turnId: "t" }] }] }),
+    ticketFor: (s, g, p) => `ticket:${s}:${g}:${p}`,
+    answer: async (req) => { calls.push(req); return { result: "refused", code: "not-allowlisted", exitCode: 1, verified: null, resolution: null, message: "session not in .write-sessions allowlist", ticketSha256: req.ticketSha256 }; },
+    host: { label: "box", source: "config" },
+  });
+  assert.equal(calls.length, 1);
+  const lines = readFileSync(join(dir, ATTEND_ACTIONS_FILE), "utf8").trim().split("\n").map((l) => JSON.parse(l) as AttendAction);
+  assert.deepEqual(lines.map((l) => [l.decision, l.basis, l.answerOutcome?.result]), [["answered", "policy-covered", "refused"], ["escalated", "answer-failed", "refused"]]);
+  assert.deepEqual(summary.decisions, { answered: 1, escalated: 1, "would-answer": 0, "would-escalate": 0 });
+});
+
+// ---- end to end against a fake host ------------------------------------------
+
+const TOKEN = "attend-token-5521";
+const IDLE = 1, INPUT = 24;
+const states = new Map<string, any>();
+const listedUris: string[] = [];
+const frames: { method: string; channel: string; action?: Record<string, unknown> }[] = [];
+
+function addSession(uri: string, status: number, chat: Record<string, unknown>, title = ""): void {
+  const chatUri = `ahp-chat:/${uri.split("/").pop()}`;
+  states.set(uri, { resource: uri, provider: "copilotcli", title, status, lifecycle: "ready", activeClients: [], chats: [{ resource: chatUri }], defaultChat: chatUri, customizations: [] });
+  states.set(chatUri, { resource: chatUri, turns: [], ...chat });
+  listedUris.push(uri);
+}
+const toolGate = (turnId: string, id: string) => ({ activeTurn: { id: turnId, startedAt: "2026-12-10T11:00:00.000Z", message: {}, responseParts: [{ kind: "toolCall", toolCall: { status: "pending-confirmation", toolCallId: id, toolName: "bash", displayName: "Bash", options: [{ id: "allow-once", label: "Allow once", kind: "approve" }, { id: "allow-always", label: "Always", kind: "approve" }] } }], usage: undefined } });
+const inputGate = (turnId: string, id: string) => ({ activeTurn: { id: turnId, startedAt: "2026-12-10T11:05:00.000Z", message: {}, responseParts: [{ kind: "inputRequest", request: { id, questions: [] } }], usage: undefined } });
+
+const S = { covered: "ahp-session:/covered", human: "ahp-session:/human", input: "ahp-session:/input", uncovered: "ahp-session:/uncovered", idle: "ahp-session:/idle" };
+addSession(S.covered, INPUT, toolGate("turn-c", "tc-cov"), "Covered");
+addSession(S.human, INPUT, toolGate("turn-h", "tc-hum"), "Human");
+addSession(S.input, INPUT, inputGate("turn-i", "rq-in"), "Input");
+addSession(S.uncovered, INPUT, toolGate("turn-u", "tc-unc"), "Uncovered");
+addSession(S.idle, IDLE, { turns: [] }, "Idle");
+
+let wss: WebSocketServer; let port = 0;
+before(async () => {
+  wss = new WebSocketServer({
+    port: 0, host: "127.0.0.1",
+    verifyClient: (info: { req: IncomingMessage }, cb: (ok: boolean, code?: number) => void) => cb(info.req.headers.authorization === `Bearer ${TOKEN}`, 401),
+  });
+  await new Promise<void>((r) => wss.on("listening", r));
+  port = (wss.address() as { port: number }).port;
+  wss.on("connection", (ws: WebSocket) => {
+    let serverSeq = 1;
+    const reply = (id: unknown, result: unknown) => ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    ws.on("message", (data) => {
+      const f = JSON.parse(data.toString()) as { id?: number; method?: string; params?: { channel?: string; action?: Record<string, unknown>; clientSeq?: number } };
+      const ch = f.params?.channel ?? "";
+      if (f.method && f.method !== "initialize") frames.push({ method: f.method, channel: ch, ...(f.params?.action ? { action: f.params.action } : {}) });
+      switch (f.method) {
+        case "initialize": return reply(f.id, { protocolVersion: "1.0.0", serverSeq: 1, snapshots: [] });
+        case "listSessions": return reply(f.id, { items: listedUris.map((u) => ({ resource: u, provider: "copilotcli", title: states.get(u).title, status: states.get(u).status, createdAt: "2026-12-10T08:00:00.000Z", modifiedAt: "2026-12-10T12:00:00.000Z" })) });
+        case "subscribe": {
+          const state = states.get(ch);
+          return reply(f.id, state ? { snapshot: { state: structuredClone(state), serverSeq: 1 } } : {});
+        }
+        case "dispatchAction":
+          // Echo (the client reducer applies it → the gate clears → verify passes).
+          return ws.send(JSON.stringify({ jsonrpc: "2.0", method: "action", params: { channel: ch, action: f.params!.action, serverSeq: ++serverSeq, origin: { clientId: "x", clientSeq: f.params!.clientSeq } } }));
+        default: if (f.id !== undefined) reply(f.id, {});
+      }
+    });
+  });
+});
+after(() => wss.close());
+
+let n = 0;
+const TOKEN_FILE = (() => { const p = join(ROOT_TMP, "token"); writeFileSync(p, `${TOKEN}\n`); return p; })();
+const URL_ = () => `ws://127.0.0.1:${port}`;
+const SCOPE = () => parseDirectUrl(URL_()).url;
+const D = () => ["--url", URL_(), "--token-file", TOKEN_FILE];
+const POLICY = (over: Record<string, unknown> = {}) => ({
+  sessions: {
+    [S.covered]: { answer: ["tool-confirmation"] },
+    [S.human]: { answer: ["tool-confirmation"], humanTicketed: true },
+    [S.input]: { answer: ["tool-confirmation", "input"] }, // input listed: still never answered
+    [S.idle]: { answer: ["tool-confirmation"] },
+  },
+  escalateDefault: true, cadenceS: 1, ...over,
+});
+
+/** A fresh state dir with a policy (null = none), a host label, and an allowlist. */
+function home(policy: Record<string, unknown> | null, allow: string[] = []): string {
+  const h = join(ROOT_TMP, `home-${++n}`);
+  mkdirSync(h, { mode: 0o700 });
+  writeFileSync(join(h, ".host-label"), "attend-box\n");
+  if (policy) writeFileSync(join(h, ATTEND_POLICY_FILE), JSON.stringify(policy));
+  if (allow.length) writeFileSync(join(h, ".write-sessions"), allow.join("\n") + "\n", { mode: 0o600 });
+  return h;
+}
+
+interface Run { exitCode: number | undefined; out: string; err: string; frames: typeof frames }
+async function run(h: string, argv: string[]): Promise<Run> {
+  const out: string[] = []; const err: string[] = [];
+  const start = frames.length;
+  mock.method(console, "log", (...a: unknown[]) => { out.push(a.join(" ")); });
+  mock.method(console, "error", (...a: unknown[]) => { err.push(a.join(" ")); });
+  const prior = process.exitCode; process.exitCode = undefined;
+  const priorHome = process.env.AHP_DEVTUNNEL_HOME; process.env.AHP_DEVTUNNEL_HOME = h;
+  try {
+    await main(argv);
+    return { exitCode: process.exitCode as number | undefined, out: out.join("\n"), err: err.join("\n"), frames: frames.slice(start) };
+  } finally {
+    process.exitCode = prior; mock.restoreAll();
+    if (priorHome === undefined) delete process.env.AHP_DEVTUNNEL_HOME; else process.env.AHP_DEVTUNNEL_HOME = priorHome;
+  }
+}
+const jsonOf = (r: Run) => JSON.parse(r.out) as Record<string, any>;
+const actions = (h: string) => readFileSync(join(h, ATTEND_ACTIONS_FILE), "utf8").trim().split("\n").map((l) => JSON.parse(l) as AttendAction);
+const byGate = (h: string) => Object.fromEntries(actions(h).map((a) => [a.gateId, a]));
+
+/** Stub runner: records the answer calls (shape) and reports success. */
+function stubRunner() {
+  const calls: { targetArgs: string[]; req: AnswerRequest }[] = [];
+  setAttendAnswerRunner((targetArgs) => async (req) => { calls.push({ targetArgs, req }); return { result: "ok", code: null, exitCode: 0, verified: true, resolution: "running", message: null, ticketSha256: req.ticketSha256 }; });
+  return calls;
+}
+
+test("attend refuses to start without a policy file: usage, no host contacted, no lock, no heartbeat", async () => {
+  setAttendAnswerRunner(undefined);
+  const h = home(null);
+  const r = await run(h, ["attend", ...D(), "--max-cycles", "1", "--json"]);
+  assert.equal(r.exitCode, 1);
+  assert.equal(jsonOf(r).error, "usage");
+  assert.match(jsonOf(r).message, /no policy file at .*attend-policy\.json — no policy = no attend/);
+  assert.equal(r.frames.length, 0);
+  assert.ok(!existsSync(join(h, DEFAULT_HEARTBEAT_FILE)));
+  assert.ok(!existsSync(join(h, lockFileFor(SCOPE()))));
+  // A malformed policy is refused the same way; so is a missing --policy path.
+  const bad = home({ sessions: {}, escalateDefault: false });
+  assert.match(jsonOf(await run(bad, ["attend", ...D(), "--max-cycles", "1", "--json"])).message, /"escalateDefault" must be true/);
+  assert.match(jsonOf(await run(h, ["attend", ...D(), "--policy", join(h, "nope.json"), "--max-cycles", "1", "--json"])).message, /no policy file at .*nope\.json/);
+  // No target: usage before anything.
+  assert.equal(jsonOf(await run(h, ["attend", "--max-cycles", "1", "--json"])).error, "usage");
+});
+
+test("attend: covered tool gate answered via the ticket path; input (even listed), human-ticketed and uncovered gates escalated; every decision logged", async () => {
+  const calls = stubRunner();
+  try {
+    const h = home(POLICY());
+    const r = await run(h, ["attend", ...D(), "--max-cycles", "1", "--json"]);
+    assert.equal(r.exitCode, undefined, r.err);
+    // Exactly one answer call, the covered gate, shaped as the manual answer verb takes it.
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].targetArgs, D());
+    assert.deepEqual(calls[0].req, { sessionUri: S.covered, gateId: "tc-cov", payloadText: '{"approve":true}', ticketSha256: answerTicketSha(SCOPE(), S.covered, "tc-cov", '{"approve":true}') });
+    // attend itself is read-tier on the wire: no dispatch from its own connection.
+    assert.deepEqual([...new Set(r.frames.map((f) => f.method))].sort(), ["listSessions", "subscribe", "unsubscribe"]);
+    const g = byGate(h);
+    assert.deepEqual(Object.keys(g).sort(), ["rq-in", "tc-cov", "tc-hum", "tc-unc"]);
+    assert.deepEqual([g["tc-cov"].decision, g["tc-cov"].basis, g["tc-cov"].policyEntry, g["tc-cov"].answerOutcome?.result], ["answered", "policy-covered", S.covered, "ok"]);
+    assert.deepEqual([g["rq-in"].decision, g["rq-in"].basis, g["rq-in"].kind, g["rq-in"].answerOutcome], ["escalated", "kind-excluded", "input", null]);
+    assert.deepEqual([g["tc-hum"].decision, g["tc-hum"].basis], ["escalated", "human-ticketed"]);
+    assert.deepEqual([g["tc-unc"].decision, g["tc-unc"].basis], ["escalated", "session-uncovered"]);
+    for (const a of actions(h)) {
+      assert.equal(a.target, SCOPE());
+      assert.ok(Number.isFinite(Date.parse(a.at)));
+      assert.deepEqual(Object.keys(a).sort(), ["answerOutcome", "at", "basis", "decision", "gateId", "kind", "policyEntry", "sessionUri", "target", "turnId"]);
+    }
+    assert.equal(statSync(join(h, ATTEND_ACTIONS_FILE)).mode & 0o777, 0o600);
+    assert.match(r.err, /warning: policy lists input — attend NEVER answers input gates/);
+    const j = jsonOf(r);
+    assert.deepEqual(j.decisions, { answered: 1, escalated: 3, "would-answer": 0, "would-escalate": 0 });
+    // Heartbeat contract.
+    const hb = JSON.parse(readFileSync(join(h, DEFAULT_HEARTBEAT_FILE), "utf8")) as Heartbeat;
+    assert.deepEqual([hb.kind, hb.host, hb.hostSource, hb.target, hb.cadenceS, hb.state, hb.dryRun, hb.cycles], ["attend", "attend-box", "config", SCOPE(), 1, "stopped", false, 1]);
+    assert.ok(Number.isFinite(Date.parse(hb.lastBeat)));
+    assert.deepEqual(hb.lastCycle && { ok: hb.lastCycle.ok, sessions: hb.lastCycle.sessions, waiting: hb.lastCycle.waiting, decisions: hb.lastCycle.decisions }, { ok: true, sessions: 5, waiting: 4, decisions: 4 });
+    // The lock is released on a clean stop.
+    assert.ok(!existsSync(join(h, lockFileFor(SCOPE()))));
+  } finally { setAttendAnswerRunner(undefined); }
+});
+
+test("attend: a gate already decided is not re-decided on later cycles; heartbeat lastBeat refreshed across cycles", async () => {
+  const calls = stubRunner();
+  try {
+    const h = home(POLICY());
+    const r = await run(h, ["attend", ...D(), "--max-cycles", "2", "--json"]);
+    assert.equal(r.exitCode, undefined, r.err);
+    assert.equal(calls.length, 1);
+    assert.equal(actions(h).length, 4);
+    const hb = JSON.parse(readFileSync(join(h, DEFAULT_HEARTBEAT_FILE), "utf8")) as Heartbeat;
+    assert.equal(hb.cycles, 2);
+    assert.ok(Date.parse(hb.lastBeat) - Date.parse(hb.startedAt) >= 900, "a beat after the cadence sleep");
+  } finally { setAttendAnswerRunner(undefined); }
+});
+
+test("attend --dry-run: decisions logged as would-answer / would-escalate, nothing answered; allowed under the read-only latch", async () => {
+  const calls = stubRunner();
+  try {
+    const h = home(POLICY());
+    writeFileSync(join(h, ".read-only"), "");
+    const r = await run(h, ["attend", ...D(), "--dry-run", "--max-cycles", "1", "--json"]);
+    assert.equal(r.exitCode, undefined, r.err);
+    assert.equal(calls.length, 0);
+    assert.ok(!r.frames.some((f) => f.method === "dispatchAction"));
+    const g = byGate(h);
+    assert.deepEqual([g["tc-cov"].decision, g["rq-in"].decision, g["tc-hum"].decision, g["tc-unc"].decision], ["would-answer", "would-escalate", "would-escalate", "would-escalate"]);
+    assert.equal(JSON.parse(readFileSync(join(h, DEFAULT_HEARTBEAT_FILE), "utf8")).dryRun, true);
+    // Live attend under the latch is refused before any I/O.
+    const live = await run(h, ["attend", ...D(), "--max-cycles", "1", "--json"]);
+    assert.equal(jsonOf(live).error, "gate-disabled");
+    assert.equal(live.frames.length, 0);
+  } finally { setAttendAnswerRunner(undefined); }
+});
+
+test("attend: one instance per target — a live lock refuses; a stale lock (dead pid) is replaced", async () => {
+  const calls = stubRunner();
+  try {
+    const h = home(POLICY());
+    const lock = acquireLock(h, SCOPE()); // held by this (live) process
+    const r = await run(h, ["attend", ...D(), "--max-cycles", "1", "--json"]);
+    assert.equal(jsonOf(r).error, "usage");
+    assert.match(jsonOf(r).message, /another attend \(pid \d+\) already holds .* one attend per target/);
+    assert.equal(r.frames.length, 0);
+    assert.equal(calls.length, 0);
+    lock.release();
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid as number;
+    writeFileSync(join(h, lockFileFor(SCOPE())), JSON.stringify({ pid: dead, target: SCOPE(), startedAt: "x" }));
+    const ok = await run(h, ["attend", ...D(), "--max-cycles", "1"]);
+    assert.equal(ok.exitCode, undefined, ok.err);
+    assert.match(ok.err, new RegExp(`replaced a stale lock \\(pid ${dead} not running\\)`));
+    assert.ok(!existsSync(join(h, lockFileFor(SCOPE()))));
+  } finally { setAttendAnswerRunner(undefined); }
+});
+
+test("sessions reads the policy marker: human-ticketed session → answerer human / basis policy; covered → attend / kind", async () => {
+  const h = home(POLICY());
+  const j = jsonOf(await run(h, ["sessions", ...D(), "--blocked", "--json"]));
+  const w = (uri: string) => j.blocked.find((b: any) => b.uri === uri).waiting;
+  assert.deepEqual([w(S.human).answerer, w(S.human).answererBasis], ["human", "policy"]);
+  assert.deepEqual([w(S.covered).answerer, w(S.covered).answererBasis], ["attend", "kind"]);
+  assert.deepEqual([w(S.input).answerer, w(S.input).answererBasis], ["human", "kind"]);
+  assert.deepEqual(j.answererPolicy, { path: join(h, ATTEND_POLICY_FILE), loaded: true });
+  // No policy file: no marker, derivation by kind, no answererPolicy fact.
+  const bare = jsonOf(await run(home(null), ["sessions", ...D(), "--session", S.human, "--json"]));
+  assert.deepEqual([bare.session.waiting.answerer, bare.session.waiting.answererBasis], ["attend", "kind"]);
+  assert.equal(bare.answererPolicy, undefined);
+});
+
+test("attend (default runner): the covered gate is answered by the real ticketed answer verb — allowlist, ticket, single dispatch, verify", { timeout: 60_000 }, async () => {
+  setAttendAnswerRunner(undefined);
+  const h = home(POLICY({ sessions: { [S.covered]: { answer: ["tool-confirmation"] } } }), [S.covered]);
+  const r = await run(h, ["attend", ...D(), "--max-cycles", "1", "--json"]);
+  assert.equal(r.exitCode, undefined, r.err);
+  const sent = r.frames.filter((f) => f.method === "dispatchAction");
+  assert.equal(sent.length, 1, JSON.stringify(actions(h).filter((a) => a.gateId === "tc-cov")));
+  assert.equal(sent[0].channel, "ahp-chat:/covered");
+  // Plain approve: no server-offered option selected (never "allow always").
+  assert.deepEqual(sent[0].action, { type: "chat/toolCallConfirmed", turnId: "turn-c", toolCallId: "tc-cov", approved: true, confirmed: "user-action" });
+  const g = byGate(h);
+  assert.equal(g["tc-cov"].decision, "answered", JSON.stringify(g["tc-cov"]));
+  assert.equal(g["tc-cov"].answerOutcome?.result, "ok");
+  assert.equal(g["tc-cov"].answerOutcome?.verified, true);
+  const ticket = answerTicketSha(SCOPE(), S.covered, "tc-cov", '{"approve":true}');
+  assert.equal(g["tc-cov"].answerOutcome?.ticketSha256, ticket);
+  // The answer verb logged its own intent/outcome under that ticket; gates are down.
+  const log = readFileSync(join(h, ACTION_LOG_FILE), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(log.map((l: any) => [l.command, l.phase, l.ticket, l.result]), [["answer", "intent", ticket, null], ["answer", "outcome", ticket, "ok"]]);
+  assert.ok(!existsSync(join(h, ".write-enabled")));
+  // Uncovered (no wildcard): escalated, never answered.
+  assert.equal(g["tc-unc"].basis, "session-uncovered");
+  assert.equal(g["tc-hum"].basis, "session-uncovered");
+  // Not allowlisted → the answer verb refuses; attend logs it and escalates.
+  const h2 = home(POLICY({ sessions: { [S.covered]: { answer: ["tool-confirmation"] } } }));
+  const r2 = await run(h2, ["attend", ...D(), "--max-cycles", "1", "--json"]);
+  assert.equal(r2.frames.filter((f) => f.method === "dispatchAction").length, 0);
+  const cov = actions(h2).filter((a) => a.gateId === "tc-cov");
+  assert.deepEqual(cov.map((a) => [a.decision, a.basis, a.answerOutcome?.result, a.answerOutcome?.code]), [["answered", "policy-covered", "refused", "not-allowlisted"], ["escalated", "answer-failed", "refused", "not-allowlisted"]]);
+});
