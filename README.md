@@ -62,7 +62,7 @@ with the GitHub account you will authorize below.
 ```sh
 ahp-devtunnel-cli auth        # one-time: approve the device code in your browser
 ahp-devtunnel-cli hosts       # list agent-host tunnels + online state
-ahp-devtunnel-cli health      # one table: every host, version, session counts
+ahp-devtunnel-cli health      # state-dir roll-up, then every host: version, session counts
 ahp-devtunnel-cli probe --tunnel <name|id>
 ahp-devtunnel-cli --help      # every command and flag
 ```
