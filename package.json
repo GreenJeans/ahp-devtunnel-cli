@@ -1,6 +1,6 @@
 {
   "name": "ahp-devtunnel-cli",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "type": "module",
   "description": "Headless CLI for Agent Host Protocol (AHP) hosts over VS Code Dev Tunnels — read-tier by default, writes gated by flag + allowlist + sha256 ticket",
   "license": "MIT",
