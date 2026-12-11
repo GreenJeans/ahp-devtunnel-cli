@@ -210,10 +210,13 @@ test("sync --dry-run --json: one value (no probe line on stdout)", async () => {
 test("health --json matches the human table", async () => {
   const human = await run(["health"]);
   const r = await run(["health", "--json"]);
-  const v = one(r) as { hosts: Array<Record<string, unknown>>; rigs: unknown[]; rigsConfigured: boolean };
+  const v = one(r) as { hosts: Array<Record<string, unknown>>; rigs: unknown[]; rigsConfigured: boolean; tunnelSweep: boolean; stateDir: { dir: string } };
   assert.deepEqual(v.hosts, [{ host: "fake-box", tunnelId: TUNNEL, protocolVersion: 5, state: "online", ahpProtocolVersion: "1.0.0", sessionCount: 2, breakdown: { idle: 1, in_progress: 0, input_needed: 1, error: 0, unknown: 0 } }]);
-  assert.deepEqual(v.rigs, []); assert.equal(v.rigsConfigured, false);
-  assert.match(human.out, /^online {3}fake-box {2}id=fake-tunnel-1 protocolv5 — 2 sessions: 1 input-needed, 0 in-progress, 1 idle, 0 error/);
+  assert.deepEqual(v.rigs, []); assert.equal(v.rigsConfigured, false); assert.equal(v.tunnelSweep, true);
+  assert.equal(v.stateDir.dir, HOME);
+  // The state-dir roll-up comes first, then the host table.
+  assert.match(human.out, /^state {4}/);
+  assert.match(human.out, /\nonline {3}fake-box {2}id=fake-tunnel-1 protocolv5 — 2 sessions: 1 input-needed, 0 in-progress, 1 idle, 0 error/);
   assert.equal(r.err, human.out);
 });
 

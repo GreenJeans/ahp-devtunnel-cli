@@ -38,10 +38,30 @@ PLAIN_WS_OK.addSubnet("fc00::", 7, "ipv6");
 
 const DEFAULT_PORT: Record<string, string> = { "ws:": "80", "wss:": "443" };
 
+/** Loopback IP literals (its own list, not the plain-ws:// list): an
+ *  unauthenticated direct connection may go only here. IPv4-mapped IPv6
+ *  forms match the IPv4 rule. */
+const LOOPBACK = new BlockList();
+LOOPBACK.addSubnet("127.0.0.0", 8, "ipv4");
+LOOPBACK.addAddress("::1", "ipv6");
+
+const unbracket = (hostname: string): string => (hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname);
+
+/** True when `hostname` (as URL normalizes it: IPv6 in brackets) is a
+ *  loopback IP literal — 127.0.0.0/8 or ::1. Names (including
+ *  `localhost`), the unspecified addresses, and private ranges are not. */
+export function isLoopbackLiteral(hostname: string): boolean {
+  const h = unbracket(hostname);
+  const v = isIP(h);
+  if (v === 4) return LOOPBACK.check(h, "ipv4");
+  if (v === 6) return LOOPBACK.check(h, "ipv6");
+  return false;
+}
+
 /** True when plain ws:// is allowed to this hostname (as URL normalizes it:
  *  IPv6 in brackets). Names — including `localhost` — are never allowed. */
 export function plainWsAllowed(hostname: string): boolean {
-  const h = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
+  const h = unbracket(hostname);
   const v = isIP(h);
   if (v === 4) return PLAIN_WS_OK.check(h, "ipv4");
   if (v === 6) return PLAIN_WS_OK.check(h, "ipv6");
