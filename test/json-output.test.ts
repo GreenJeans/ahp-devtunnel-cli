@@ -312,7 +312,8 @@ test("send --dry-run --json: envelope fields kept (mode, textSha256, envelope.ac
   // The human envelope JSON block is the same object as v.envelope (minus the random turnId).
   const humanEnv = JSON.parse(human.out.slice(human.out.indexOf("{"), human.out.lastIndexOf("}") + 1)) as typeof v.envelope;
   assert.deepEqual(Object.keys(humanEnv), Object.keys(v.envelope));
-  assert.match(r.err, /^Host: fake-box .* textSha256=[0-9a-f]{64} chars=21 mode=immediate model=\(host default\)\ndry-run: nothing dispatched$/);
+  assert.match(r.err, /^host-bound ticket: hostScope=tunnel:fake-tunnel-1 confirmSha256=[0-9a-f]{64}\nHost: fake-box .* textSha256=[0-9a-f]{64} chars=21 mode=immediate model=\(host default\)\ndry-run: nothing dispatched$/);
+  assert.equal(v.hostScope, "tunnel:fake-tunnel-1"); assert.match(String(v.confirmSha256), /^[0-9a-f]{64}$/);
   assert.equal(existsSync(join(HOME, ".write-enabled")), false);
 });
 

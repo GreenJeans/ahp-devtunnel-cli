@@ -33,6 +33,11 @@ import { classifyError, CliError, closeJsonLines, emitJsonLine, Output, reportEr
 import { formatWatchLine, runWatch, type WatchLine } from "./watch.js";
 import { DEFAULT_TERM_BYTES, DEFAULT_TERM_LINES, fetchTerminal, isTerminalUri, renderTerminal } from "./terminal.js";
 import type { EnrichCounts } from "./enrich.js";
+import { assertExplicitTarget, assertNotReadOnly, assertTargetAllowed, assertUnambiguousPick, checkHostBoundTicket, EnvelopeRefusal, hostBoundTicketSha, hostScopeOf, loadTargetPolicy, MUTATING_COMMANDS, type HostBound, type TargetPolicy, type TargetRef } from "./envelope.js";
+import { ActionAttempt, type ActionResult } from "./action-log.js";
+import { DisconnectedError } from "./connection.js";
+import { CapabilityDeniedError } from "./capability.js";
+import { GateFilesError } from "./gate-files.js";
 
 const auth = new GitHubDeviceAuth(); const tunnels = new DevTunnelsClient();
 /** Offer the library's current PROTOCOL_VERSION first (AHP issue #756:
@@ -84,9 +89,28 @@ async function access(): Promise<Secret> { return freshAccessToken(statePath(".t
  *  connects to a host. */
 function gateHostCommands(): void { assertConnected(); }
 function pick(list: TunnelInfo[], sel?: string): TunnelInfo {
+  // Under a target policy the selector was checked before any I/O; here it
+  // must also match exactly one tunnel (never the first of several).
+  if (activePolicy && sel) assertUnambiguousPick(list, sel);
   const t = sel ? list.find((x) => x.tunnelId === sel || x.name === sel) : list.find(isOnline) ?? list[0];
   if (!t) throw new Error(sel ? `No tunnel matching '${sel}'` : "No agent-host tunnels found");
   return t;
+}
+/** Per-run envelope state: the target policy loaded by resolveHost (null =
+ *  none), and the action-log record for this run (main() resets both). */
+let activePolicy: TargetPolicy | null = null;
+let attempt: ActionAttempt | undefined;
+/** The target a command line names, without I/O; undefined when the
+ *  targeting flags are invalid (resolveHost reports that). */
+function targetRefOf(rest: string[]): TargetRef | undefined {
+  const arg = argOf(rest);
+  const url = arg("--url");
+  if (url === undefined) return { kind: "tunnel", sel: arg("--tunnel") };
+  try { return { kind: "direct", url: parseDirectUrl(url).url }; } catch { return undefined; }
+}
+/** Host scope of a resolved host (host-bound tickets, action log). */
+function scopeOf(host: HostSel): string {
+  return host.kind === "direct" ? host.target.url : `tunnel:${host.sel ?? ""}`;
 }
 const argOf = (rest: string[]) => (name: string): string | undefined => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
 /** Usage error: the human text (the human-mode stderr line) stays
@@ -139,11 +163,17 @@ async function resolveHost(rest: string[]): Promise<HostSel> {
   // An empty selector would fall through to the default pick (first online
   // tunnel) and silently target the wrong host: refuse it, before any I/O.
   if (tunnel === "") throw new CliError("usage", "--tunnel requires a non-empty tunnel name or id");
-  if (url === undefined) {
-    if (tokenFile !== undefined) throw new CliError("usage", "--token-file applies only with --url (tunnel mode derives its own connect token)");
-    return { kind: "tunnel", sel: tunnel };
-  }
-  const target = parseDirectUrl(url);
+  if (url === undefined && tokenFile !== undefined) throw new CliError("usage", "--token-file applies only with --url (tunnel mode derives its own connect token)");
+  const target = url === undefined ? undefined : parseDirectUrl(url);
+  // Safety envelope, still before any token load, socket, or API call:
+  // mutations need an explicit target; a target policy (if present) must
+  // list this one.
+  const ref: TargetRef = target ? { kind: "direct", url: target.url } : { kind: "tunnel", sel: tunnel };
+  const command = attempt?.command ?? "(command)";
+  assertExplicitTarget(command, ref);
+  activePolicy = loadTargetPolicy(resolveStateDir().dir);
+  assertTargetAllowed(activePolicy, ref, command);
+  if (!target) return { kind: "tunnel", sel: tunnel };
   const { token } = await resolveDirectToken(tokenFile);
   return { kind: "direct", target, token };
 }
@@ -328,6 +358,26 @@ async function cmdFanout(rest: string[], out: Output): Promise<void> {
     out.result(tree);
   });
 }
+/** Action-log params for prompt/send: the parameters no ticket covers
+ *  (never the text, the attachment body, or a token). */
+function sendParams(rest: string[], mode: SendMode, model: ModelSelection | undefined, attachSha: string | undefined): Record<string, string | null> {
+  const arg = argOf(rest);
+  const effort = model?.config?.reasoningEffort;
+  return { mode, model: model?.id ?? null, effort: typeof effort === "string" ? effort : null, agent: loadAgentArg(rest) ?? null, expectTitle: arg("--expect-title") ?? null, attachSha256: attachSha ?? null };
+}
+/** Host-bound ticket (send/spawn/spawn-send): compute the expected digest,
+ *  check --confirm-sha256 (required live under a target policy), record it
+ *  for the action log, and on --dry-run print it before connecting.
+ *  Returns the JSON facts dry-run results carry. */
+function hostBoundTicket(out: Output, rest: string[], host: HostSel, b: HostBound, dryRun: boolean): { hostScope: string; confirmSha256: string } {
+  const hostScope = scopeOf(host);
+  const expected = hostBoundTicketSha(hostScope, b);
+  const confirm = argOf(rest)("--confirm-sha256");
+  checkHostBoundTicket({ command: b.command, policy: activePolicy, hostScope, expected, confirm, dryRun });
+  if (confirm !== undefined && attempt) attempt.ticket = confirm;
+  if (dryRun) out.line(`host-bound ticket: hostScope=${hostScope} confirmSha256=${expected}`);
+  return { hostScope, confirmSha256: expected };
+}
 /** Optional document attachment for prompt/send: --attach-file <path> with
  *  --attach-sha256 <hex> (both or neither; live sends verify the hash,
  *  dry-run prints it). The file text rides as a simple attachment's
@@ -357,6 +407,10 @@ async function cmdPrompt(rest: string[], out: Output): Promise<void> {
   if (!hasTarget(rest) || !sessionUri || !textFile || (dryRun === (confirmSha !== undefined))) {
     throw usageError("Usage: ahp-devtunnel-cli prompt (--tunnel <name|id> | --url <ws(s)://host:port>) --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--mode immediate|queue|steer|stop-and-send]", "prompt requires --tunnel or --url, --session, --text-file and exactly one of --dry-run / --confirm-sha256");
   }
+  // prompt's ticket covers the text only; under a target policy every live
+  // mutation must carry a host-bound ticket, which send has. Checked before
+  // the host is resolved (no token read).
+  if (!dryRun && loadTargetPolicy(resolveStateDir().dir)) throw new EnvelopeRefusal("usage", "prompt: a target policy is in force — prompt carries no host-bound ticket; use send with --confirm-sha256 (dry-run prints it)");
   const host = await resolveHost(rest);
   const mode = parseModeArg(rest);
   if (mode instanceof Error) throw new CliError("usage", mode.message);
@@ -368,6 +422,7 @@ async function cmdPrompt(rest: string[], out: Output): Promise<void> {
   const textSha = sha256Hex(text);
   if (!dryRun && confirmSha !== textSha) throw new CliError("sha-mismatch", `sha256 mismatch: ticket ${confirmSha} vs file ${textSha} — aborting, nothing sent`);
   const loaded = await loadAttachment(rest, !dryRun);
+  if (attempt) { attempt.ticket = confirmSha ?? null; attempt.params = sendParams(rest, mode, loadModelSelection(rest), loaded?.attachSha); }
   const result = await runPromptFlow(out, { host, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest), mode });
   out.result(result);
 }
@@ -399,16 +454,22 @@ async function cmdArchive(rest: string[], out: Output): Promise<void> {
   }
   const host = await resolveHost(rest);
   const direction = isArchived ? "archive" : "unarchive";
-  const ticketSha = archiveTicketSha(sessionUri, isArchived);
+  // Under a target policy the archive ticket is host-bound
+  // (sha256("<hostScope>\n<archive|unarchive>\n<sessionUri>")); --dry-run
+  // prints whichever ticket is in force.
+  const hostScope = activePolicy ? scopeOf(host) : undefined;
+  const ticketSha = hostScope !== undefined ? hostBoundTicketSha(hostScope, { command: direction, sessionUri }) : archiveTicketSha(sessionUri, isArchived);
+  if (hostScope !== undefined && dryRun) out.line(`host-bound ticket: hostScope=${hostScope} ticketSha256=${ticketSha}`);
+  if (attempt) { attempt.ticket = confirmSha ?? null; attempt.params = { expectTitle: expectTitle ?? null }; }
   const connectorDir = stateDir();
   const { gate, sessionUris } = loadWriteGate(connectorDir);
   if (!sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
   if (!dryRun && !gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
-  if (!dryRun && confirmSha !== ticketSha) throw new CliError("sha-mismatch", `sha256 mismatch: confirm ${confirmSha} vs ticket ${ticketSha} (${direction}) — aborting, nothing sent`);
+  if (!dryRun && confirmSha !== ticketSha) throw new CliError("sha-mismatch", `sha256 mismatch: confirm ${confirmSha} vs ticket ${ticketSha} (${direction}${hostScope !== undefined ? `, host-bound to ${hostScope}` : ""}) — aborting, nothing sent`);
   await withHost(host, gate, async (client, tunnel) => {
     const planned = await planArchive(client, { sessionUri, isArchived, expectTitle });
     out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} title=${JSON.stringify(planned.plan.title)} direction=${direction} ticketSha256=${ticketSha}`);
-    const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, title: planned.plan.title, direction, ticketSha256: ticketSha };
+    const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, title: planned.plan.title, direction, ticketSha256: ticketSha, ...(hostScope !== undefined ? { hostScope } : {}) };
     if (dryRun) {
       const envelope = { channel: planned.plan.sessionUri, action: planned.plan.action };
       if (!out.json) { console.log(JSON.stringify(envelope, null, 2)); console.log("dry-run: nothing dispatched"); }
@@ -418,7 +479,9 @@ async function cmdArchive(rest: string[], out: Output): Promise<void> {
       return;
     }
     gate.channels.add(planned.plan.sessionUri); // canary passed: allow exactly this session, this connection
+    attempt?.intent();
     const result = await dispatchArchive(client, planned);
+    if (result.verified) attempt?.verified();
     out.line(`dispatched ${direction} clientSeq=${result.clientSeq} verified=${result.verified}`);
     await planned.tracker.close();
     const dispatched = { direction, clientSeq: result.clientSeq, verified: result.verified };
@@ -495,7 +558,9 @@ async function runPromptFlow(out: Output, opts: { host: HostSel; sessionUri: str
     }
     if (!gate) throw new Error("internal: dispatch requested without a write gate");
     gate.channels.add(planned.plan.chatUri); // canary passed: allow exactly this chat, this connection
+    attempt?.intent();
     const result = await dispatchPrompt(client, planned);
+    if (result.sent && result.verified) attempt?.verified();
     const cancel = result.cancelledTurnId ? { cancelledTurnId: result.cancelledTurnId, cancelCleared: result.cancelCleared } : {};
     if (result.cancelledTurnId) out.line(`cancel turnId=${result.cancelledTurnId} cleared=${result.cancelCleared}`);
     let failure: CliError | undefined;
@@ -553,11 +618,14 @@ async function cmdSend(rest: string[], out: Output): Promise<void> {
   const text = await readCallerFile("--text-file", textFile);
   const textSha = sha256Hex(text);
   if (ticketSha !== textSha) throw new CliError("sha-mismatch", `sha256 mismatch: ticket ${ticketSha} vs file ${textSha} — aborting, nothing sent, no gate files touched`);
+  if (attempt) attempt.ticket = ticketSha;
+  const bound = hostBoundTicket(out, rest, host, { command: "send", sessionUri, text }, dryRun);
   const loaded = await loadAttachment(rest, !dryRun);
+  if (attempt) attempt.params = sendParams(rest, mode, loadModelSelection(rest), loaded?.attachSha);
   const connectorDir = stateDir();
   const result = await afterGates(out, dryRun, GATES_OFF_SEND, () => withSendGate(connectorDir, sessionUri, dryRun, (gate) =>
     runPromptFlow(out, { host, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest), mode })));
-  out.result(result);
+  out.result(dryRun ? { ...result, ...bound } : result);
 }
 /** Spawn spec file shape, shared by `spawn` and `spawn-send` (`agent` is
  *  read by `spawn-send` only). `config` is passed through verbatim to
@@ -610,17 +678,23 @@ async function cmdSpawn(rest: string[], out: Output): Promise<void> {
   const specSha = sha256Hex(specText);
   if (ticketSha !== specSha) throw new CliError("sha-mismatch", `sha256 mismatch: ticket ${ticketSha} vs spec ${specSha} — aborting, nothing created, no gate files touched`);
   const spec = parseSpawnSpec(specText, specFile);
+  if (attempt) attempt.ticket = ticketSha;
+  const bound = hostBoundTicket(out, rest, host, { command: "spawn", spec }, dryRun);
   const sessionUri = `ahp-session:/${randomUUID()}`;
+  if (attempt) attempt.session = sessionUri;
   const connectorDir = stateDir();
   const result = await afterGates(out, dryRun, GATES_OFF_SPAWN, () => withSpawnGate(connectorDir, [sessionUri], dryRun, (gate) =>
     withHost(host, gate, async (client, tunnel) => {
       const params = buildCreateSessionParams(sessionUri, spec);
       out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(params)} specSha256=${specSha}`);
       const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, create: params, specSha256: specSha };
-      if (dryRun || !gate) { out.line("dry-run: nothing created"); return head; }
+      if (dryRun || !gate) { out.line("dry-run: nothing created"); return { ...head, ...bound }; }
+      attempt?.intent();
       await client.request("createSession", params as never);
+      attempt?.accepted();
       const { result } = await client.subscribe(sessionUri);
       const state = (result as { snapshot: { state: { status?: number; provider?: string } } }).snapshot.state;
+      if (state) attempt?.verified();
       out.line(`created session=${sessionUri} provider=${state.provider ?? "?"} status=${state.status ?? "?"}`);
       return { ...head, created: { session: sessionUri, provider: state.provider ?? null, status: state.status ?? null } };
     })));
@@ -650,8 +724,15 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
   const combinedSha = sha256Hex(`${specText}\n${text}`);
   if (ticketSha !== combinedSha) throw new CliError("sha-mismatch", `sha256 mismatch: ticket ${ticketSha} vs spec+text ${combinedSha} — aborting, nothing created, no gate files touched`);
   const spec = parseSpawnSpec(specText, specFile);
+  if (attempt) attempt.ticket = ticketSha;
+  const bound = hostBoundTicket(out, rest, host, { command: "spawn-send", spec, text }, dryRun);
   const sessionUri = `ahp-session:/${randomUUID()}`;
   const chatUri = `ahp-chat:/${randomUUID()}`;
+  if (attempt) {
+    const m = loadModelSelection(rest); const effort = m?.config?.reasoningEffort;
+    attempt.session = sessionUri;
+    attempt.params = { model: m?.id ?? null, effort: typeof effort === "string" ? effort : null, timeoutMs, attachSha256: loaded?.attachSha ?? null };
+  }
   const connectorDir = stateDir();
   const result = await afterGates(out, dryRun, GATES_OFF_SPAWN, () => withSpawnGate(connectorDir, [sessionUri, chatUri], dryRun, (gate) =>
     withHost(host, gate, async (client, tunnel): Promise<Record<string, unknown>> => {
@@ -660,20 +741,26 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
       const textSha = sha256Hex(text);
       out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(createParams)} then send textSha256=${textSha} chars=${text.length}${modelNote(model)}${spec.agent ? ` agent=${spec.agent}` : ""}`);
       const head: Record<string, unknown> = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, create: createParams, textSha256: textSha, chars: text.length, model: modelJson(model), agent: spec.agent ?? null, ...(loaded ? { attachSha256: loaded.attachSha } : {}) };
-      if (dryRun || !gate) { out.line("dry-run: nothing created, nothing sent"); return head; }
+      if (dryRun || !gate) { out.line("dry-run: nothing created, nothing sent"); return { ...head, ...bound }; }
+      attempt?.intent();
       await client.request("createSession", createParams as never);
+      attempt?.accepted();
       const { result } = await client.subscribe(sessionUri);
       const state = (result as { snapshot: { state: SessionState } }).snapshot.state;
       const hasChat = Boolean(state.defaultChat ?? state.chats?.[0]?.resource);
       if (!hasChat) {
+        attempt?.dispatchAgain();
         await client.request("createChat", { channel: sessionUri, chat: chatUri } as never);
+        attempt?.accepted();
         out.line(`created chat=${chatUri} (session had none)`);
         head.createdChat = chatUri;
       }
       await client.unsubscribe(sessionUri).catch(() => {});
       const planned = await planPrompt(client, { sessionUri, text, ...(loaded ? { attachments: [loaded.attachment] } : {}), model, agent: spec.agent });
       gate.channels.add(planned.plan.chatUri);
+      attempt?.dispatchAgain();
       const dispatched = await dispatchPrompt(client, planned);
+      if (dispatched.verified) attempt?.verified();
       out.line(`created session=${sessionUri} chat=${planned.plan.chatUri} turnId=${dispatched.turnId} verified=${dispatched.verified}`);
       Object.assign(head, { session: sessionUri, chat: planned.plan.chatUri, turnId: dispatched.turnId, verified: dispatched.verified });
       if (!dispatched.verified) {
@@ -897,6 +984,7 @@ async function cmdAnswer(rest: string[], out: Output): Promise<void> {
   const hostScope = host.kind === "direct" ? host.target.url : tunnelHostScope(typedTunnelId as string);
   const payloadText = await readCallerFile("--answer-file", answerFile);
   const expected = answerTicketSha(hostScope, sessionUri, gateId, payloadText);
+  if (attempt) attempt.ticket = ticketSha;
   if (ticketSha !== expected) throw new CliError("sha-mismatch", `sha256 mismatch: ticket ${ticketSha} vs answer ${expected} (hostScope ${hostScope}, session, gate ${gateId}, answer file) — aborting, nothing sent, no gate files touched`);
   const payload = parseAnswerPayload(payloadText, answerFile);
   const connectorDir = stateDir();
@@ -930,8 +1018,10 @@ async function cmdAnswer(rest: string[], out: Output): Promise<void> {
         recheckGate(planned);
         writeGate.enabled = true; writeGate.channels.add(plan.chatUri); // canary passed: exactly this chat, this connection
         let r: Awaited<ReturnType<typeof dispatchAnswer>>;
+        attempt?.intent();
         try { r = await dispatchAnswer(client, planned); }
         finally { writeGate.enabled = false; writeGate.channels.clear(); }
+        if (r.verified) attempt?.verified();
         out.line(`dispatched ${plan.action.type} clientSeq=${r.clientSeq} verified=${r.verified}${r.resolution ? ` resolution=${r.resolution}` : ""}`);
         const dispatched = { type: plan.action.type, clientSeq: r.clientSeq, verified: r.verified, resolution: r.resolution };
         if (!r.verified) throw new CliError("timeout", "verify timeout: gate still open after 15s — outcome UNKNOWN, do not retry without explicit approval", { extra: { ...liveHead, dispatched } });
@@ -947,6 +1037,10 @@ async function cmdAnswer(rest: string[], out: Output): Promise<void> {
  *  WebSocket hosts listed in AHP_HEALTH_RIGS (comma-separated ws:// URLs). */
 async function cmdHealth(out: Output): Promise<void> {
   gateHostCommands();
+  // health probes every tunnel plus AHP_HEALTH_RIGS with no target of its
+  // own, so it cannot be held to a target policy: refuse before any I/O.
+  const policy = loadTargetPolicy(resolveStateDir().dir);
+  if (policy) throw new EnvelopeRefusal("not-allowlisted", `health: a target policy is in force (${policy.path}) — health probes every host and is refused; use probe --tunnel/--url for a listed target`);
   const token = await access();
   const list = await tunnels.listAgentHostTunnels(token);
   const hosts: Record<string, unknown>[] = [];
@@ -1019,6 +1113,7 @@ export function generalUsage(): string {
  *  message on stderr; --json prints `{error, message}` on stdout. */
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
   resetJsonWriter();
+  activePolicy = null; attempt = undefined;
   const [cmd, ...rest] = argv;
   const out = new Output(rest.includes("--json"), cmd === "watch" && rest.includes("--jsonl") && !rest.includes("--json"));
   try {
@@ -1041,9 +1136,40 @@ async function dispatch(cmd: string | undefined, rest: string[], out: Output): P
     const text = `Usage: ${COMMANDS[cmd].usage}`;
     out.line(text); out.result({ command: cmd, usage: text }); return;
   }
-  // Flag validation first: before gates, tokens, or any network I/O.
-  // FlagError → reportError (usage code; the usage line stays on stderr).
-  validateFlags(cmd, rest);
+  if (!Object.hasOwn(COMMANDS, cmd)) throw new CliError("usage", `unknown command: ${cmd}`, { stderrOnly: generalUsage() });
+  // Action log: every live mutation attempt, and every envelope refusal
+  // (any command), gets an entry; see src/action-log.ts.
+  const live = MUTATING_COMMANDS.has(cmd) && !rest.includes("--dry-run");
+  const a = new ActionAttempt(cmd, () => stateDir(), undefined, () => activePolicy !== null);
+  attempt = a;
+  const ref = targetRefOf(rest);
+  a.host = ref ? hostScopeOf(ref) : null;
+  a.session = argOf(rest)("--session") ?? null;
+  try {
+    // Flag validation first: before gates, tokens, or any network I/O.
+    // FlagError → reportError (usage code; the usage line stays on stderr).
+    validateFlags(cmd, rest);
+    // Read-only latch: a live mutation is refused before anything else.
+    if (live) assertNotReadOnly(resolveStateDir().dir, cmd);
+    await runCommand(cmd, rest, out);
+  } catch (e) {
+    if (live || e instanceof EnvelopeRefusal) a.finish(outcomeOf(e, a));
+    throw e;
+  }
+  if (live) a.finish("ok");
+}
+/** Outcome of a failed run: after dispatch it is an error (certainty comes
+ *  from the stage reached); before it, the CLI's own refusals (envelope,
+ *  flags, gates, allowlist, tickets, kill switch, canary) are "refused",
+ *  anything else (host/transport failures) is "error". */
+const REFUSAL_CODES = new Set(["usage", "disconnected", "gate-disabled", "not-allowlisted", "sha-mismatch", "title-mismatch"]);
+function outcomeOf(e: unknown, a: ActionAttempt): ActionResult {
+  if (a.stage !== "pre") return "error";
+  if (e instanceof EnvelopeRefusal || e instanceof FlagError || e instanceof GateFilesError || e instanceof DisconnectedError || e instanceof CapabilityDeniedError || e instanceof CanaryError) return "refused";
+  if (e instanceof CliError && REFUSAL_CODES.has(e.code)) return "refused";
+  return "error";
+}
+async function runCommand(cmd: string, rest: string[], out: Output): Promise<void> {
   if (cmd === "auth") return cmdAuth();
   if (cmd === "hosts") return cmdHosts(out);
   if (cmd === "disconnect") {

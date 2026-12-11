@@ -22,11 +22,20 @@ export const DISCONNECTED_MESSAGE = "Connector is disconnected (connection toggl
 export class DisconnectedError extends Error {
   constructor() { super(DISCONNECTED_MESSAGE); this.name = "DisconnectedError"; }
 }
+/** True when AHP_DEVTUNNEL_HOME pins the state dir. A pinned dir is a
+ *  self-contained client dir: it never falls back to legacy package-root
+ *  files (see state-dir.ts), so the legacy kill-switch flag neither
+ *  stops it nor is removed by it. */
+function homePinned(o: StateDirEnv): boolean {
+  return !!(o.env ?? process.env).AHP_DEVTUNNEL_HOME;
+}
 /** True when the kill-switch is off. Sync and cheap: safe on hot paths.
- *  Explicit flagPath = that file only (tests). Default = EITHER the
- *  state-dir flag OR the legacy package-root flag. */
+ *  Explicit flagPath = that file only (tests). Default = the state-dir
+ *  flag, OR (only when the state dir is not pinned by AHP_DEVTUNNEL_HOME)
+ *  the legacy package-root flag. */
 export function isDisconnected(flagPath?: string, o: StateDirEnv = {}): boolean {
   if (flagPath !== undefined) return existsSync(flagPath);
+  if (homePinned(o)) return existsSync(defaultFlagPath(o));
   return existsSync(defaultFlagPath(o)) || existsSync(legacyFlagPath(o));
 }
 /** Throws DisconnectedError when the kill-switch is off. Call before any network work. */
@@ -41,9 +50,11 @@ export function setDisconnected(flagPath?: string, o: StateDirEnv = {}): void {
   chmodSync(path, STATE_FILE_MODE); // writeFileSync's mode applies only on create
 }
 /** Flip the switch on: remove the flag file. Idempotent. The default form
- *  also removes the legacy flag, since isDisconnected() honours it. */
+ *  also removes the legacy flag, since isDisconnected() honours it —
+ *  except from a pinned client dir (AHP_DEVTUNNEL_HOME set), which must
+ *  not reach outside its own state dir. */
 export function setConnected(flagPath?: string, o: StateDirEnv = {}): void {
   if (flagPath !== undefined) { rmSync(flagPath, { force: true }); return; }
   rmSync(defaultFlagPath(o), { force: true });
-  rmSync(legacyFlagPath(o), { force: true });
+  if (!homePinned(o)) rmSync(legacyFlagPath(o), { force: true });
 }

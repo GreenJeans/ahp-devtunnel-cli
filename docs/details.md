@@ -52,14 +52,20 @@ Three tiers, enforced in the transport `send` path:
 - Dispatch is fire-and-forget write-ahead: **never blind-retry**. A verify
   timeout is reported as "outcome unknown", not retried.
 - A kill-switch (`.disconnected` flag) makes host commands refuse before
-  any network I/O.
+  any network I/O. It is one switch per state directory, for every target
+  — see "Per-client safety envelope" for what that means in the shared
+  default directory.
+- For hosts the operator does not own, a per-state-directory envelope
+  (target policy, read-only latch, host-bound tickets, action log) tightens
+  all of the above — see "Per-client safety envelope".
 - Tokens live in `.tokens.json` in the state directory (mode 0600) and
   are never printed. Commands print hashes, counts, and status — not transcripts.
 
 ## State directory
 
 All on-disk state (`.tokens.json`, `.write-enabled`, `.write-sessions`,
-`.disconnected`, and `enrich`'s default `captures/`) lives in one
+`.disconnected`, the envelope files `.target-policy.json`, `.read-only`
+and `.action-log.jsonl`, and `enrich`'s default `captures/`) lives in one
 per-user directory, so it survives `npm install -g` upgrades and
 reinstalls (the kill-switch stays off across an upgrade):
 
@@ -79,6 +85,171 @@ root, they are still used and a notice is printed on stderr. Move them
 into the new directory (or set `AHP_DEVTUNNEL_HOME`) to silence it.
 `AHP_DEVTUNNEL_HOME` never falls back to legacy files.
 
+## Per-client safety envelope
+
+When the CLI is pointed at hosts that belong to someone else (a client),
+give each client its own state directory — a small wrapper that sets
+`AHP_DEVTUNNEL_HOME=<dir for that client>` before calling the CLI — and
+put that client's envelope in it. There is no profile flag: everything
+below is a file in the state directory, so the envelope is whatever the
+selected directory contains. With none of these files present, nothing
+changes (single-operator use stays as it was).
+
+### Target policy (`.target-policy.json`)
+
+```json
+{ "targets": [ { "tunnel": "client-box" }, { "url": "wss://agent.client.example:8443" } ] }
+```
+
+Each entry names one target: `tunnel` is matched exactly against
+`--tunnel` as typed (a name or an id — list the id too if you also target
+the tunnel by id, e.g. for `answer`, which requires the id); `url` is
+normalized the same way `--url` is (scheme + host + port + path, scheme
+default port filled in) and compared normalized. While the file exists:
+
+- Every host-connecting command (all reads and all writes) whose target is
+  not listed is refused with `not-allowlisted` **before any token load,
+  socket, or Dev Tunnels API call**.
+- A command that names no target (`probe`, `models`, `agents`, `enrich`,
+  `sync` without `--tunnel`/`--url`) is refused with `usage` instead of
+  discovering a default host — discovery would need the network before the
+  target could be checked. `health`, which probes every tunnel and
+  `AHP_HEALTH_RIGS` host, is refused (`not-allowlisted`). `hosts` (a
+  Dev Tunnels listing that connects to no host) is unaffected.
+- In tunnel mode, after the tunnel list is fetched, a selector that matches
+  more than one tunnel (one's id and another's name) is refused
+  (`not-allowlisted`) instead of taking the first match.
+- A policy file that cannot be read, is not JSON, or has any malformed
+  entry refuses every target (`not-allowlisted`) until it is fixed.
+  `{"targets": []}` is valid and allows nothing.
+
+Error-code choice: no new codes. An off-policy target is "not on an
+allowlist", the closest existing meaning, so it is `not-allowlisted`; a
+missing target is a command-line problem, so it is `usage`.
+
+### Explicit target for mutations
+
+`send`, `prompt`, `archive`, `answer`, `spawn` and `spawn-send` always
+require `--tunnel` or `--url` (a `usage` error otherwise, before any I/O),
+with or without a policy. They never fall back to default-host discovery.
+Read commands keep their discovery behaviour when no policy is present.
+
+### Read-only latch (`.read-only`)
+
+Create the file to latch the state directory read-only; delete it to
+release. Contents are ignored. There is no command for it (the existing
+`connect`/`disconnect` pair is a connection switch, not a write switch):
+
+```sh
+touch "$AHP_DEVTUNNEL_HOME/.read-only"   # latch
+rm "$AHP_DEVTUNNEL_HOME/.read-only"      # release
+```
+
+While it exists, every live mutating command (`send`, `prompt`,
+`archive`, `answer`, `spawn`, `spawn-send`) is refused with
+`gate-disabled` before any gate file is touched and before any network
+I/O — including `send`/`spawn`/`spawn-send`, which otherwise raise their
+own gate transiently and so are not stopped by an absent `.write-enabled`.
+The latch is enforced at three points: the CLI refuses first; the
+gate-file helpers (`withWriteFlag`, `withWriteGateFiles`) refuse to open
+a gate; and `loadWriteGate` never reports an enabled gate (so `prompt`
+and `archive` stay closed even with a pre-raised `.write-enabled`).
+Reads and `--dry-run` runs (which dispatch nothing) are unaffected.
+
+### Host-bound tickets (`--confirm-sha256` on `send`, `spawn`, `spawn-send`)
+
+The classic tickets cover the payload only. A host-bound ticket also
+binds the host and the command, so an approval for one client's host
+cannot be replayed against another. Preimages (UTF-8, then sha256 hex;
+`\n` is a newline):
+
+| Command | Host-bound ticket preimage |
+|---|---|
+| `send` | `<hostScope>\nsend\n<sessionUri>\n<text file UTF-8 string>` |
+| `spawn` | `<hostScope>\nspawn\n<canonical spec>` |
+| `spawn-send` | `<hostScope>\nspawn-send\n<canonical spec>\n<text file UTF-8 string>` |
+| `archive` (policy present) | `<hostScope>\n<archive\|unarchive>\n<sessionUri>` — passed as the usual `--confirm-sha256` |
+
+- `hostScope` follows `answer`'s convention: `tunnel:<--tunnel as typed>`,
+  or the normalized `--url` (e.g. `wss://agent.client.example:8443/`).
+- `canonical spec` = the spec file parsed as JSON and re-serialized with
+  object keys sorted (recursively) and no whitespace, so formatting
+  changes do not change the ticket but any value change does.
+- `--dry-run` prints the expected value before connecting
+  (`host-bound ticket: hostScope=… confirmSha256=…`; `--json` adds
+  `hostScope` and `confirmSha256` to the dry-run result), so it is
+  available even when the host is unreachable.
+- Without a policy, `--confirm-sha256` is optional on these three
+  commands; when given it must match. With a policy, a live run without it
+  is refused (`usage`) and a wrong one (`sha-mismatch`) — both before any
+  gate file or dispatch. The classic `--ticket-sha256` is still required
+  and checked either way.
+- `archive`: with a policy present its `--confirm-sha256` must be the
+  host-bound form above (its dry-run prints that value as `ticketSha256`,
+  plus `hostScope`); without a policy it is unchanged.
+- `prompt` has no host-bound form (its `--confirm-sha256` is the text
+  hash), so with a policy present a live `prompt` is refused (`usage`) —
+  use `send`. Its `--dry-run` still works.
+- `answer` is already host-bound (hostScope + session + gate + answer) and
+  is unchanged.
+
+### The legacy `.disconnected` kill switch
+
+The kill switch is the presence of `.disconnected` in the state directory.
+It is deliberately target-agnostic: it is checked before the target is
+even parsed, and again inside both transports, which know no target. The
+file's contents are ignored — writing a host name into it does not scope
+it. So:
+
+- With one state directory per client, `disconnect` stops that client
+  only; other clients' directories are unaffected.
+- **In the shared default directory** (no `AHP_DEVTUNNEL_HOME`: the
+  `XDG_DATA_HOME` / platform directory), one `disconnect` stops **every
+  client and every target** that runs without a wrapper. That is the
+  intended fail-closed behaviour of a kill switch, but do not use the
+  default directory to serve more than one client if you need to stop one
+  of them alone — give each client a directory and disconnect there.
+
+### Action log (`.action-log.jsonl`)
+
+An append-only JSON-lines log in the state directory, created mode 0600
+(an existing file is tightened to 0600, never widened; appends refuse to
+follow a symlink). One record per live mutation attempt, and one per
+envelope refusal of any command (off-policy target, missing target under
+a policy, latch, missing/wrong host-bound ticket, `health` under a
+policy). Successful reads and `--dry-run` runs are not logged.
+
+```json
+{"ts":"2026-12-10T18:04:11.201Z","command":"send","host":"tunnel:client-box","session":"ahp-session:/…","ticket":"<sha256 hex>","params":{"mode":"immediate","model":null,"effort":null,"agent":null,"expectTitle":null,"attachSha256":null},"result":"ok","certainty":"verified","phase":"outcome","attempt":"<uuid>"}
+```
+
+| field | meaning |
+|---|---|
+| `ts` | ISO-8601 time the line was written |
+| `command` | the command name |
+| `host` | host label (`tunnel:<selector>` or normalized URL) — never a token; `null` when no target was given |
+| `session` | session URI (`spawn`/`spawn-send`: the client-minted one) or `null` |
+| `ticket` | the ticket the run presented (host-bound `--confirm-sha256` if given, else the classic ticket), or `null` |
+| `params` | parameters no ticket covers (`send`/`prompt`: mode, model, effort, agent, expectTitle, attachSha256; `spawn-send`: model, effort, timeoutMs, attachSha256; `archive`: expectTitle) — never message bodies, file contents, or tokens |
+| `result` | `"ok"`, `"refused"` (the CLI's own checks stopped it before dispatch: envelope, flags, gates, allowlist, tickets, kill switch, canary), or `"error"` (host/transport failure, or any failure after dispatch); `null` on intent lines |
+| `certainty` | `"verified"`: the command read the effect back from host state — or nothing was dispatched, so the outcome is certain by construction; `"reported"`: the host accepted the request but nothing was read back (e.g. `createSession` returned, the follow-up read failed); `"UNKNOWN"`: dispatched, outcome not determined (verify timeout, connection lost after dispatch) |
+| `phase` | `"intent"` or `"outcome"` |
+| `attempt` | random id pairing an intent line with its outcome line |
+
+Design: an **intent + outcome pair**. Immediately before the first write
+frame (or `createSession` request) leaves the process, an intent line is
+appended (`result: null`, `certainty: "UNKNOWN"`); when the command ends,
+an outcome line with the same `attempt`. A run killed in between (SIGKILL,
+crash) still leaves the intent line, so a dispatched mutation is never
+missing from the log — an intent without an outcome means outcome
+UNKNOWN. Attempts that never dispatch write just the outcome line. Each
+line is a single `write` on an append-mode descriptor.
+
+Logging never breaks a command: a failed append prints a stderr warning
+and the command's result stands. A failed append for a refusal prints a
+loud `WARNING: ACTION LOG WRITE FAILED for a REFUSAL …` line (the refusal
+still stands).
+
 ## Commands
 
 ```
@@ -97,10 +268,10 @@ gates --tunnel <id> --session <uri> [--json]   # open input requests / tool conf
 models --tunnel <id>                         # model ids + config schemas
 agents --tunnel <id> [--session <uri>] [--json]  # custom agents on the host
 prompt --tunnel <id> --session <uri> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <t>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send]
-send --tunnel <id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--expect-title <t>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--dry-run]
+send --tunnel <id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--confirm-sha256 <host-bound hex>] [--expect-title <t>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--dry-run]
 archive --tunnel <id> --session <uri> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <t>]
-spawn --tunnel <id> --spec-file <path> --ticket-sha256 <hex> [--dry-run]
-spawn-send --tunnel <id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run]
+spawn --tunnel <id> --spec-file <path> --ticket-sha256 <hex> [--confirm-sha256 <host-bound hex>] [--dry-run]
+spawn-send --tunnel <id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--confirm-sha256 <host-bound hex>] [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run]
 answer --tunnel <id> --session <uri> --gate <id> --answer-file <path> --ticket-sha256 <hex> [--dry-run]
 connect | disconnect | connection            # kill-switch
 help [command] | --help | -h | --version | -V  # exit 0
@@ -202,11 +373,11 @@ Error codes (fixed set):
 
 | code | meaning |
 |---|---|
-| `usage` | bad/missing/unknown flag, unknown command, unreadable input file, invalid spec or answer JSON, `answer --tunnel` given something other than the picked tunnel's id |
+| `usage` | bad/missing/unknown flag, unknown command, unreadable input file, invalid spec or answer JSON, `answer --tunnel` given something other than the picked tunnel's id, no target named while a target policy is in force, a live `send`/`spawn`/`spawn-send` without `--confirm-sha256` under a policy, live `prompt` under a policy |
 | `disconnected` | the kill-switch is off (`.disconnected` present) |
-| `gate-disabled` | `.write-enabled` absent, a stale `.write-enabled` blocks opening the gate, or the transport refused a frame |
-| `not-allowlisted` | session not in `.write-sessions` |
-| `sha-mismatch` | ticket / confirm / attachment hash does not match |
+| `gate-disabled` | `.write-enabled` absent, a stale `.write-enabled` blocks opening the gate, the `.read-only` latch is set, or the transport refused a frame |
+| `not-allowlisted` | session not in `.write-sessions`; target not in `.target-policy.json` (or the policy is malformed, or the tunnel selector is ambiguous under it); `health` while a policy is in force |
+| `sha-mismatch` | ticket / confirm / host-bound / attachment hash does not match |
 | `title-mismatch` | `--expect-title` canary failed |
 | `host-error` | Dev Tunnels / auth / host failure, tunnel offline or unknown, any other canary abort (busy chat, unknown agent, already archived, no snapshot, gate not open or changed, answer does not fit the gate) |
 | `timeout` | verify timeout (outcome UNKNOWN — never retry), stop-and-send cancel did not clear, `wait` timeout (exit 2, including `--until gate`), `watch --until` timeout (exit 2), `spawn-send` settle timeout (exit 2), gateway timeout |
@@ -227,10 +398,10 @@ Schemas (`?` = present only when applicable; `T|null` = may be null):
 | `wait` | `{ session, until: "idle"\|"input-needed"\|"gate"\|"any", reached: boolean, status: string, title: string, waitedMs: number }`; `--until gate` adds `chat: string\|null, gates: Gate[]`; on timeout the same fields ride on a `timeout` error (exit 2) |
 | `gates` | `{ host, tunnelId, session, title: string\|null, chat: string\|null, activeTurn: string\|null, gates: Gate[] }` — `Gate` is described in [docs/gates.md](docs/gates.md) |
 | `term` | `{ host, tunnelId, terminal: string, title: string\|null, cwd: string\|null, lifecycle: { status: string, exitCode?: number }\|null, isPty?: boolean, supportsCommandDetection?: boolean, truncated: boolean, lines: number, bytes: number, parts: [{ type: "unclassified", text } \| { type: "command", commandId?, commandLine: string, cwd?: string, output: string, isComplete?: boolean, exitCode?: number, durationMs?: number }] }` |
-| `prompt` / `send` | `{ dryRun: boolean, host, tunnelId, session, chat: string, textSha256: string, chars: number, mode: "immediate"\|"queue"\|"steer"\|"stop-and-send", pendingId?: string, cancelsTurn?: string, model: { id: string, effort?: string }\|null, agent?: { name, uri, modelPin? }, attachSha256?: string, attachChars?: number }` + dry-run: `envelope: { channel, mode, pendingId?, cancelsTurn?, preAction?, action }` (the exact object human mode prints) · live: `dispatched: { mode, sent: boolean, turnId?\|pendingId?: string, clientSeq?: number, verified?: boolean, cancelledTurnId?: string, cancelCleared?: boolean }` · `send` live: `gatesOff: true` |
-| `archive` | `{ dryRun: boolean, host, tunnelId, session, title: string, direction: "archive"\|"unarchive", ticketSha256: string }` + dry-run: `envelope: { channel, action }` · live: `dispatched: { direction, clientSeq: number, verified: boolean }` |
-| `spawn` | `{ dryRun: boolean, host, tunnelId, create: { channel, provider?, workingDirectories?, config?: object }, specSha256: string }` + live: `created: { session: string, provider: string\|null, status: number\|null }, gatesOff: true` |
-| `spawn-send` | `{ dryRun: boolean, host, tunnelId, create, textSha256: string, chars: number, model: {id, effort?}\|null, agent: string\|null, attachSha256?: string }` + live: `createdChat?: string, session, chat, turnId: string, verified: boolean, settled: { status: string, timedOut: boolean }, gatesOff: true` |
+| `prompt` / `send` | `{ dryRun: boolean, host, tunnelId, session, chat: string, textSha256: string, chars: number, mode: "immediate"\|"queue"\|"steer"\|"stop-and-send", pendingId?: string, cancelsTurn?: string, model: { id: string, effort?: string }\|null, agent?: { name, uri, modelPin? }, attachSha256?: string, attachChars?: number }` + dry-run: `envelope: { channel, mode, pendingId?, cancelsTurn?, preAction?, action }` (the exact object human mode prints) · live: `dispatched: { mode, sent: boolean, turnId?\|pendingId?: string, clientSeq?: number, verified?: boolean, cancelledTurnId?: string, cancelCleared?: boolean }` · `send` live: `gatesOff: true` · `send` dry-run: `hostScope: string, confirmSha256: string` (the host-bound ticket) |
+| `archive` | `{ dryRun: boolean, host, tunnelId, session, title: string, direction: "archive"\|"unarchive", ticketSha256: string, hostScope?: string }` (`hostScope` and a host-bound `ticketSha256` while a target policy is in force) + dry-run: `envelope: { channel, action }` · live: `dispatched: { direction, clientSeq: number, verified: boolean }` |
+| `spawn` | `{ dryRun: boolean, host, tunnelId, create: { channel, provider?, workingDirectories?, config?: object }, specSha256: string }` + dry-run: `hostScope: string, confirmSha256: string` · live: `created: { session: string, provider: string\|null, status: number\|null }, gatesOff: true` |
+| `spawn-send` | `{ dryRun: boolean, host, tunnelId, create, textSha256: string, chars: number, model: {id, effort?}\|null, agent: string\|null, attachSha256?: string }` + dry-run: `hostScope: string, confirmSha256: string` · live: `createdChat?: string, session, chat, turnId: string, verified: boolean, settled: { status: string, timedOut: boolean }, gatesOff: true` |
 | `answer` | `{ dryRun: boolean, hostScope: string, session, gate: string, gateKind: "input"\|"tool-confirmation", answerSha256: string, ticketSha256: string }` + dry-run: `envelope: { channel: null, action }` (no host contacted; channel and tool `turnId` are resolved live) · live: `host, tunnelId, chat: string, turnId: string, dispatched: { type, clientSeq: number, verified: boolean, resolution: string\|null }, gatesOff: true` |
 
 `Breakdown` = `{ idle, in_progress, input_needed, error, unknown: number }`.
@@ -266,6 +437,8 @@ approved by reading the dry-run print, not by the hash.
 | `spawn-send` | `--ticket-sha256` | spec file UTF-8 string + `"\n"` + text file UTF-8 string (the spec carries `provider`, `workingDirectories`, `config`, and `agent`) |
 | `archive` | `--confirm-sha256` | `"<archive\|unarchive>\n<sessionUri>"` |
 | `answer` | `--ticket-sha256` | `"<hostScope>\n<sessionUri>\n<gateId>\n"` + answer file UTF-8 string; hostScope = `tunnel:<--tunnel as typed>` or the normalized `--url` (see [docs/gates.md](docs/gates.md)) |
+| `send` / `spawn` / `spawn-send` | `--confirm-sha256` (host-bound; optional, required under a target policy) | host scope + command + payload — see "Per-client safety envelope" |
+| `archive` (target policy present) | `--confirm-sha256` | `"<hostScope>\n<archive\|unarchive>\n<sessionUri>"` |
 | any of the above | `--attach-sha256` | attachment file UTF-8 string (separate hash, checked on live sends) |
 
 Spawn spec shape (JSON object): `{provider?, workingDirectories?: string[], config?: object, agent? (spawn-send)}`.
@@ -287,7 +460,8 @@ and unverified by this tool.
 **Not covered by any hash:** `--model`, `--effort`, `--agent` on
 `prompt`/`send`, `--tunnel`, `--session`, `--expect-title`,
 `--timeout-ms` (except on `answer`, whose ticket covers the host,
-`--session`, and `--gate`). `--model`/`--effort` (or `model=(host default)`) and
+`--session`, and `--gate`, and the host-bound `--confirm-sha256`, which
+covers the host and, on `send`, `--session`). `--model`/`--effort` (or `model=(host default)`) and
 the resolved agent are printed on the dry-run header line — that print
 is what the operator approves. `prompt` sessions are further
 constrained by the `.write-sessions` allowlist (a pre-existing,

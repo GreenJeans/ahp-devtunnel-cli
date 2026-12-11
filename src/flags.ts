@@ -53,18 +53,18 @@ export const COMMANDS: Record<string, CommandFlags> = {
     usage: `ahp-devtunnel-cli prompt ${TGT} --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--json]`,
   },
   send: {
-    values: [...HOST, "--session", "--text-file", "--ticket-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run", "--json"],
-    usage: `ahp-devtunnel-cli send ${TGT} --session <ahp-session:/…> --text-file <path> --ticket-sha256 <hex> [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--dry-run] [--json]`,
+    values: [...HOST, "--session", "--text-file", "--ticket-sha256", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run", "--json"],
+    usage: `ahp-devtunnel-cli send ${TGT} --session <ahp-session:/…> --text-file <path> --ticket-sha256 <hex> [--confirm-sha256 <host-bound hex>] [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--dry-run] [--json]`,
   },
   archive: {
     values: [...HOST, "--session", "--confirm-sha256", "--expect-title"], bools: ["--dry-run", "--unarchive", "--json"],
     usage: `ahp-devtunnel-cli archive ${TGT} --session <ahp-session:/…> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--json]`,
   },
-  spawn: { values: [...HOST, "--spec-file", "--ticket-sha256"], bools: ["--dry-run", "--json"], usage: `ahp-devtunnel-cli spawn ${TGT} --spec-file <path> --ticket-sha256 <hex> [--dry-run] [--json]` },
+  spawn: { values: [...HOST, "--spec-file", "--ticket-sha256", "--confirm-sha256"], bools: ["--dry-run", "--json"], usage: `ahp-devtunnel-cli spawn ${TGT} --spec-file <path> --ticket-sha256 <hex> [--confirm-sha256 <host-bound hex>] [--dry-run] [--json]` },
   "spawn-send": {
     // No --agent: spawn-send takes the agent from the spec JSON so the ticket hash covers it.
-    values: [...HOST, "--spec-file", "--text-file", "--ticket-sha256", "--timeout-ms", ...ATTACH, ...MODEL], bools: ["--dry-run", "--json"],
-    usage: `ahp-devtunnel-cli spawn-send ${TGT} --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run] [--json]  (agent: set "agent" in the spec JSON)`,
+    values: [...HOST, "--spec-file", "--text-file", "--ticket-sha256", "--confirm-sha256", "--timeout-ms", ...ATTACH, ...MODEL], bools: ["--dry-run", "--json"],
+    usage: `ahp-devtunnel-cli spawn-send ${TGT} --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--confirm-sha256 <host-bound hex>] [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run] [--json]  (agent: set "agent" in the spec JSON)`,
   },
 };
 

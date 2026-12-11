@@ -38,6 +38,8 @@ Three tiers, enforced in the transport `send` path:
 
 Every write is gated: a flag file, a session allowlist, a canary check, and a sha256 ticket over the exact text. Gates close again after every call. The full model is in [docs/details.md](docs/details.md#safety-model-the-point-of-the-tool).
 
+Operating on hosts you don't own? Give each client its own state directory (`AHP_DEVTUNNEL_HOME`) and put a target policy, read-only latch, and host-bound tickets in it; every mutation is recorded in an append-only action log. Note the `.disconnected` kill switch is per state directory: in the shared default directory one `disconnect` stops every client. See [docs/details.md](docs/details.md#per-client-safety-envelope).
+
 ## Install
 
 ```sh

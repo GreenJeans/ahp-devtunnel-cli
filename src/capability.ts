@@ -110,12 +110,16 @@ export function assertReadAllowed(message: unknown): void {
 
 export const WRITE_FLAG_FILE = ".write-enabled";
 export const WRITE_SESSIONS_FILE = ".write-sessions";
+/** The read-only latch (see envelope.ts): presence blocks every write gate. */
+export const READ_ONLY_FILE = ".read-only";
 
 /** Load write-gate files from the connector directory: `.write-enabled`
- *  (presence = enabled) and `.write-sessions` (one session URI per line,
+ *  (presence = enabled, unless `.read-only` is present) and `.write-sessions` (one session URI per line,
  *  `#` comments allowed). Missing files = disabled, empty allowlist. */
 export function loadWriteGate(dir: string): { gate: WriteGate; sessionUris: Set<string> } {
-  const enabled = existsSync(join(dir, WRITE_FLAG_FILE));
+  // The `.read-only` latch (envelope.ts) overrides the flag: a latched
+  // state dir never yields an enabled gate.
+  const enabled = existsSync(join(dir, WRITE_FLAG_FILE)) && !existsSync(join(dir, READ_ONLY_FILE));
   const sessionUris = new Set<string>();
   const sessionsPath = join(dir, WRITE_SESSIONS_FILE);
   if (existsSync(sessionsPath)) {
