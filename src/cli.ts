@@ -60,7 +60,7 @@ const CLIENT_ID_PREFIX = "ahp-devtunnel-cli";
  * The SDK's initialize() helper drops clientInfo, so we send the raw
  * request. Without this, hosts fall back to a wrong client label
  * (observed: sessions tagged "Ahp-android-client", 2026-12-06). */
-const CLIENT_INFO = { name: "ahp-devtunnel-cli", version: "0.3.3", title: "AHP DevTunnel CLI" };
+const CLIENT_INFO = { name: "ahp-devtunnel-cli", version: "0.4.0", title: "AHP DevTunnel CLI" };
 async function initClient(client: AhpClient): Promise<unknown> {
   return client.request("initialize", {
     channel: "ahp-root://",
