@@ -23,7 +23,7 @@ import { fetchPendingGates, fetchSessionTurns, formatTurns } from "./read.js";
 import { withSendGate, withSpawnGate, withWriteFlag } from "./gate-files.js";
 import { answerTicketPreimage, assertTunnelIdMatch, buildAnswerAction, dispatchAnswer, formatGates, mintAnswerTicket, parseAnswerPayload, planAnswer, recheckGate, tunnelHostScope } from "./gates.js";
 import { archiveTicketPreimage, dispatchArchive, mintArchiveTicket, planArchive } from "./archive.js";
-import { consumeTicket, mintTicket, verifyAndConsumeTicket, verifyTicket } from "./tickets.js";
+import { consumeTicket, isTicketConsumed, mintTicket, verifyAndConsumeTicket, verifyTicket } from "./tickets.js";
 import { WAIT_TARGETS, waitForGate, waitForSessionStatus, type WaitTarget } from "./wait.js";
 import { collectFanout, formatFanout } from "./fanout.js";
 import { formatProbeLine } from "./probe.js";
@@ -459,6 +459,18 @@ function hostBoundTicket(out: Output, rest: string[], host: HostSel, b: HostBoun
   }
   return { hostScope, confirmSha256: confirm ?? "" };
 }
+/** Recheck a deferred host-bound confirm immediately before the primary
+ *  ticket is consumed: the confirm was verified earlier (pre-socket for
+ *  spawn/spawn-send; before the plan for send) but is consumed only
+ *  after the primary, so a confirm spent in between — the pair replayed
+ *  by another run — would otherwise surface only after the primary was
+ *  already burned, stranding a fresh primary on a dead pair. Refusing
+ *  here burns neither ticket. */
+function assertConfirmUnspent(dir: string, confirm: string): void {
+  if (isTicketConsumed(dir, confirm)) {
+    throw new CliError("sha-mismatch", "host-bound ticket: ticket already used — tickets are single-use; re-mint with --dry-run — aborting before the primary ticket is consumed, nothing sent");
+  }
+}
 /** Optional document attachment for prompt/send: --attach-file <path> with
  *  --attach-sha256 <hex> (both or neither; live sends verify the hash,
  *  dry-run prints it). The file text rides as a simple attachment's
@@ -742,6 +754,7 @@ async function cmdSend(rest: string[], out: Output): Promise<void> {
       if (ticketSha !== undefined) verifyTicket(connectorDir, ticketSha, "send", preimage, { what: "send ticket" });
       return { ticket: mintTicket(connectorDir, "send", preimage) };
     }
+    if (confirmSha !== undefined) assertConfirmUnspent(connectorDir, confirmSha);
     verifyAndConsumeTicket(connectorDir, ticketSha as string, "send", preimage, { what: "send ticket" });
     if (confirmSha !== undefined) consumeTicket(connectorDir, confirmSha);
     return {};
@@ -869,6 +882,7 @@ async function cmdSpawn(rest: string[], out: Output): Promise<void> {
   // only after the primary ticket is consumed — a confirm burned for a
   // primary that then refuses (e.g. a replay) would strand the pair.
   const bound = hostBoundTicket(out, rest, host, { command: "spawn", spec }, dryRun, { consume: false });
+  if (!dryRun && bound.confirmSha256) assertConfirmUnspent(connectorDir, bound.confirmSha256);
   if (!dryRun && ticketSha !== undefined) consumeTicket(connectorDir, ticketSha);
   if (!dryRun && bound.confirmSha256) consumeTicket(connectorDir, bound.confirmSha256);
   const minted = dryRun ? mintTicket(connectorDir, "spawn", specText) : undefined;
@@ -922,6 +936,7 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
   if (attempt) attempt.ticket = ticketSha ?? null;
   // Confirm verified pre-socket, consumed after the primary (as spawn).
   const bound = hostBoundTicket(out, rest, host, { command: "spawn-send", spec, text }, dryRun, { consume: false });
+  if (!dryRun && bound.confirmSha256) assertConfirmUnspent(connectorDir, bound.confirmSha256);
   if (!dryRun && ticketSha !== undefined) consumeTicket(connectorDir, ticketSha);
   if (!dryRun && bound.confirmSha256) consumeTicket(connectorDir, bound.confirmSha256);
   const minted = dryRun ? mintTicket(connectorDir, "spawn-send", ticketPreimage) : undefined;
@@ -1401,7 +1416,7 @@ async function cmdAttend(rest: string[], out: Output): Promise<void> {
     const listedExcluded = [...new Set(Object.values(policy.sessions).flatMap((e) => e.answer).filter((k) => EXCLUDED_KINDS.has(k)))];
     if (listedExcluded.length) out.err(`warning: policy lists ${listedExcluded.join(", ")} — attend NEVER answers input gates; they are escalated (compile ruling: kind:input excluded)`);
     if (lock.replacedStale !== null) out.err(`attend: replaced a stale lock (pid ${lock.replacedStale} not running)`);
-    out.line(`attend: target=${target} policy=${policy.path} cadenceS=${policy.cadenceS} heartbeat=${policy.heartbeat} actionLog=${join(dir, ATTEND_ACTIONS_FILE)} lock=${lock.path}${dryRun ? " DRY-RUN (no answers sent)" : ""}`);
+    out.line(`attend: target=${target} version=${packageVersion()} policy=${policy.path} cadenceS=${policy.cadenceS} heartbeat=${policy.heartbeat} actionLog=${join(dir, ATTEND_ACTIONS_FILE)} lock=${lock.path}${dryRun ? " DRY-RUN (no answers sent)" : ""}`);
     const typedTunnelId = host.kind === "tunnel" ? host.sel : undefined;
     const initialHost = host.kind === "direct" ? deriveAhpdHost({ stateDir: dir }) : undefined;
     const read = async (): Promise<CycleRead> => {
@@ -1419,7 +1434,7 @@ async function cmdAttend(rest: string[], out: Output): Promise<void> {
       }, afterPick);
     };
     const summary = await runAttendLoop({
-      policy, target, stateDir: dir, dryRun, read, maxCycles, signal: ac.signal,
+      policy, target, stateDir: dir, dryRun, read, maxCycles, signal: ac.signal, version: packageVersion(),
       ticketFor: (sessionUri, gateId, payloadText) => mintAnswerTicket(dir, target, sessionUri, gateId, payloadText),
       answer: (attendRunnerFactory ?? ((a: string[]) => subprocessAnswerRunner(fileURLToPath(import.meta.url), a)))(targetArgsOf(rest)),
       host: initialHost ? { label: initialHost.label, source: initialHost.source } : { label: null, source: "pending" },

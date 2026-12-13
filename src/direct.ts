@@ -151,9 +151,9 @@ export async function readTokenBinding(tokenFile: string): Promise<string | unde
     throw e;
   }
   const text = raw.trim();
-  if (!text) throw new CliError("usage", `${path}: binding file is empty — re-bind with \`bind-token\` or remove the file`);
+  if (!text) throw new CliError("usage", `${path}: binding file is empty — remove the file, then re-bind with \`bind-token\``);
   try { return parseDirectUrl(text).label; }
-  catch { throw new CliError("usage", `${path}: does not hold a valid host origin — re-bind with \`bind-token\` or remove the file`); }
+  catch { throw new CliError("usage", `${path}: does not hold a valid host origin — remove the file, then re-bind with \`bind-token\``); }
 }
 
 /** Write (or replace) a token file's binding with `target`'s origin.

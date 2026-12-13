@@ -95,9 +95,9 @@ test("binding sidecar: write/read roundtrip, file mode 0600, holds the origin la
 test("binding sidecar: a corrupt or empty sidecar fails closed (usage), never degrades to unbound", async () => {
   const f = freshTokenFile();
   writeFileSync(tokenBindingPath(f), "not a url at all\n");
-  await assert.rejects(readTokenBinding(f), (e: unknown) => e instanceof CliError && e.code === "usage" && /does not hold a valid host origin/.test(e.message));
+  await assert.rejects(readTokenBinding(f), (e: unknown) => e instanceof CliError && e.code === "usage" && /does not hold a valid host origin — remove the file, then re-bind with `bind-token`/.test(e.message));
   writeFileSync(tokenBindingPath(f), "  \n");
-  await assert.rejects(readTokenBinding(f), (e: unknown) => e instanceof CliError && e.code === "usage" && /binding file is empty/.test(e.message));
+  await assert.rejects(readTokenBinding(f), (e: unknown) => e instanceof CliError && e.code === "usage" && /binding file is empty — remove the file, then re-bind with `bind-token`/.test(e.message));
 });
 
 // ---- the decision matrix ----

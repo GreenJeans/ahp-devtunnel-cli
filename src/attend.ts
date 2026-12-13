@@ -45,6 +45,17 @@ export const DEFAULT_HEARTBEAT_FILE = "attend-heartbeat.json";
 export const DEFAULT_CADENCE_S = 20;
 /** F-d: a reader treats the driver as dead past this many cadences. */
 export const DEAD_AFTER_CADENCES = 3;
+/** Consecutive sha-mismatch answer refusals that trip the
+ *  STALE-TICKET-REGIME alert. A sha-mismatch refusal means attend's
+ *  derived ticket did not verify under the answer verb's regime —
+ *  one gate can mismatch on its own (a stale hand-minted ticket, a
+ *  clock edge), but three in a row, with no other outcome between,
+ *  is a regime: the ticket secret rotated, or the two processes'
+ *  state dirs diverged, and every covered gate will refuse the same
+ *  way until a human repairs it. At the default 20s cadence even a
+ *  one-gate-per-cycle host trips this within about a minute. */
+export const STALE_REGIME_STREAK = 3;
+export const STALE_TICKET_REGIME = "STALE-TICKET-REGIME";
 /** The one gate kind attend can ever answer. */
 export const ANSWERABLE_KIND = "tool-confirmation";
 /** Kinds attend never answers, whatever the policy says (compile ruling:
@@ -137,7 +148,7 @@ export function isHumanTicketed(policy: Pick<AttendPolicy, "sessions"> | null, s
 
 // ---- decision ------------------------------------------------------------
 
-export type DecisionBasis = "policy-covered" | "kind-excluded" | "human-ticketed" | "session-uncovered" | "kind-uncovered" | "answer-failed";
+export type DecisionBasis = "policy-covered" | "kind-excluded" | "human-ticketed" | "session-uncovered" | "kind-uncovered" | "answer-failed" | "answer-deferred";
 export interface Decision { answer: boolean; basis: DecisionBasis; policyEntry: string | null }
 
 /** The decision for one open gate. Order matters: the kind exclusion is
@@ -153,7 +164,7 @@ export function decideGate(policy: Pick<AttendPolicy, "sessions">, sessionUri: s
 
 // ---- action log ----------------------------------------------------------
 
-export type DecisionName = "answered" | "escalated" | "would-answer" | "would-escalate";
+export type DecisionName = "answered" | "escalated" | "would-answer" | "would-escalate" | "deferred";
 export interface AnswerOutcome {
   /** ok = dispatched and verified; refused/error = the answer verb's own
    *  outcome; unknown = dispatched, verify timed out (never retried). */
@@ -204,6 +215,12 @@ export interface Heartbeat {
   policy: string;
   actionLog: string;
   cycles: number;
+  /** The CLI version the running driver was started from. */
+  version: string;
+  /** Named alert while a condition needs a human, else null. The one
+   *  alert today is "STALE-TICKET-REGIME": a streak of consecutive
+   *  sha-mismatch answer refusals (see STALE_REGIME_STREAK). */
+  alert: string | null;
   lastCycle: { at: string; ok: boolean; sessions?: number; waiting?: number; decisions?: number; error?: string } | null;
 }
 
@@ -343,6 +360,9 @@ export interface AttendDeps {
   ticketFor: (sessionUri: string, gateId: string, payloadText: string) => string;
   answer: AnswerRunner;
   host: { label: string | null; source: string };
+  /** CLI version, carried into the heartbeat (the caller resolves it;
+   *  "unknown" when a test drives the loop without one). */
+  version?: string;
   maxCycles?: number;
   /** Interruptible sleep; resolves early when stop() is called. */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -362,7 +382,14 @@ const defaultSleep = (ms: number, signal: AbortSignal) => new Promise<void>((r) 
 /** Run the loop until maxCycles or the signal aborts. Each gate (session,
  *  turn, gate id) is decided once per run; a failed answer is logged as
  *  answered-with-outcome and then escalated (basis answer-failed) — never
- *  retried. Heartbeat: rewritten at start, at every cycle end, and after
+ *  retried. The one exception is a `gate-disabled` refusal: the answer
+ *  verb refused before any ticket was evaluated because another process
+ *  held the shared write gate at that moment (a manual send or
+ *  archive-confirm in the same state dir). That collision is transient,
+ *  so the gate is un-decided, the attempt logged as a deferral (never an
+ *  escalation), and a later cycle retries while the gate still pends;
+ *  the gate's own lifetime (answered or expired) bounds the retries.
+ *  Heartbeat: rewritten at start, at every cycle end, and after
  *  every decision (so a long answer never reads as a dead driver). */
 export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
   const now = d.now ?? (() => new Date());
@@ -370,15 +397,17 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
   const sleep = d.sleep ?? defaultSleep;
   const signal = d.signal ?? new AbortController().signal;
   const actionLog = join(d.stateDir, ATTEND_ACTIONS_FILE);
-  const decisions: Record<DecisionName, number> = { answered: 0, escalated: 0, "would-answer": 0, "would-escalate": 0 };
+  const decisions: Record<DecisionName, number> = { answered: 0, escalated: 0, "would-answer": 0, "would-escalate": 0, deferred: 0 };
   const decided = new Set<string>();
   const startedAt = now().toISOString();
   let cycles = 0; let failedCycles = 0;
   let lastCycle: Heartbeat["lastCycle"] = null;
+  let shaMismatchStreak = 0;
   const host = { ...d.host };
   const beat = (state: Heartbeat["state"] = "running") => writeHeartbeat(d.policy.heartbeat, {
     kind: "attend", host: host.label, hostSource: host.source, target: d.target, lastBeat: now().toISOString(), cadenceS: d.policy.cadenceS,
-    pid: process.pid, startedAt, state, dryRun: d.dryRun, policy: d.policy.path, actionLog, cycles, lastCycle,
+    pid: process.pid, startedAt, state, dryRun: d.dryRun, policy: d.policy.path, actionLog, cycles,
+    version: d.version ?? "unknown", alert: shaMismatchStreak >= STALE_REGIME_STREAK ? STALE_TICKET_REGIME : null, lastCycle,
   });
   const record = (a: Omit<AttendAction, "at" | "target">) => {
     appendAttendAction(d.stateDir, { at: now().toISOString(), target: d.target, ...a });
@@ -422,6 +451,30 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
           let outcome: AnswerOutcome;
           try { outcome = await d.answer({ sessionUri: s.uri, gateId: g.id, payloadText: ATTEND_ANSWER_PAYLOAD, ticketSha256 }); }
           catch (e) { outcome = { result: "error", code: null, exitCode: null, verified: null, resolution: null, message: (e as Error).message, ticketSha256 }; }
+          if (outcome.result === "refused" && outcome.code === "gate-disabled") {
+            // Transient collision, not a verdict on this gate: the write
+            // gate was held by another process for the moment of the
+            // attempt, so no ticket was evaluated. Un-decide and defer —
+            // a later cycle retries while the gate still pends. The
+            // sha-mismatch streak is untouched: nothing was evaluated.
+            decided.delete(key);
+            record({ ...base, decision: "deferred", basis: "answer-deferred", answerOutcome: outcome });
+            beat();
+            continue;
+          }
+          // Refusal-streak breaker: consecutive sha-mismatch refusals are
+          // a stale ticket regime, not per-gate failures — name it once
+          // per episode on the log and carry it in the heartbeat until
+          // an answer lands differently. The per-gate records below keep
+          // today's shape (answered-with-outcome, then escalated).
+          if (outcome.result === "refused" && outcome.code === "sha-mismatch") {
+            shaMismatchStreak++;
+            if (shaMismatchStreak === STALE_REGIME_STREAK) {
+              log(`error ${STALE_TICKET_REGIME}: ${shaMismatchStreak} consecutive sha-mismatch answer refusals — attend's tickets no longer verify under the answer verb's regime (ticket secret rotated, or the state dirs diverged); covered gates will keep refusing until the regime is repaired`);
+            }
+          } else {
+            shaMismatchStreak = 0;
+          }
           record({ ...base, decision: "answered", basis: dec.basis, answerOutcome: outcome });
           if (outcome.result !== "ok") record({ ...base, decision: "escalated", basis: "answer-failed", answerOutcome: outcome });
           beat();
