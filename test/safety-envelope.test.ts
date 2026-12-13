@@ -728,6 +728,29 @@ test("preflight: a spent primary ticket refuses spawn before the host-bound conf
   assert.doesNotThrow(() => consumeTicket(dir, confirm));
 });
 
+test("preflight: a spent host-bound confirm refuses spawn before the primary ticket is consumed", async () => {
+  const f = tmpFiles({ "spec.json": SPEC });
+  const dir = home();
+  const primary = mintTicket(dir, "spawn", SPEC);
+  const confirm = mintHostBound(dir, NURL(), { command: "spawn", spec: SPEC_OBJ });
+  consumeTicket(dir, confirm); // the confirm was spent after its verification (the pair replayed by another run)
+  const r = await run(dir, ["spawn", ...D(), "--spec-file", f["spec.json"], "--ticket-sha256", primary, "--confirm-sha256", confirm, "--json"]);
+  refusedNoIo(r, "sha-mismatch", /host-bound ticket: ticket already used/);
+  // The primary was NOT burned for the dead pair: it still consumes.
+  assert.doesNotThrow(() => consumeTicket(dir, primary));
+});
+
+test("preflight: a spent host-bound confirm refuses spawn-send before the primary ticket is consumed", async () => {
+  const f = tmpFiles({ "spec.json": SPEC, "text.md": BODY });
+  const dir = home();
+  const primary = mintTicket(dir, "spawn-send", `${SPEC}\n${BODY}`);
+  const confirm = mintHostBound(dir, NURL(), { command: "spawn-send", spec: SPEC_OBJ, text: BODY });
+  consumeTicket(dir, confirm);
+  const r = await run(dir, ["spawn-send", ...D(), "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", primary, "--confirm-sha256", confirm, "--json"]);
+  refusedNoIo(r, "sha-mismatch", /host-bound ticket: ticket already used/);
+  assert.doesNotThrow(() => consumeTicket(dir, primary));
+});
+
 test("latch: intent()'s re-check is resolution-aware (the legacy latch counts when unpinned)", () => {
   const legacy = mkdtempSync(join(ROOT_TMP, "latch-legacy-att-"));
   const xdg = mkdtempSync(join(ROOT_TMP, "latch-xdg-att-"));

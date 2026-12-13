@@ -37,7 +37,9 @@ test("gate files: already-listed session is not duplicated or removed", async ()
 test("gate files: refuses to stomp an existing .write-enabled", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ahp-send-"));
   writeFileSync(join(dir, ".write-enabled"), "");
-  await assert.rejects(withWriteGateFiles(dir, SESSION_URI, async () => "never"), GateFilesError);
+  await assert.rejects(withWriteGateFiles(dir, SESSION_URI, async () => "never"),
+    (e: unknown) => e instanceof GateFilesError && /\.write-sessions/.test(e.message) && /permanent allowlist entry/.test(e.message),
+    "the refusal names the .write-sessions cleanup a stale flag needs alongside it");
   assert.equal(existsSync(join(dir, ".write-enabled")), true, "pre-existing flag untouched");
 });
 

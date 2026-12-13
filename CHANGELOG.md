@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+### Attend: transient refusals retry; stale ticket regimes surface
+
+- **A `gate-disabled` answer refusal no longer ends attend's interest
+  in a gate.** Attend decided each gate once per run and treated every
+  non-ok answer as final, including the refusal that means "another
+  process holds the shared `.write-enabled` flag right now" — a manual
+  send or archive-confirm in the same state dir. One such collision
+  left a gate pending for over an hour until it was answered by hand.
+  That refusal class is now a deferral: the attempt is logged as
+  `deferred` (never as an escalation), the gate is un-decided, and a
+  later cycle retries it while it still pends. The gate's own lifetime
+  bounds the retries; every other refusal keeps the decide-once,
+  escalate-on-failure behaviour.
+- **The heartbeat and the start line carry the CLI version**, and the
+  heartbeat gains an `alert` field.
+- **A streak of three consecutive `sha-mismatch` answer refusals is
+  named `STALE-TICKET-REGIME`**: logged once per episode and carried
+  in the heartbeat's `alert` field until an answer lands differently.
+  Consecutive mismatches mean attend's derived tickets no longer
+  verify under the answer verb's regime (the ticket secret rotated,
+  or the state dirs diverged) — a condition no per-gate escalation
+  could distinguish from ordinary failures.
+- Smaller fixes in the same round: consumed-ticket records are pruned
+  only past the ticket TTL plus the future-skew allowance (a record
+  inside the margin can still belong to a verifiable ticket); the
+  write-gate EEXIST refusal now names the `.write-sessions` cleanup a
+  stale flag needs alongside it; spawn / spawn-send (and send) recheck
+  the host-bound confirm's consumed status immediately before burning
+  the primary ticket, so a confirm spent since its verification
+  refuses the run with neither ticket burned; a corrupt token-binding
+  sidecar's refusal now names its remedy (remove the file, then
+  re-bind with `bind-token`).
+
 ### Hardening batch
 
 - **Write-gate flag creation is exclusive, and cleanup is ownership-checked.**
