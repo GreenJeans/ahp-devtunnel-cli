@@ -112,6 +112,25 @@ export const COMMANDS: Record<string, CommandFlags> = {
     values: [...HOST, "--spec-file", "--text-file", "--ticket-sha256", "--confirm-sha256", "--timeout-ms", ...ATTACH, ...MODEL], bools: ["--dry-run", "--json"],
     usage: `ahp-devtunnel-cli spawn-send ${TGT} --spec-file <path> --text-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run] [--json]  (agent: set "agent" in the spec JSON)`,
   },
+  // Cross-developer lane verbs (local lane workspace; no host connection). See docs/lanes.md.
+  "lane-init": { values: ["--root", "--config-file"], bools: ["--json"], usage: "ahp-devtunnel-cli lane-init --root <dir> --config-file <path> [--json]" },
+  "lane-open": { values: ["--root"], bools: ["--json"], usage: "ahp-devtunnel-cli lane-open --root <dir> [--json]" },
+  "lane-status": { values: ["--root"], bools: ["--json"], usage: "ahp-devtunnel-cli lane-status --root <dir> [--json]" },
+  "lane-post": {
+    values: ["--root", "--class", "--body-type", "--body-file", "--expires-in", "--tier-claim"], bools: ["--json"],
+    usage: "ahp-devtunnel-cli lane-post --root <dir> --class presence|notify --body-type <type> --body-file <path> [--expires-in <secs>] [--tier-claim <T0..T3>] [--json]",
+  },
+  "lane-propose": { values: ["--root", "--proposal-file", "--expires-in"], bools: ["--json"], usage: "ahp-devtunnel-cli lane-propose --root <dir> --proposal-file <path> [--expires-in <secs>] [--json]" },
+  "lane-leg": { values: ["--root", "--proposal-id"], bools: ["--json"], usage: "ahp-devtunnel-cli lane-leg --root <dir> --proposal-id <id> [--json]" },
+  "lane-sync": {
+    values: ["--root"], bools: ["--audit", "--json"], usage: "ahp-devtunnel-cli lane-sync --root <dir> [--audit] [--json]",
+    notes: "Prints each processed entry as exactly `admitted` or `refused` plus its opaque corr_id. --audit (local only) adds the private audit code and computed tier, read back from this side's private audit store by corr_id.",
+  },
+  "lane-receipts": { values: ["--root"], bools: ["--json"], usage: "ahp-devtunnel-cli lane-receipts --root <dir> [--json]" },
+  "lane-audit": { values: ["--root", "--corr-id"], bools: ["--json"], usage: "ahp-devtunnel-cli lane-audit --root <dir> [--corr-id <id>] [--json]" },
+  "lane-attestation-post": { values: ["--root", "--payload-file"], bools: ["--json"], usage: "ahp-devtunnel-cli lane-attestation-post --root <dir> --payload-file <path> [--json]" },
+  "lane-revocation-post": { values: ["--root", "--payload-file"], bools: ["--json"], usage: "ahp-devtunnel-cli lane-revocation-post --root <dir> --payload-file <path> [--json]" },
+  "lane-render": { values: ["--root", "--corr-id"], bools: ["--json"], usage: "ahp-devtunnel-cli lane-render --root <dir> --corr-id <id> [--json]" },
 };
 
 export class FlagError extends Error {

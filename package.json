@@ -13,6 +13,7 @@
   },
   "files": [
     "dist",
+    "xdev-core.pin",
     "docs",
     "README.md",
     "LICENSE"
