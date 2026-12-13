@@ -14,10 +14,11 @@ import { WebSocketServer, type WebSocket } from "ws";
 import type { IncomingMessage } from "node:http";
 import { main } from "../src/cli.js";
 import { sha256Hex } from "../src/prompt.js";
-import { archiveTicketSha } from "../src/archive.js";
-import { answerTicketSha } from "../src/gates.js";
+import { mintArchiveTicket } from "../src/archive.js";
+import { mintAnswerTicket } from "../src/gates.js";
+import { mintTicket } from "../src/tickets.js";
 import { TOKEN_ENV } from "../src/direct.js";
-import { assertExplicitTarget, canonicalJson, hostBoundPreimage, hostBoundTicketSha, loadTargetPolicy, MUTATING_COMMANDS, READ_ONLY_FILE, TARGET_POLICY_FILE, EnvelopeRefusal } from "../src/envelope.js";
+import { assertExplicitTarget, buildSendTicketEnvelope, canonicalJson, hostBoundPreimage, latchedDir, loadTargetPolicy, MUTATING_COMMANDS, READ_ONLY_FILE, sendTicketPreimage, TARGET_POLICY_FILE, EnvelopeRefusal, type HostBound } from "../src/envelope.js";
 import { ACTION_LOG_FILE, ActionAttempt, type ActionLogEntry } from "../src/action-log.js";
 import { loadWriteGate } from "../src/capability.js";
 import { GateFilesError, withWriteFlag, withWriteGateFiles } from "../src/gate-files.js";
@@ -166,6 +167,23 @@ async function run(dir: string | undefined, argv: string[], env: Record<string, 
   }
 }
 const jsonOf = (r: Run) => JSON.parse(r.out) as Record<string, unknown>;
+/** Keyed-ticket helpers. Tickets are single-use, so every live run
+ *  gets a fresh mint. `dryMintSend` goes through the real operator path
+ *  (a --dry-run of the same send); the unit mints build the same payloads
+ *  directly for runs where a dry-run cannot come first. */
+async function dryMintSend(dir: string, target: string[], textFile: string, extra: string[] = []): Promise<string> {
+  const r = await run(dir, ["send", ...target, "--session", S1, "--text-file", textFile, ...extra, "--dry-run", "--json"]);
+  assert.equal(r.exitCode, undefined, r.err);
+  const t = jsonOf(r).ticket;
+  assert.equal(typeof t, "string");
+  return t as string;
+}
+const mintSendTicket = (dir: string, hostScope: string): string =>
+  mintTicket(dir, "send", sendTicketPreimage(buildSendTicketEnvelope({
+    hostScope, sessionUri: S1, textSha256: sha256Hex(BODY), attachments: [], mode: "immediate", agent: undefined, model: undefined, cancelTurnId: undefined,
+  })));
+const mintHostBound = (dir: string, hostScope: string, b: HostBound): string =>
+  mintTicket(dir, "host-bound", hostBoundPreimage(hostScope, b));
 function logOf(dir: string): ActionLogEntry[] {
   const p = join(dir, ACTION_LOG_FILE);
   if (!existsSync(p)) return [];
@@ -207,8 +225,6 @@ test("host-bound ticket preimages: exact formats; canonical spec ignores key ord
   assert.equal(hostBoundPreimage("tunnel:box", { command: "archive", sessionUri: S1 }), `tunnel:box\narchive\n${S1}`);
   assert.equal(hostBoundPreimage("tunnel:box", { command: "unarchive", sessionUri: S1 }), `tunnel:box\nunarchive\n${S1}`);
   assert.equal(canonicalJson(JSON.parse(SPEC)), canonicalJson({ workingDirectories: ["/srv/SPEC-MARKER-0912"], provider: "copilotcli" }));
-  assert.equal(hostBoundTicketSha("tunnel:box", { command: "send", sessionUri: S1, text: "x" }), sha256Hex(`tunnel:box\nsend\n${S1}\nx`));
-  assert.notEqual(hostBoundTicketSha("tunnel:a", { command: "send", sessionUri: S1, text: "x" }), hostBoundTicketSha("tunnel:b", { command: "send", sessionUri: S1, text: "x" }));
 });
 
 // ---- property 1: target policy ----
@@ -306,7 +322,7 @@ test("mutations without --tunnel/--url are refused even when discovery would res
   const cases: string[][] = [
     ["send", "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(BODY)],
     ["prompt", "--session", S1, "--text-file", f["text.md"], "--confirm-sha256", sha256Hex(BODY)],
-    ["archive", "--session", S1, "--confirm-sha256", archiveTicketSha(S1, true)],
+    ["archive", "--session", S1, "--confirm-sha256", "0".repeat(64)],
     ["answer", "--session", S1, "--gate", "g1", "--answer-file", f["a.json"], "--ticket-sha256", "0".repeat(64)],
     ["spawn", "--spec-file", f["spec.json"], "--ticket-sha256", sha256Hex(SPEC)],
     ["spawn-send", "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(`${SPEC}\n${BODY}`)],
@@ -332,16 +348,19 @@ test("mutations without --tunnel/--url are refused even when discovery would res
 
 test("latch: every live mutating command is refused pre-gate (no gate files, no I/O); the refusal is logged", async () => {
   const f = tmpFiles({ "text.md": BODY, "spec.json": SPEC, "a.json": JSON.stringify({ approve: true }) });
-  const cases: string[][] = [
-    ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(BODY)],
-    ["prompt", ...D(), "--session", S1, "--text-file", f["text.md"], "--confirm-sha256", sha256Hex(BODY)],
-    ["archive", ...D(), "--session", S1, "--confirm-sha256", archiveTicketSha(S1, true)],
-    ["answer", ...D(), "--session", S1, "--gate", "g1", "--answer-file", f["a.json"], "--ticket-sha256", answerTicketSha(NURL(), S1, "g1", JSON.stringify({ approve: true }))],
-    ["spawn", ...T(), "--spec-file", f["spec.json"], "--ticket-sha256", sha256Hex(SPEC)],
-    ["spawn-send", ...T(), "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(`${SPEC}\n${BODY}`)],
+  // Each case carries a VALID keyed ticket for its own state dir, so the
+  // latch — not a ticket failure — is what refuses it.
+  const cases: ((dir: string) => string[])[] = [
+    (dir) => ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", mintSendTicket(dir, NURL())],
+    (dir) => ["prompt", ...D(), "--session", S1, "--text-file", f["text.md"], "--confirm-sha256", mintTicket(dir, "prompt", BODY)],
+    (dir) => ["archive", ...D(), "--session", S1, "--confirm-sha256", mintArchiveTicket(dir, S1, true)],
+    (dir) => ["answer", ...D(), "--session", S1, "--gate", "g1", "--answer-file", f["a.json"], "--ticket-sha256", mintAnswerTicket(dir, NURL(), S1, "g1", JSON.stringify({ approve: true }))],
+    (dir) => ["spawn", ...T(), "--spec-file", f["spec.json"], "--ticket-sha256", mintTicket(dir, "spawn", SPEC)],
+    (dir) => ["spawn-send", ...T(), "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", mintTicket(dir, "spawn-send", `${SPEC}\n${BODY}`)],
   ];
-  for (const argv of cases) {
+  for (const mk of cases) {
     const dir = home({ tokens: true, readOnly: true, allow: [S1] });
+    const argv = mk(dir);
     const before = readFileSync(join(dir, ".write-sessions"), "utf8");
     const r = await run(dir, [...argv, "--json"]);
     refusedNoIo(r, "gate-disabled", /read-only latch is set/);
@@ -351,10 +370,10 @@ test("latch: every live mutating command is refused pre-gate (no gate files, no 
     assert.equal(e.command, argv[0]); assert.equal(e.result, "refused");
   }
   // prompt/archive use a pre-raised .write-enabled: the latch still wins, and the flag is left as found.
-  for (const argv of [cases[1], cases[2]]) {
+  for (const mk of [cases[1], cases[2]]) {
     const dir = home({ readOnly: true, allow: [S1] });
     writeFileSync(join(dir, ".write-enabled"), "", { mode: 0o600 });
-    refusedNoIo(await run(dir, [...argv, "--json"]), "gate-disabled", /read-only latch is set/);
+    refusedNoIo(await run(dir, [...mk(dir), "--json"]), "gate-disabled", /read-only latch is set/);
     assert.equal(existsSync(join(dir, ".write-enabled")), true);
   }
 });
@@ -366,10 +385,10 @@ test("latch: reads and dry-runs are unaffected; latch removed → the same live 
     assert.equal(r.exitCode, undefined, `${argv[0]}: ${r.err}`);
   }
   const f = tmpFiles({ "text.md": BODY });
-  const dry = await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(BODY), "--dry-run", "--json"]);
+  const dry = await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--dry-run", "--json"]);
   assert.equal(dry.exitCode, undefined, dry.err); assert.equal(dry.writes, 0);
   rmSync(join(dir, READ_ONLY_FILE));
-  const live = await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(BODY), "--json"]);
+  const live = await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", jsonOf(dry).ticket as string, "--json"]);
   assert.equal(live.exitCode, undefined, live.err); assert.equal(live.writes, 1);
 });
 
@@ -390,24 +409,24 @@ test("latch: the gate helpers and loadWriteGate refuse on their own (backstop fo
 
 test("tickets under a policy: send without --confirm-sha256 or with a wrong-scope ticket is refused pre-dispatch; the right one passes", async () => {
   const f = tmpFiles({ "text.md": BODY });
-  const base = ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(BODY)];
   const dir = home({ policy: POLICY_OURS() });
+  const base = ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", await dryMintSend(dir, D(), f["text.md"])];
   refusedNoIo(await run(dir, [...base, "--json"]), "usage", /requires --confirm-sha256/);
   // Same command + payload, but bound to another host (tunnel scope, other URL), or another command.
   for (const wrong of [
-    hostBoundTicketSha(TUNNEL_SCOPE, { command: "send", sessionUri: S1, text: BODY }),
-    hostBoundTicketSha("wss://other-host.example:9443/", { command: "send", sessionUri: S1, text: BODY }),
-    hostBoundTicketSha(NURL(), { command: "send", sessionUri: "ahp-session:/other", text: BODY }),
-    hostBoundTicketSha(NURL(), { command: "spawn-send", spec: {}, text: BODY }),
+    mintHostBound(dir, TUNNEL_SCOPE, { command: "send", sessionUri: S1, text: BODY }),
+    mintHostBound(dir, "wss://other-host.example:9443/", { command: "send", sessionUri: S1, text: BODY }),
+    mintHostBound(dir, NURL(), { command: "send", sessionUri: "ahp-session:/other", text: BODY }),
+    mintHostBound(dir, NURL(), { command: "spawn-send", spec: {}, text: BODY }),
   ]) {
-    refusedNoIo(await run(dir, [...base, "--confirm-sha256", wrong, "--json"]), "sha-mismatch", /host-bound ticket mismatch/);
+    refusedNoIo(await run(dir, [...base, "--confirm-sha256", wrong, "--json"]), "sha-mismatch", /host-bound ticket: ticket mismatch/);
   }
   assert.equal(existsSync(join(dir, ".write-enabled")), false);
-  // --dry-run prints the expected digest (and needs no confirm).
+  // --dry-run mints the host-bound ticket (and needs no confirm).
   const dry = await run(dir, [...base, "--dry-run", "--json"]);
   assert.equal(dry.exitCode, undefined, dry.err);
-  const good = hostBoundTicketSha(NURL(), { command: "send", sessionUri: S1, text: BODY });
-  assert.equal(jsonOf(dry).confirmSha256, good); assert.equal(jsonOf(dry).hostScope, NURL());
+  const good = jsonOf(dry).confirmSha256 as string;
+  assert.match(good, /^v1\./); assert.equal(jsonOf(dry).hostScope, NURL());
   const ok = await run(dir, [...base, "--confirm-sha256", good, "--json"]);
   assert.equal(ok.exitCode, undefined, ok.err); assert.equal(ok.writes, 1);
   assert.equal(outcome(dir)?.ticket, good);
@@ -416,20 +435,20 @@ test("tickets under a policy: send without --confirm-sha256 or with a wrong-scop
 test("tickets under a policy: spawn and spawn-send need the host-bound ticket; dry-run prints it before connecting", async () => {
   const f = tmpFiles({ "text.md": BODY, "spec.json": SPEC });
   const dir = home({ tokens: true, policy: POLICY_OURS() });
-  const spawn = ["spawn", ...T(), "--spec-file", f["spec.json"], "--ticket-sha256", sha256Hex(SPEC)];
-  const ss = ["spawn-send", ...T(), "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(`${SPEC}\n${BODY}`)];
+  const spawn = ["spawn", ...T(), "--spec-file", f["spec.json"], "--ticket-sha256", mintTicket(dir, "spawn", SPEC)];
+  const ss = ["spawn-send", ...T(), "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", mintTicket(dir, "spawn-send", `${SPEC}\n${BODY}`)];
   refusedNoIo(await run(dir, [...spawn, "--json"]), "usage", /requires --confirm-sha256/);
   refusedNoIo(await run(dir, [...ss, "--json"]), "usage", /requires --confirm-sha256/);
-  refusedNoIo(await run(dir, [...spawn, "--confirm-sha256", hostBoundTicketSha(NURL(), { command: "spawn", spec: SPEC_OBJ }), "--json"]), "sha-mismatch");
-  refusedNoIo(await run(dir, [...ss, "--confirm-sha256", hostBoundTicketSha(TUNNEL_SCOPE, { command: "spawn", spec: SPEC_OBJ }), "--json"]), "sha-mismatch");
-  // Dry-run against an unreachable listed host: the digest is printed before the connection fails.
+  refusedNoIo(await run(dir, [...spawn, "--confirm-sha256", mintHostBound(dir, NURL(), { command: "spawn", spec: SPEC_OBJ }), "--json"]), "sha-mismatch");
+  refusedNoIo(await run(dir, [...ss, "--confirm-sha256", mintHostBound(dir, TUNNEL_SCOPE, { command: "spawn", spec: SPEC_OBJ }), "--json"]), "sha-mismatch");
+  // Dry-run against an unreachable listed host: the ticket is printed before the connection fails.
   const deadUrl = "ws://127.0.0.1:1";
   const dead = home({ policy: { targets: [{ url: deadUrl }] } });
-  const r = await run(dead, ["spawn", "--url", deadUrl, "--token-file", TOKEN_FILE, "--spec-file", f["spec.json"], "--ticket-sha256", sha256Hex(SPEC), "--dry-run"]);
+  const r = await run(dead, ["spawn", "--url", deadUrl, "--token-file", TOKEN_FILE, "--spec-file", f["spec.json"], "--dry-run"]);
   assert.equal(r.exitCode, 1);
-  assert.match(r.out, new RegExp(`^host-bound ticket: hostScope=ws://127.0.0.1:1/ confirmSha256=${hostBoundTicketSha("ws://127.0.0.1:1/", { command: "spawn", spec: SPEC_OBJ })}$`, "m"));
+  assert.match(r.out, /^host-bound ticket: hostScope=ws:\/\/127\.0\.0\.1:1\/ confirmSha256=v1\.\d+\.[0-9a-f]{16}\.[0-9a-f]{64}$/m);
   // The right ticket creates the session.
-  const good = hostBoundTicketSha(TUNNEL_SCOPE, { command: "spawn", spec: SPEC_OBJ });
+  const good = mintHostBound(dir, TUNNEL_SCOPE, { command: "spawn", spec: SPEC_OBJ });
   const ok = await run(dir, [...spawn, "--confirm-sha256", good, "--json"]);
   assert.equal(ok.exitCode, undefined, ok.err); assert.equal(ok.writes, 1);
   const e = outcome(dir)!;
@@ -440,11 +459,13 @@ test("tickets under a policy: spawn and spawn-send need the host-bound ticket; d
 test("tickets under a policy: archive's ticket becomes host-bound; live prompt is refused (use send)", async () => {
   const dir = home({ allow: [S1], policy: POLICY_OURS() });
   writeFileSync(join(dir, ".write-enabled"), "", { mode: 0o600 });
-  const legacy = await run(dir, ["archive", ...D(), "--session", S1, "--confirm-sha256", archiveTicketSha(S1, true), "--json"]);
-  refusedNoIo(legacy, "sha-mismatch", /host-bound to ws:\/\/127\.0\.0\.1:\d+\//);
+  // A plain-domain archive ticket does not verify under a policy (the
+  // ticket must be host-bound there).
+  const wrongDomain = await run(dir, ["archive", ...D(), "--session", S1, "--confirm-sha256", mintArchiveTicket(dir, S1, true), "--json"]);
+  refusedNoIo(wrongDomain, "sha-mismatch", /archive ticket: ticket mismatch/);
   const dry = await run(dir, ["archive", ...D(), "--session", S1, "--dry-run", "--json"]);
-  const bound = hostBoundTicketSha(NURL(), { command: "archive", sessionUri: S1 });
-  assert.equal(jsonOf(dry).ticketSha256, bound); assert.equal(jsonOf(dry).hostScope, NURL());
+  const bound = jsonOf(dry).ticketSha256 as string;
+  assert.match(bound, /^v1\./); assert.equal(jsonOf(dry).hostScope, NURL());
   const ok = await run(dir, ["archive", ...D(), "--session", S1, "--confirm-sha256", bound, "--json"]);
   assert.equal(ok.exitCode, undefined, ok.err); assert.equal(ok.writes, 1);
   assert.deepEqual([outcome(dir)?.result, outcome(dir)?.certainty, outcome(dir)?.ticket], ["ok", "verified", bound]);
@@ -456,16 +477,16 @@ test("tickets under a policy: archive's ticket becomes host-bound; live prompt i
 test("tickets without a policy: --confirm-sha256 stays optional; when given it must match", async () => {
   const f = tmpFiles({ "text.md": BODY });
   const dir = home();
-  const base = ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(BODY)];
-  const plain = await run(dir, [...base, "--json"]);
+  const plain = await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", await dryMintSend(dir, D(), f["text.md"]), "--json"]);
   assert.equal(plain.exitCode, undefined, plain.err); assert.equal(plain.writes, 1);
-  refusedNoIo(await run(dir, [...base, "--confirm-sha256", "0".repeat(64), "--json"]), "sha-mismatch");
-  const good = hostBoundTicketSha(NURL(), { command: "send", sessionUri: S1, text: BODY });
-  assert.equal((await run(dir, [...base, "--confirm-sha256", good, "--json"])).writes, 1);
-  // archive's classic ticket is unchanged without a policy.
+  refusedNoIo(await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", await dryMintSend(dir, D(), f["text.md"]), "--confirm-sha256", "0".repeat(64), "--json"]), "sha-mismatch");
+  const good = mintHostBound(dir, NURL(), { command: "send", sessionUri: S1, text: BODY });
+  assert.equal((await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", await dryMintSend(dir, D(), f["text.md"]), "--confirm-sha256", good, "--json"])).writes, 1);
+  // archive without a policy: the dry-run mints a keyed ticket in the
+  // plain archive domain (no hostScope fact).
   const adir = home({ allow: [S1] });
   const dry = await run(adir, ["archive", ...D(), "--session", S1, "--dry-run", "--json"]);
-  assert.equal(jsonOf(dry).ticketSha256, archiveTicketSha(S1, true)); assert.equal("hostScope" in jsonOf(dry), false);
+  assert.match(jsonOf(dry).ticketSha256 as string, /^v1\./); assert.equal("hostScope" in jsonOf(dry), false);
 });
 
 // ---- property 5: the legacy .disconnected kill switch ----
@@ -505,20 +526,22 @@ test("disconnect: the default (shared) state dir is one switch for every client 
 test("log: entry shape for a verified live send (intent + outcome pair), file mode 0600", async () => {
   const f = tmpFiles({ "text.md": BODY });
   const dir = home();
-  const r = await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(BODY), "--mode", "immediate", "--model", "m-fast", "--effort", "high", "--expect-title", TITLE, "--json"]);
+  const flags = ["--mode", "immediate", "--model", "m-fast", "--effort", "high", "--expect-title", TITLE];
+  const ticket = await dryMintSend(dir, D(), f["text.md"], flags);
+  const r = await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", ticket, ...flags, "--json"]);
   assert.equal(r.exitCode, undefined, r.err);
   const [intent, done] = logOf(dir);
   assert.deepEqual(Object.keys(done).sort(), ["attempt", "certainty", "command", "host", "params", "phase", "result", "session", "ticket", "ts"]);
   assert.equal(intent.phase, "intent"); assert.equal(intent.result, null); assert.equal(intent.certainty, "UNKNOWN");
   assert.equal(intent.attempt, done.attempt);
   assert.deepEqual({ ...done, ts: "", attempt: "" }, {
-    ts: "", attempt: "", command: "send", host: NURL(), session: S1, ticket: sha256Hex(BODY), phase: "outcome", result: "ok", certainty: "verified",
+    ts: "", attempt: "", command: "send", host: NURL(), session: S1, ticket, phase: "outcome", result: "ok", certainty: "verified",
     params: { mode: "immediate", model: "m-fast", effort: "high", agent: null, expectTitle: TITLE, attachSha256: null },
   });
   assert.ok(!Number.isNaN(Date.parse(done.ts)));
   assert.equal(statSync(join(dir, ACTION_LOG_FILE)).mode & 0o777, 0o600);
   // Dry-runs and reads are not mutation attempts: nothing appended.
-  await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(BODY), "--dry-run"]);
+  await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--dry-run"]);
   await run(dir, ["probe", ...D()]);
   assert.equal(logOf(dir).length, 2);
 });
@@ -531,8 +554,8 @@ test("log: append-only across runs; a pre-existing wider-mode log is tightened t
   await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", "0".repeat(64)]);
   const first = readFileSync(p, "utf8");
   assert.equal(statSync(p).mode & 0o777, 0o600);
-  await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(BODY)]);
-  await run(dir, ["spawn", ...D(), "--spec-file", tmpFiles({ "s.json": SPEC })["s.json"], "--ticket-sha256", sha256Hex(SPEC)]);
+  await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", await dryMintSend(dir, D(), f["text.md"])]);
+  await run(dir, ["spawn", ...D(), "--spec-file", tmpFiles({ "s.json": SPEC })["s.json"], "--ticket-sha256", mintTicket(dir, "spawn", SPEC)]);
   const after = readFileSync(p, "utf8");
   assert.ok(after.startsWith(first), "earlier lines untouched");
   const entries = logOf(dir);
@@ -543,22 +566,23 @@ test("log: append-only across runs; a pre-existing wider-mode log is tightened t
 test("log: UNKNOWN on a post-dispatch verify timeout and on a connection lost mid-command; reported when accepted but not read back", async () => {
   const f = tmpFiles({ "text.md": BODY, "spec.json": SPEC });
   const dir = home();
+  const sendTicket = await dryMintSend(dir, D(), f["text.md"]);
   host.blackHole = true;
-  const r = await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(BODY), "--json"]);
+  const r = await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sendTicket, "--json"]);
   assert.equal(r.writes, 1); assert.equal(jsonOf(r).error, "timeout");
   let [intent, done] = logOf(dir).slice(-2);
   assert.equal(intent.phase, "intent"); assert.equal(done.attempt, intent.attempt);
   assert.equal(done.result, "error"); assert.equal(done.certainty, "UNKNOWN");
 
   host.dropOnCreate = true;
-  const lost = await run(dir, ["spawn", ...D(), "--spec-file", f["spec.json"], "--ticket-sha256", sha256Hex(SPEC), "--json"]);
+  const lost = await run(dir, ["spawn", ...D(), "--spec-file", f["spec.json"], "--ticket-sha256", mintTicket(dir, "spawn", SPEC), "--json"]);
   assert.equal(lost.exitCode, 1); assert.equal(lost.writes, 1);
   [intent, done] = logOf(dir).slice(-2);
   assert.equal(intent.command, "spawn"); assert.equal(intent.phase, "intent");
   assert.equal(done.result, "error"); assert.equal(done.certainty, "UNKNOWN"); assert.equal(done.session, intent.session);
 
   host.noSnapshotAfterCreate = true;
-  const rep = await run(dir, ["spawn", ...D(), "--spec-file", f["spec.json"], "--ticket-sha256", sha256Hex(SPEC), "--json"]);
+  const rep = await run(dir, ["spawn", ...D(), "--spec-file", f["spec.json"], "--ticket-sha256", mintTicket(dir, "spawn", SPEC), "--json"]);
   assert.equal(rep.exitCode, 1);
   done = logOf(dir).at(-1)!;
   assert.equal(done.result, "error"); assert.equal(done.certainty, "reported");
@@ -585,8 +609,9 @@ test("log: an intent line is on disk before the outcome is known (a run killed m
 test("log: no body text, file contents, or token material in a produced log", async () => {
   const f = tmpFiles({ "text.md": BODY, "spec.json": SPEC, "att.md": "ATTACH-MARKER-5530 body\n" });
   const dir = home({ tokens: true, allow: [S1] });
-  await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(BODY), "--attach-file", f["att.md"], "--attach-sha256", sha256Hex("ATTACH-MARKER-5530 body\n"), "--json"]);
-  await run(dir, ["spawn", ...T(), "--spec-file", f["spec.json"], "--ticket-sha256", sha256Hex(SPEC), "--json"]);
+  const attachFlags = ["--attach-file", f["att.md"], "--attach-sha256", sha256Hex("ATTACH-MARKER-5530 body\n")];
+  await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", await dryMintSend(dir, D(), f["text.md"], attachFlags), ...attachFlags, "--json"]);
+  await run(dir, ["spawn", ...T(), "--spec-file", f["spec.json"], "--ticket-sha256", mintTicket(dir, "spawn", SPEC), "--json"]);
   await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", "1".repeat(64), "--json"]);
   writeFileSync(join(dir, READ_ONLY_FILE), "");
   await run(dir, ["spawn-send", ...T(), "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(`${SPEC}\n${BODY}`), "--json"]);
@@ -600,8 +625,9 @@ test("log: no body text, file contents, or token material in a produced log", as
 test("log: a failed log write never fails the mutation; a failed REFUSAL write warns loudly", async () => {
   const f = tmpFiles({ "text.md": BODY });
   const dir = home();
+  const ticket = await dryMintSend(dir, D(), f["text.md"]);
   mkdirSync(join(dir, ACTION_LOG_FILE)); // the log path is a directory: every append fails
-  const ok = await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(BODY), "--json"]);
+  const ok = await run(dir, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", ticket, "--json"]);
   assert.equal(ok.exitCode, undefined, ok.err); assert.equal(ok.writes, 1);
   assert.match(ok.err, /warning: action log write failed .* send intent is not recorded/);
   assert.match(ok.err, /warning: action log write failed .* send outcome is not recorded/);
@@ -629,21 +655,60 @@ test("disconnect: a legacy package-root flag neither stops nor is removed by a h
 
 test("log: under a policy, an unrecordable intent refuses the mutation before dispatch (fail closed)", async () => {
   const f = tmpFiles({ "text.md": BODY });
-  const good = hostBoundTicketSha(NURL(), { command: "send", sessionUri: S1, text: BODY });
-  const base = ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(BODY), "--confirm-sha256", good, "--json"];
+  const baseFor = async (dir: string): Promise<string[]> => ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", await dryMintSend(dir, D(), f["text.md"]), "--confirm-sha256", mintHostBound(dir, NURL(), { command: "send", sessionUri: S1, text: BODY }), "--json"];
   // Log path is a directory: the intent append fails (EISDIR).
   const dirA = home({ allow: [S1], policy: POLICY_OURS() });
+  const baseA = await baseFor(dirA);
   mkdirSync(join(dirA, ACTION_LOG_FILE));
-  const ra = await run(dirA, base);
+  const ra = await run(dirA, baseA);
   assert.equal(jsonOf(ra).error, "gate-disabled", ra.err); assert.equal(ra.writes, 0);
   // Log path is a planted symlink: O_NOFOLLOW refuses the append (ELOOP).
   const dirB = home({ allow: [S1], policy: POLICY_OURS() });
+  const baseB = await baseFor(dirB);
   symlinkSync(join(dirB, "elsewhere.jsonl"), join(dirB, ACTION_LOG_FILE));
-  const rb = await run(dirB, base);
+  const rb = await run(dirB, baseB);
   assert.equal(jsonOf(rb).error, "gate-disabled", rb.err); assert.equal(rb.writes, 0);
   // Without a policy the same sabotage stays warn-only: the send proceeds.
   const dirC = home();
+  const ticketC = await dryMintSend(dirC, D(), f["text.md"]);
   mkdirSync(join(dirC, ACTION_LOG_FILE));
-  const rc = await run(dirC, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(BODY), "--json"]);
+  const rc = await run(dirC, ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", ticketC, "--json"]);
   assert.equal(rc.exitCode, undefined, rc.err); assert.equal(rc.writes, 1);
+});
+
+// ---- latch resolution (state-dir selection) + dispatch-time re-check ----
+
+test("latch: latchedDir honours the resolved dir; the legacy latch counts only when unpinned", () => {
+  const legacy = mkdtempSync(join(ROOT_TMP, "latch-legacy-"));
+  const xdg = mkdtempSync(join(ROOT_TMP, "latch-xdg-"));
+  const viaXdg = join(xdg, "ahp-devtunnel-cli");
+  const pinned = mkdtempSync(join(ROOT_TMP, "latch-pinned-"));
+  // No latch anywhere.
+  assert.equal(latchedDir({ env: { XDG_DATA_HOME: xdg }, legacyDir: legacy }), null);
+  // Legacy latch only, unpinned → the legacy dir holds (mirrors the kill switch).
+  writeFileSync(join(legacy, READ_ONLY_FILE), "");
+  assert.equal(latchedDir({ env: { XDG_DATA_HOME: xdg }, legacyDir: legacy }), legacy);
+  // Pinned: the legacy latch is invisible — a pinned dir is self-contained.
+  assert.equal(latchedDir({ env: { AHP_DEVTUNNEL_HOME: pinned }, legacyDir: legacy }), null);
+  // Pinned + latch in the pinned dir → the pinned dir.
+  writeFileSync(join(pinned, READ_ONLY_FILE), "");
+  assert.equal(latchedDir({ env: { AHP_DEVTUNNEL_HOME: pinned }, legacyDir: legacy }), pinned);
+  // Unpinned + latch in the resolved dir → the resolved dir.
+  mkdirSync(viaXdg, { recursive: true });
+  writeFileSync(join(viaXdg, READ_ONLY_FILE), "");
+  assert.equal(latchedDir({ env: { XDG_DATA_HOME: xdg }, legacyDir: legacy }), viaXdg);
+});
+
+test("latch: intent() re-checks the latch at dispatch time (check-to-use)", () => {
+  const dir = home();
+  const a = new ActionAttempt("send", () => dir, () => {}, () => false);
+  writeFileSync(join(dir, READ_ONLY_FILE), "");
+  assert.throws(() => a.intent(), (e: unknown) => e instanceof EnvelopeRefusal && e.code === "gate-disabled");
+  assert.equal(a.stage, "pre", "a latch refusal leaves the attempt undispatched");
+  rmSync(join(dir, READ_ONLY_FILE));
+  a.intent();
+  assert.equal(a.stage, "dispatched");
+  // A latch dropped after intent still stops the next dispatch point.
+  writeFileSync(join(dir, READ_ONLY_FILE), "");
+  assert.throws(() => a.dispatchAgain(), EnvelopeRefusal);
 });

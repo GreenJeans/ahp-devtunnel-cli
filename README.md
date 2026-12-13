@@ -23,7 +23,7 @@ a sibling to Hostline, not a part of it: same protocol, different job.
 - Waits on a session until it goes idle, needs input, or hits a gate.
 - Watches a session live: `watch` streams its host actions as JSON lines (`--jsonl`), bounded by a target, a timeout or an event cap.
 - Reads a terminal: `term` prints a bounded snapshot with ANSI escapes stripped and secrets scrubbed.
-- Sends prompts, archives sessions, spawns new ones, and answers gates, each behind a sha256 ticket over the exact text.
+- Sends prompts, archives sessions, spawns new ones, and answers gates, each behind a keyed ticket over the exact text.
 - Reports composed session status: `sessions` lists every session it can know about on a host (the host listing merged with its own spawn ledger), each with status, the gate it is waiting on, who answers it, and since when; `sessions --blocked` returns every waiting session in one call. Gate dwell is first-seen by this CLI (the host gives no raised-at time). See [docs/details.md](docs/details.md#composed-session-status-sessions).
 - Attends gates under a declared policy: `attend` is a long-running process that watches one host and answers only tool confirmations on sessions its policy file covers, through the same ticketed `answer` path. Everything else is escalated by default and logged: input requests always, plus human-ticketed and uncovered sessions. Every decision goes to `attend-actions.jsonl`, and a heartbeat file (`{kind, host, target, lastBeat, cadenceS}`) lets a watcher detect a dead driver. Poll-based for now. See [docs/details.md](docs/details.md#attend-policy-gated-gate-answering).
 - Registers builds as a side effect of spawning: an optional `build` block in the spawn spec writes the build-registry record in the same action (artifact path checked against the host first); a spawn without one is logged in a local spawn ledger as `build: null`. See [docs/details.md](docs/details.md#build-registration-on-spawn).
@@ -36,10 +36,10 @@ Three tiers, enforced in the transport `send` path:
 | Tier | Methods | Gate |
 |---|---|---|
 | READ (default) | `initialize`, `reconnect`, `ping`, `subscribe`, `unsubscribe`, `listSessions`, `fetchTurns`, `resourceRead` | none |
-| WRITE | `dispatchAction` carrying only `chat/turnStarted`, `chat/pendingMessageSet` (queue/steer), `chat/turnCancelled` (stop-and-send), `session/isArchivedChanged` (archive), `chat/inputCompleted` or `chat/toolCallConfirmed` (answer) | flag file + session allowlist + per-connection exact target URI + canary + sha256 ticket (exact text, archive direction + session URI, or host scope + session + gate id + exact answer) |
-| SPAWN | `createSession`, `createChat` | flag file + exact client-minted URIs + sha256 of spawn spec |
+| WRITE | `dispatchAction` carrying only `chat/turnStarted`, `chat/pendingMessageSet` (queue/steer), `chat/turnCancelled` (stop-and-send), `session/isArchivedChanged` (archive), `chat/inputCompleted` or `chat/toolCallConfirmed` (answer) | flag file + session allowlist + per-connection exact target URI + canary + keyed ticket (over the exact text, the archive direction + session URI, or host scope + session + gate id + exact answer) |
+| SPAWN | `createSession`, `createChat` | flag file + exact client-minted URIs + keyed ticket over the spawn spec |
 
-Every write is gated: a flag file, a session allowlist, a canary check, and a sha256 ticket over the exact text. Gates close again after every call. The full model is in [docs/details.md](docs/details.md#safety-model-the-point-of-the-tool).
+Every write is gated: a flag file, a session allowlist, a canary check, and a keyed ticket over the exact text. Gates close again after every call. The full model is in [docs/details.md](docs/details.md#safety-model-the-point-of-the-tool).
 
 Operating on hosts you don't own? Give each client its own state directory (`AHP_DEVTUNNEL_HOME`) and put a target policy, read-only latch, and host-bound tickets in it; every mutation is recorded in an append-only action log. Note the `.disconnected` kill switch is per state directory: in the shared default directory one `disconnect` stops every client. See [docs/details.md](docs/details.md#per-client-safety-envelope).
 

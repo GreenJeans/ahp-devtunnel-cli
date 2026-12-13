@@ -20,7 +20,7 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { resolveStateDir, type StateDirSource } from "./state-dir.js";
-import { EnvelopeRefusal, isReadOnly, loadTargetPolicy, TARGET_POLICY_FILE, type TargetPolicy } from "./envelope.js";
+import { EnvelopeRefusal, latchedDir, loadTargetPolicy, TARGET_POLICY_FILE, type TargetPolicy } from "./envelope.js";
 import { disconnectedSource, type DisconnectedSource } from "./connection.js";
 import { ACTION_LOG_FILE } from "./action-log.js";
 import { parseDirectUrl, type DirectTarget } from "./direct.js";
@@ -155,7 +155,7 @@ export function stateRollup(): { rollup: StateRollup; policy: TargetPolicy | nul
     policy: policyError
       ? { state: "malformed", path, tunnelCount: null, urlCount: null }
       : policy ? { state: "in-force", path, tunnelCount: policy.tunnels.size, urlCount: policy.urls.size } : { state: "none", path, tunnelCount: null, urlCount: null },
-    readOnly: isReadOnly(dir),
+    readOnly: latchedDir() !== null,
     disconnected: { active: ds !== "none", source: ds },
     actionLog: readActionLogWindow(join(dir, ACTION_LOG_FILE)),
   };

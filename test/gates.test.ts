@@ -20,9 +20,10 @@ import type { ChatState } from "@microsoft/agent-host-protocol";
 import { main } from "../src/cli.js";
 import { assertAllowed, CapabilityDeniedError, WRITE_ACTION_TYPES, type WriteGate } from "../src/capability.js";
 import {
-  answerTicketPreimage, answerTicketSha, assertTunnelIdMatch, buildAnswerAction, checkPayloadAgainstGate, collectPendingGates,
-  dispatchAnswer, findGate, parseAnswerPayload, planAnswer, recheckGate, tunnelHostScope, type PendingGate,
+  answerTicketPreimage, assertTunnelIdMatch, buildAnswerAction, checkPayloadAgainstGate, collectPendingGates,
+  dispatchAnswer, escapeGateText, findGate, formatGates, mintAnswerTicket, parseAnswerPayload, planAnswer, recheckGate, tunnelHostScope, type PendingGate,
 } from "../src/gates.js";
+import { verifyTicket } from "../src/tickets.js";
 import { CanaryError, sha256Hex } from "../src/prompt.js";
 import { openDirectTransport } from "../src/direct-transport.js";
 import { parseDirectUrl, TOKEN_ENV } from "../src/direct.js";
@@ -317,12 +318,23 @@ test("buildAnswerAction: binary tool confirmation (never edited input) and input
 test("ticket covers host scope, session, gate id and the exact answer bytes", () => {
   assert.equal(tunnelHostScope(TUNNEL_ID), `tunnel:${TUNNEL_ID}`);
   assert.equal(answerTicketPreimage("tunnel:x", S1, "tc-1", APPROVE), `tunnel:x\n${S1}\ntc-1\n${APPROVE}`);
-  const base = answerTicketSha("tunnel:x", S1, "tc-1", APPROVE);
-  assert.equal(base, sha256Hex(`tunnel:x\n${S1}\ntc-1\n${APPROVE}`));
-  assert.notEqual(answerTicketSha("tunnel:y", S1, "tc-1", APPROVE), base, "host scope");
-  assert.notEqual(answerTicketSha("tunnel:x", S2, "tc-1", APPROVE), base, "session");
-  assert.notEqual(answerTicketSha("tunnel:x", S1, "tc-2", APPROVE), base, "gate id");
-  assert.notEqual(answerTicketSha("tunnel:x", S1, "tc-1", APPROVE.trimEnd()), base, "exact bytes");
+  // A keyed ticket minted for one (scope, session, gate, bytes)
+  // tuple verifies only for that exact tuple.
+  const dir = mkdtempSync(join(tmpdir(), "ahp-cli-gates-ticket-"));
+  try {
+    const base = mintAnswerTicket(dir, "tunnel:x", S1, "tc-1", APPROVE);
+    assert.match(base, /^v1\.\d+\.[0-9a-f]{16}\.[0-9a-f]{64}$/);
+    assert.doesNotThrow(() => verifyTicket(dir, base, "answer", answerTicketPreimage("tunnel:x", S1, "tc-1", APPROVE)));
+    const variants: [string, string, string, string, string][] = [
+      ["host scope", "tunnel:y", S1, "tc-1", APPROVE],
+      ["session", "tunnel:x", S2, "tc-1", APPROVE],
+      ["gate id", "tunnel:x", S1, "tc-2", APPROVE],
+      ["exact bytes", "tunnel:x", S1, "tc-1", APPROVE.trimEnd()],
+    ];
+    for (const [why, scope, session, gate, payload] of variants) {
+      assert.throws(() => verifyTicket(dir, base, "answer", answerTicketPreimage(scope, session, gate, payload)), /ticket mismatch/, why);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("assertTunnelIdMatch: the picked tunnel's id must equal the id typed", () => {
@@ -339,9 +351,9 @@ test("cli answer: ticket mismatch aborts before any network call, in both modes"
     [D(), "0".repeat(64)],
     [T(), "0".repeat(64)],
     // A ticket minted for a different host scope (the name, not the id) does not match.
-    [T(TUNNEL_NAME), answerTicketSha(tunnelHostScope(TUNNEL_ID), S1, "tc-1", APPROVE)],
+    [T(TUNNEL_NAME), mintAnswerTicket(HOME, tunnelHostScope(TUNNEL_ID), S1, "tc-1", APPROVE)],
     // A ticket minted for a different gate does not match.
-    [D(), answerTicketSha(SCOPE(), S1, "req-1", APPROVE)],
+    [D(), mintAnswerTicket(HOME, SCOPE(), S1, "req-1", APPROVE)],
   ];
   for (const [target, ticket] of cases) {
     for (const dry of [[], ["--dry-run"]]) {
@@ -356,10 +368,10 @@ test("cli answer: ticket mismatch aborts before any network call, in both modes"
 test("cli answer: not-allowlisted, malformed answer file, and missing flags refuse before any network call", async () => {
   clearGates();
   const f = tmpFiles({ "a.json": APPROVE, "bad.json": '{"approve":true,"editedToolInput":"x"}' });
-  let r = await run(["answer", ...D(), "--session", S1, "--gate", "tc-1", "--answer-file", f["a.json"], "--ticket-sha256", answerTicketSha(SCOPE(), S1, "tc-1", APPROVE), "--json"]);
+  let r = await run(["answer", ...D(), "--session", S1, "--gate", "tc-1", "--answer-file", f["a.json"], "--ticket-sha256", mintAnswerTicket(HOME, SCOPE(), S1, "tc-1", APPROVE), "--json"]);
   assert.equal(jsonOf(r).error, "not-allowlisted"); noIo(r);
   allowlist(S1);
-  r = await run(["answer", ...D(), "--session", S1, "--gate", "tc-1", "--answer-file", f["bad.json"], "--ticket-sha256", answerTicketSha(SCOPE(), S1, "tc-1", readFileSync(f["bad.json"], "utf8")), "--json"]);
+  r = await run(["answer", ...D(), "--session", S1, "--gate", "tc-1", "--answer-file", f["bad.json"], "--ticket-sha256", mintAnswerTicket(HOME, SCOPE(), S1, "tc-1", readFileSync(f["bad.json"], "utf8")), "--json"]);
   assert.equal(jsonOf(r).error, "usage"); assert.match(String(jsonOf(r).message), /edited tool input/); noIo(r);
   r = await run(["answer", ...D(), "--session", S1, "--answer-file", f["a.json"], "--ticket-sha256", "0".repeat(64), "--json"]);
   assert.equal(jsonOf(r).error, "usage"); noIo(r);
@@ -376,22 +388,23 @@ test("cli answer --dry-run: envelope from the payload alone; no host needed, no 
   // Direct mode at a URL nothing listens on: the dry-run never connects.
   const deadUrl = "ws://127.0.0.1:1";
   const deadScope = parseDirectUrl(deadUrl).url;
-  let r = await run(["answer", "--url", deadUrl, "--token-file", TOKEN_FILE, "--session", S1, "--gate", "tc-1", "--answer-file", f["a.json"], "--ticket-sha256", answerTicketSha(deadScope, S1, "tc-1", APPROVE), "--dry-run", "--json"]);
+  const deadTicket = mintAnswerTicket(HOME, deadScope, S1, "tc-1", APPROVE);
+  let r = await run(["answer", "--url", deadUrl, "--token-file", TOKEN_FILE, "--session", S1, "--gate", "tc-1", "--answer-file", f["a.json"], "--ticket-sha256", deadTicket, "--dry-run", "--json"]);
   assert.equal(r.exitCode, undefined, r.err); noIo(r);
   assert.deepEqual(jsonOf(r), {
-    dryRun: true, hostScope: deadScope, session: S1, gate: "tc-1", gateKind: "tool-confirmation", answerSha256: sha256Hex(APPROVE), ticketSha256: answerTicketSha(deadScope, S1, "tc-1", APPROVE),
+    dryRun: true, hostScope: deadScope, session: S1, gate: "tc-1", gateKind: "tool-confirmation", answerSha256: sha256Hex(APPROVE), ticketSha256: deadTicket,
     envelope: { channel: null, action: { type: "chat/toolCallConfirmed", turnId: null, toolCallId: "tc-1", approved: true, confirmed: "user-action", selectedOptionId: "allow-once" } },
   });
   assert.match(r.err, /dry-run: nothing dispatched, no host contacted/);
   assert.doesNotMatch(r.out + r.err, new RegExp(TOKEN));
   // Tunnel mode: no Dev Tunnels REST call either.
-  r = await run(["answer", ...T(), "--session", S1, "--gate", "req-1", "--answer-file", f["i.json"], "--ticket-sha256", answerTicketSha(tunnelHostScope(TUNNEL_ID), S1, "req-1", ACCEPT), "--dry-run", "--json"]);
+  r = await run(["answer", ...T(), "--session", S1, "--gate", "req-1", "--answer-file", f["i.json"], "--ticket-sha256", mintAnswerTicket(HOME, tunnelHostScope(TUNNEL_ID), S1, "req-1", ACCEPT), "--dry-run", "--json"]);
   assert.equal(r.exitCode, undefined, r.err); noIo(r);
   const v = jsonOf(r) as { hostScope: string; gateKind: string; envelope: { channel: null; action: { type: string; requestId: string } } };
   assert.equal(v.hostScope, `tunnel:${TUNNEL_ID}`); assert.equal(v.gateKind, "input");
   assert.equal(v.envelope.action.type, "chat/inputCompleted"); assert.equal(v.envelope.action.requestId, "req-1");
   // Human mode prints the envelope on stdout.
-  r = await run(["answer", ...T(), "--session", S1, "--gate", "req-1", "--answer-file", f["i.json"], "--ticket-sha256", answerTicketSha(tunnelHostScope(TUNNEL_ID), S1, "req-1", ACCEPT), "--dry-run"]);
+  r = await run(["answer", ...T(), "--session", S1, "--gate", "req-1", "--answer-file", f["i.json"], "--ticket-sha256", mintAnswerTicket(HOME, tunnelHostScope(TUNNEL_ID), S1, "req-1", ACCEPT), "--dry-run"]);
   assert.equal(r.exitCode, undefined, r.err); noIo(r);
   assert.match(r.out, /"type": "chat\/inputCompleted"/); assert.match(r.out, /dry-run: nothing dispatched/);
   clearGates();
@@ -418,7 +431,7 @@ test("cli answer: tunnel mode targets by id only — a name that picks the tunne
   clearGates(); allowlist(S1);
   const f = tmpFiles({ "a.json": APPROVE });
   // The ticket is valid for what was typed, so the local check passes; the post-pick check must stop it.
-  const r = await run(["answer", ...T(TUNNEL_NAME), "--session", S1, "--gate", "tc-1", "--answer-file", f["a.json"], "--ticket-sha256", answerTicketSha(tunnelHostScope(TUNNEL_NAME), S1, "tc-1", APPROVE), "--json"]);
+  const r = await run(["answer", ...T(TUNNEL_NAME), "--session", S1, "--gate", "tc-1", "--answer-file", f["a.json"], "--ticket-sha256", mintAnswerTicket(HOME, tunnelHostScope(TUNNEL_NAME), S1, "tc-1", APPROVE), "--json"]);
   assert.equal(r.exitCode, 1);
   const v = jsonOf(r);
   assert.equal(v.error, "usage"); assert.match(String(v.message), /by id only/); assert.match(String(v.message), new RegExp(TUNNEL_ID));
@@ -435,7 +448,7 @@ test("cli answer live (direct): canary → single toolCallConfirmed → gate cle
   clearGates(); allowlist(S1);
   const allowBefore = readFileSync(SESSIONS, "utf8");
   const f = tmpFiles({ "a.json": APPROVE });
-  const r = await run(["answer", ...D(), "--session", S1, "--gate", "tc-1", "--answer-file", f["a.json"], "--ticket-sha256", answerTicketSha(SCOPE(), S1, "tc-1", APPROVE), "--json"]);
+  const r = await run(["answer", ...D(), "--session", S1, "--gate", "tc-1", "--answer-file", f["a.json"], "--ticket-sha256", mintAnswerTicket(HOME, SCOPE(), S1, "tc-1", APPROVE), "--json"]);
   assert.equal(r.exitCode, undefined, r.err);
   assert.equal(r.dispatches, 1);
   const sent = dispatched.at(-1)!;
@@ -455,7 +468,7 @@ test("cli answer live (direct): canary → single toolCallConfirmed → gate cle
 test("cli answer live (tunnel, by id): inputCompleted with choice answers; resolution recorded", async () => {
   clearGates(); allowlist(S1);
   const f = tmpFiles({ "i.json": ACCEPT });
-  const r = await run(["answer", ...T(), "--session", S1, "--gate", "req-1", "--answer-file", f["i.json"], "--ticket-sha256", answerTicketSha(tunnelHostScope(TUNNEL_ID), S1, "req-1", ACCEPT), "--json"]);
+  const r = await run(["answer", ...T(), "--session", S1, "--gate", "req-1", "--answer-file", f["i.json"], "--ticket-sha256", mintAnswerTicket(HOME, tunnelHostScope(TUNNEL_ID), S1, "req-1", ACCEPT), "--json"]);
   assert.equal(r.exitCode, undefined, r.err);
   assert.equal(r.dispatches, 1);
   assert.equal(dispatched.at(-1)!.action.type, "chat/inputCompleted");
@@ -472,7 +485,7 @@ test("cli answer live: canary aborts when the gate is gone or the answer does no
   // req-0 is already answered; tc-9 does not exist.
   for (const [gate, file] of [["tc-9", "a.json"], ["req-0", "a.json"], ["tc-1", "d.json"]] as const) {
     const text = readFileSync(f[file], "utf8");
-    const r = await run(["answer", ...D(), "--session", S1, "--gate", gate, "--answer-file", f[file], "--ticket-sha256", answerTicketSha(SCOPE(), S1, gate, text), "--json"]);
+    const r = await run(["answer", ...D(), "--session", S1, "--gate", gate, "--answer-file", f[file], "--ticket-sha256", mintAnswerTicket(HOME, SCOPE(), S1, gate, text), "--json"]);
     assert.equal(r.exitCode, 1);
     assert.equal(jsonOf(r).error, "host-error"); assert.match(String(jsonOf(r).message), /^canary abort:/);
     assert.equal(r.dispatches, 0); assert.equal(existsSync(FLAG), false);
@@ -484,7 +497,7 @@ test("cli answer live: a stale .write-enabled refuses after the canary — nothi
   clearGates(); allowlist(S1);
   writeFileSync(FLAG, "");
   const f = tmpFiles({ "a.json": APPROVE });
-  const r = await run(["answer", ...D(), "--session", S1, "--gate", "tc-1", "--answer-file", f["a.json"], "--ticket-sha256", answerTicketSha(SCOPE(), S1, "tc-1", APPROVE), "--json"]);
+  const r = await run(["answer", ...D(), "--session", S1, "--gate", "tc-1", "--answer-file", f["a.json"], "--ticket-sha256", mintAnswerTicket(HOME, SCOPE(), S1, "tc-1", APPROVE), "--json"]);
   assert.equal(r.exitCode, 1); assert.equal(jsonOf(r).error, "gate-disabled");
   assert.equal(r.dispatches, 0);
   assert.equal(existsSync(FLAG), true);
@@ -554,4 +567,26 @@ test("wait --until gate: watches activeTurn, not the status bits — reached on 
   assert.equal(e.error, "timeout"); assert.equal(e.reached, false); assert.deepEqual(e.gates, []);
   r = await run(["wait", ...D(), "--session", S1, "--until", "gates", "--json"]);
   assert.equal(jsonOf(r).error, "usage");
+});
+
+// ---- gate-text escaping at the render site ----
+
+test("escapeGateText: control characters become visible escapes; printable text is untouched", () => {
+  assert.equal(escapeGateText("plain text — ünïcode ✓"), "plain text — ünïcode ✓");
+  assert.equal(escapeGateText("a\nb\rc\td"), "a\\nb\\rc\\td");
+  assert.equal(escapeGateText("x\x1b[31my"), "x\\e[31my");
+  assert.equal(escapeGateText("\x07\x00\x7f\x85"), "\\x07\\x00\\x7f\\x85");
+});
+
+test("formatGates: host-supplied tool text cannot inject terminal controls or forged lines", () => {
+  const evil = "ev\x1b[31mil\nforged gate line\r\ttab\x07bell\x7f";
+  const gate: PendingGate = {
+    kind: "tool-confirmation", id: "g\x1b1", turnId: "t1", toolName: evil, displayName: "x",
+    invocationMessage: evil, toolInput: evil, fingerprint: "f".repeat(64),
+  };
+  const lines = formatGates([gate]);
+  for (const l of lines) assert.ok(!/[\x00-\x1f\x7f-\x9f]/.test(l), `raw control character in rendered line: ${JSON.stringify(l)}`);
+  const flat = lines.join("\n");
+  assert.ok(flat.includes("ev\\e[31mil\\nforged gate line\\r\\ttab\\x07bell\\x7f"), "the text survives, escaped");
+  assert.equal(lines.filter((l) => l.startsWith("gate ")).length, 1, "no forged gate line");
 });

@@ -19,7 +19,6 @@ import { tmpdir } from "node:os"; import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { main } from "../src/cli.js";
 import { sha256Hex } from "../src/prompt.js";
-import { archiveTicketSha } from "../src/archive.js";
 import { ERROR_CODES, classifyError, emitJson, failJson, resetJsonWriter } from "../src/json-output.js";
 import { COMMANDS } from "../src/flags.js";
 
@@ -301,12 +300,12 @@ const TEXT = "Exact approved text.\n";
 function allowlist(uri: string): void { writeFileSync(join(HOME, ".write-sessions"), `${uri}\n`, { mode: 0o600 }); }
 function clearGates(): void { rmSync(join(HOME, ".write-sessions"), { force: true }); rmSync(join(HOME, ".write-enabled"), { force: true }); }
 
-test("send --dry-run --json: envelope fields kept (mode, textSha256, envelope.action); no gate files", async () => {
+test("send --dry-run --json: envelope fields kept (mode, textSha256, envelope.action); keyed tickets minted; no gate files", async () => {
   clearGates();
   const f = tmpFiles({ "text.md": TEXT });
-  const human = await run(["send", ...T, "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(TEXT), "--dry-run"]);
+  const human = await run(["send", ...T, "--session", S1, "--text-file", f["text.md"], "--dry-run"]);
   assert.match(human.out, /\ndry-run: nothing dispatched$/);
-  const r = await run(["send", ...T, "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(TEXT), "--dry-run", "--json"]);
+  const r = await run(["send", ...T, "--session", S1, "--text-file", f["text.md"], "--dry-run", "--json"]);
   assert.equal(r.exitCode, undefined, r.err);
   const v = one(r) as Record<string, unknown> & { envelope: { channel: string; mode: string; action: { type: string } } };
   assert.equal(v.dryRun, true); assert.equal(v.mode, "immediate"); assert.equal(v.textSha256, sha256Hex(TEXT));
@@ -315,8 +314,9 @@ test("send --dry-run --json: envelope fields kept (mode, textSha256, envelope.ac
   // The human envelope JSON block is the same object as v.envelope (minus the random turnId).
   const humanEnv = JSON.parse(human.out.slice(human.out.indexOf("{"), human.out.lastIndexOf("}") + 1)) as typeof v.envelope;
   assert.deepEqual(Object.keys(humanEnv), Object.keys(v.envelope));
-  assert.match(r.err, /^host-bound ticket: hostScope=tunnel:fake-tunnel-1 confirmSha256=[0-9a-f]{64}\nHost: fake-box .* textSha256=[0-9a-f]{64} chars=21 mode=immediate model=\(host default\)\ndry-run: nothing dispatched$/);
-  assert.equal(v.hostScope, "tunnel:fake-tunnel-1"); assert.match(String(v.confirmSha256), /^[0-9a-f]{64}$/);
+  assert.match(r.err, /^host-bound ticket: hostScope=tunnel:fake-tunnel-1 confirmSha256=v1\.\d+\.[0-9a-f]{16}\.[0-9a-f]{64}\nHost: fake-box .* textSha256=[0-9a-f]{64} chars=21 mode=immediate model=\(host default\)\nticket: v1\.\d+\.[0-9a-f]{16}\.[0-9a-f]{64}\ndry-run: nothing dispatched$/);
+  assert.equal(v.hostScope, "tunnel:fake-tunnel-1"); assert.match(String(v.confirmSha256), /^v1\./);
+  assert.match(String(v.ticket), /^v1\.\d+\.[0-9a-f]{16}\.[0-9a-f]{64}$/, "the dry-run mints the primary send ticket");
   assert.equal(existsSync(join(HOME, ".write-enabled")), false);
 });
 
@@ -334,27 +334,33 @@ test("archive --dry-run --json: ticketSha256 + envelope", async () => {
   clearGates(); allowlist(S1);
   const r = await run(["archive", ...T, "--session", S1, "--dry-run", "--json"]);
   const v = one(r);
-  assert.deepEqual(v, { dryRun: true, host: "fake-box", tunnelId: TUNNEL, session: S1, title: TITLE, direction: "archive", ticketSha256: archiveTicketSha(S1, true), envelope: { channel: S1, action: { type: "session/isArchivedChanged", isArchived: true } } });
+  const { ticketSha256, ...rest } = v;
+  assert.match(ticketSha256 as string, /^v1\.\d+\.[0-9a-f]{16}\.[0-9a-f]{64}$/, "the dry-run mints the keyed archive ticket");
+  assert.deepEqual(rest, { dryRun: true, host: "fake-box", tunnelId: TUNNEL, session: S1, title: TITLE, direction: "archive", envelope: { channel: S1, action: { type: "session/isArchivedChanged", isArchived: true } } });
   clearGates();
 });
 
 test("spawn / spawn-send --dry-run --json", async () => {
   const spec = JSON.stringify({ provider: "copilotcli", agent: "builder" });
   const f = tmpFiles({ "spec.json": spec, "text.md": TEXT });
-  let r = await run(["spawn", ...T, "--spec-file", f["spec.json"], "--ticket-sha256", sha256Hex(spec), "--dry-run", "--json"]);
+  let r = await run(["spawn", ...T, "--spec-file", f["spec.json"], "--dry-run", "--json"]);
   let v = one(r) as Record<string, unknown> & { create: { channel: string; provider: string } };
   assert.equal(v.dryRun, true); assert.equal(v.specSha256, sha256Hex(spec)); assert.equal(v.create.provider, "copilotcli");
+  assert.match(v.ticket as string, /^v1\./, "the dry-run mints the spawn ticket");
   assert.match(r.err, /dry-run: nothing created$/);
-  r = await run(["spawn-send", ...T, "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(`${spec}\n${TEXT}`), "--model", "m-fast", "--effort", "high", "--dry-run", "--json"]);
+  r = await run(["spawn-send", ...T, "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--model", "m-fast", "--effort", "high", "--dry-run", "--json"]);
   v = one(r) as typeof v;
   assert.equal(v.textSha256, sha256Hex(TEXT)); assert.deepEqual(v.model, { id: "m-fast", effort: "high" }); assert.equal(v.agent, "builder");
+  assert.match(v.ticket as string, /^v1\./, "the dry-run mints the spawn-send ticket");
   assert.equal(existsSync(join(HOME, ".write-enabled")), false);
 });
 
 test("send live --json against the fake host: dispatched + gatesOff folded in, gates really off", async () => {
   clearGates();
   const f = tmpFiles({ "text.md": TEXT });
-  const r = await run(["send", ...T, "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(TEXT), "--json"]);
+  const mint = await run(["send", ...T, "--session", S1, "--text-file", f["text.md"], "--dry-run", "--json"]);
+  assert.equal(mint.exitCode, undefined, mint.err);
+  const r = await run(["send", ...T, "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", one(mint).ticket as string, "--json"]);
   assert.equal(r.exitCode, undefined, r.err);
   const v = one(r) as { dryRun: boolean; gatesOff: boolean; dispatched: { verified: boolean; sent: boolean; turnId: string } };
   assert.equal(v.dryRun, false); assert.equal(v.gatesOff, true);

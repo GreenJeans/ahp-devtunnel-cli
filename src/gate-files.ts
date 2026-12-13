@@ -15,7 +15,16 @@
  *
  *  Safety rails:
  *  - Refuses if `.write-enabled` already exists: another send's gate is up
- *    (or a crashed send left one) — never stomp it.
+ *    (or a crashed send left one) — never stomp it. Creation is exclusive
+ *    (O_EXCL): the old existsSync-then-write sequence let two
+ *    processes both observe "no flag" and both create it.
+ *  - Cleanup is ownership-checked: the flag carries a random owner
+ *    token written at creation, and a process removes the flag only when
+ *    the content still matches its token — if this call's flag was
+ *    removed as stale and another send created its own, this call's
+ *    cleanup leaves the new gate standing. `.write-sessions` needs no
+ *    token: the exclusive flag is the mutex that serializes its
+ *    snapshot/restore.
  *  - Restores `.write-sessions` byte-for-byte (or deletes it if this call
  *    created it), so pre-existing allowlist entries survive untouched.
  *  - Refuses while the `.read-only` latch is present (envelope.ts), before
@@ -23,6 +32,7 @@
  *  - The gate only opens the file-level tier; the per-connection chat
  *    allowlist + canary + ticket-hash checks in prompt.ts are unchanged. */
 import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { STATE_FILE_MODE } from "./state-dir.js";
 import { loadWriteGate, READ_ONLY_FILE, WRITE_FLAG_FILE, WRITE_SESSIONS_FILE, type WriteGate } from "./capability.js";
@@ -43,6 +53,39 @@ function assertNotReadOnly(dir: string): void {
 function writeStateFile(path: string, data: string | Buffer): void {
   writeFileSync(path, data, { mode: STATE_FILE_MODE });
   chmodSync(path, STATE_FILE_MODE);
+}
+
+/** Create the write flag exclusively (O_EXCL via flag "wx") holding a
+ *  random owner token, and return the token. EEXIST — another send's
+ *  gate is up, or a crashed send left one — is the refuse-to-stomp
+ *  GateFilesError; the check and the create are one syscall, so two
+ *  processes cannot both win. */
+function createFlagExclusive(flagPath: string): string {
+  const owner = randomUUID();
+  try {
+    writeFileSync(flagPath, `${owner}\n`, { flag: "wx", mode: STATE_FILE_MODE });
+  } catch (e) {
+    if ((e as { code?: unknown } | null)?.code === "EEXIST") {
+      throw new GateFilesError(
+        `${WRITE_FLAG_FILE} already present — another send's gate is up (or a crashed send left one). Refusing to stomp it; remove it manually if it's stale.`,
+      );
+    }
+    throw e;
+  }
+  chmodSync(flagPath, STATE_FILE_MODE);
+  return owner;
+}
+
+/** Remove the flag only if it still carries `owner`'s token. A flag
+ *  whose content differs belongs to a later send (this call's flag was
+ *  removed as stale and a new gate created) and is left standing; a
+ *  flag that is already gone needs nothing. */
+function removeOwnedFlag(flagPath: string, owner: string): void {
+  let content: string;
+  try { content = readFileSync(flagPath, "utf8"); }
+  catch { return; } // already gone (or unreadable): nothing of ours to remove
+  if (content.trim() !== owner) return;
+  rmSync(flagPath, { force: true });
 }
 
 export interface GateOptions {
@@ -83,13 +126,8 @@ async function withSignalRestore<T>(restore: () => void, fn: () => Promise<T>, o
 export async function withWriteFlag<T>(dir: string, fn: () => Promise<T>, opts: GateOptions = {}): Promise<T> {
   assertNotReadOnly(dir);
   const flagPath = join(dir, WRITE_FLAG_FILE);
-  if (existsSync(flagPath)) {
-    throw new GateFilesError(
-      `${WRITE_FLAG_FILE} already present — another send's gate is up (or a crashed send left one). Refusing to stomp it; remove it manually if it's stale.`,
-    );
-  }
-  writeStateFile(flagPath, "");
-  return withSignalRestore(() => rmSync(flagPath, { force: true }), fn, opts);
+  const owner = createFlagExclusive(flagPath);
+  return withSignalRestore(() => removeOwnedFlag(flagPath, owner), fn, opts);
 }
 
 export async function withWriteGateFiles<T>(
@@ -101,11 +139,6 @@ export async function withWriteGateFiles<T>(
   assertNotReadOnly(dir);
   const flagPath = join(dir, WRITE_FLAG_FILE);
   const sessionsPath = join(dir, WRITE_SESSIONS_FILE);
-  if (existsSync(flagPath)) {
-    throw new GateFilesError(
-      `${WRITE_FLAG_FILE} already present — another send's gate is up (or a crashed send left one). Refusing to stomp it; remove it manually if it's stale.`,
-    );
-  }
   // Snapshot as raw bytes so restore is byte-for-byte even for content
   // that isn't valid UTF-8 (a utf8 string round-trip would replace it).
   const priorSessions = existsSync(sessionsPath) ? readFileSync(sessionsPath) : null;
@@ -113,14 +146,16 @@ export async function withWriteGateFiles<T>(
     ?.toString("utf8")
     .split(/\r?\n/)
     .some((line) => line.trim() === sessionUri) ?? false;
-  writeStateFile(flagPath, "");
+  // The exclusive create is the entry gate (and the mutex for the
+  // sessions snapshot/restore below): a concurrent send refuses here.
+  const owner = createFlagExclusive(flagPath);
   if (!alreadyListed) {
     const prior = priorSessions ?? Buffer.alloc(0);
     const sep = prior.length > 0 && prior[prior.length - 1] !== 0x0a ? "\n" : "";
     writeStateFile(sessionsPath, Buffer.concat([prior, Buffer.from(sep + sessionUri + "\n", "utf8")]));
   }
   return withSignalRestore(() => {
-    rmSync(flagPath, { force: true });
+    removeOwnedFlag(flagPath, owner);
     if (priorSessions === null) rmSync(sessionsPath, { force: true });
     else writeStateFile(sessionsPath, priorSessions);
   }, fn, opts);

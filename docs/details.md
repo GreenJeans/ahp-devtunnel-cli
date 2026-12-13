@@ -33,12 +33,12 @@ Three tiers, enforced in the transport `send` path:
 | Tier | Methods | Gate |
 |---|---|---|
 | READ (default) | `initialize`, `reconnect`, `ping`, `subscribe`, `unsubscribe`, `listSessions`, `fetchTurns`, `resourceRead` | none |
-| WRITE | `dispatchAction` carrying only `chat/turnStarted`, `chat/pendingMessageSet` (queue/steer), `chat/turnCancelled` (stop-and-send), `session/isArchivedChanged` (archive), `chat/inputCompleted` or `chat/toolCallConfirmed` (answer) | flag file + session allowlist + per-connection exact target URI + canary + sha256 ticket (exact text, archive direction + session URI, or host scope + session + gate id + exact answer) |
-| SPAWN | `createSession`, `createChat` | flag file + exact client-minted URIs + sha256 of spawn spec |
+| WRITE | `dispatchAction` carrying only `chat/turnStarted`, `chat/pendingMessageSet` (queue/steer), `chat/turnCancelled` (stop-and-send), `session/isArchivedChanged` (archive), `chat/inputCompleted` or `chat/toolCallConfirmed` (answer) | flag file + session allowlist + per-connection exact target URI + canary + keyed ticket (over the exact text, the archive direction + session URI, or host scope + session + gate id + exact answer) |
+| SPAWN | `createSession`, `createChat` | flag file + exact client-minted URIs + keyed ticket over the spawn spec |
 
 - `send` folds the whole dance into one call: opens the gate files, runs a
   dry-run canary (resolve chat, turn-in-flight check per `--mode`, optional title check),
-  verifies the sha256 of the text file against the ticket you pass in,
+  verifies the keyed ticket you pass in against the planned send,
   dispatches once, verify-reads that the turn landed — and **restores the
   gate files in `finally`**, success or failure — and on SIGINT/SIGTERM
   (restore, then exit 130/143). Gates are off after every call. SIGKILL or
@@ -64,8 +64,9 @@ Three tiers, enforced in the transport `send` path:
 ## State directory
 
 All on-disk state (`.tokens.json`, `.write-enabled`, `.write-sessions`,
-`.disconnected`, the envelope files `.target-policy.json`, `.read-only`
-and `.action-log.jsonl`, and `enrich`'s default `captures/`) lives in one
+`.disconnected`, `.ticket-secret`, `.consumed-tickets.json`, the envelope
+files `.target-policy.json`, `.read-only` and `.action-log.jsonl`, and
+`enrich`'s default `captures/`) lives in one
 per-user directory, so it survives `npm install -g` upgrades and
 reinstalls (the kill-switch stays off across an upgrade):
 
@@ -160,8 +161,11 @@ Reads and `--dry-run` runs (which dispatch nothing) are unaffected.
 
 The classic tickets cover the payload only. A host-bound ticket also
 binds the host and the command, so an approval for one client's host
-cannot be replayed against another. Preimages (UTF-8, then sha256 hex;
-`\n` is a newline):
+cannot be replayed against another. The preimages below (UTF-8; `\n` is
+a newline) are the payloads the keyed ticket's HMAC is computed over —
+see "What the ticket covers" for the ticket format itself. Flag and
+field names are unchanged: the value a `--confirm-sha256` carries is
+now a keyed ticket, not a sha256 hex.
 
 | Command | Host-bound ticket preimage |
 |---|---|
@@ -220,7 +224,7 @@ a policy, latch, missing/wrong host-bound ticket, an `AHP_HEALTH_RIGS`
 entry outside the policy). Successful reads and `--dry-run` runs are not logged.
 
 ```json
-{"ts":"2026-12-10T18:04:11.201Z","command":"send","host":"tunnel:client-box","session":"ahp-session:/…","ticket":"<sha256 hex>","params":{"mode":"immediate","model":null,"effort":null,"agent":null,"expectTitle":null,"attachSha256":null},"result":"ok","certainty":"verified","phase":"outcome","attempt":"<uuid>"}
+{"ts":"2026-12-10T18:04:11.201Z","command":"send","host":"tunnel:client-box","session":"ahp-session:/…","ticket":"<keyed ticket>","params":{"mode":"immediate","model":null,"effort":null,"agent":null,"expectTitle":null,"attachSha256":null},"result":"ok","certainty":"verified","phase":"outcome","attempt":"<uuid>"}
 ```
 
 | field | meaning |
@@ -230,7 +234,7 @@ entry outside the policy). Successful reads and `--dry-run` runs are not logged.
 | `host` | host label (`tunnel:<selector>` or normalized URL) — never a token; `null` when no target was given |
 | `session` | session URI (`spawn`/`spawn-send`: the client-minted one) or `null` |
 | `ticket` | the ticket the run presented (host-bound `--confirm-sha256` if given, else the classic ticket), or `null` |
-| `params` | parameters no ticket covers (`send`/`prompt`: mode, model, effort, agent, expectTitle, attachSha256; `spawn-send`: model, effort, timeoutMs, attachSha256; `archive`: expectTitle) — never message bodies, file contents, or tokens |
+| `params` | the run's parameters, recorded for audit (`send`/`prompt`: mode, model, effort, agent, expectTitle, attachSha256; `spawn-send`: model, effort, timeoutMs, attachSha256; `archive`: expectTitle). On `send`, mode, model, agent, the attachments and the cancelled turn are also bound by the ticket (see "What the ticket covers"); on the other commands they are not. Never message bodies, file contents, or tokens |
 | `result` | `"ok"`, `"refused"` (the CLI's own checks stopped it before dispatch: envelope, flags, gates, allowlist, tickets, kill switch, canary), or `"error"` (host/transport failure, or any failure after dispatch); `null` on intent lines |
 | `certainty` | `"verified"`: the command read the effect back from host state — or nothing was dispatched, so the outcome is certain by construction; `"reported"`: the host accepted the request but nothing was read back (e.g. `createSession` returned, the follow-up read failed); `"UNKNOWN"`: dispatched, outcome not determined (verify timeout, connection lost after dispatch) |
 | `phase` | `"intent"` or `"outcome"` |
@@ -255,7 +259,8 @@ still stands).
 ```
 auth | hosts | probe [--tunnel <name|id> | --url <ws(s)://host:port>]
                                              # --json on every data/write command: see "JSON output"
-health [--rigs-only] [--token-file <path>]   # state-dir roll-up + every in-scope host (see "Health")
+health [--rigs-only] [--token-file <path>] [--allow-host-mismatch]
+                                             # state-dir roll-up + every in-scope host (see "Health")
 sync --dry-run [--tunnel <name|id>]          # mapped session JSON (no writes)
 enrich [--tunnel <name|id>]                  # per-session digests -> JSON file
 read --tunnel <id> --session <uri> [--turns <n>] [--out <path>]
@@ -272,12 +277,14 @@ attend --tunnel <id> [--policy <path>] [--dry-run] [--max-cycles <n>] [--json]
                                              # long-running: answer the gates a declared policy covers, escalate the rest (see "Attend")
 models --tunnel <id>                         # model ids + config schemas
 agents --tunnel <id> [--session <uri>] [--json]  # custom agents on the host
-prompt --tunnel <id> --session <uri> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <t>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send]
-send --tunnel <id> --session <uri> --text-file <path> --ticket-sha256 <hex> [--confirm-sha256 <host-bound hex>] [--expect-title <t>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--dry-run]
-archive --tunnel <id> --session <uri> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <t>]
-spawn --tunnel <id> --spec-file <path> --ticket-sha256 <hex> [--confirm-sha256 <host-bound hex>] [--dry-run]
-spawn-send --tunnel <id> --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--confirm-sha256 <host-bound hex>] [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run]
-answer --tunnel <id> --session <uri> --gate <id> --answer-file <path> --ticket-sha256 <hex> [--dry-run]
+prompt --tunnel <id> --session <uri> --text-file <path> (--dry-run | --confirm-sha256 <ticket>) [--expect-title <t>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send]
+send --tunnel <id> --session <uri> --text-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--expect-title <t>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--dry-run]
+archive --tunnel <id> --session <uri> [--unarchive] (--dry-run | --confirm-sha256 <ticket>) [--expect-title <t>]
+spawn --tunnel <id> --spec-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--dry-run]
+spawn-send --tunnel <id> --spec-file <path> --text-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run]
+answer --tunnel <id> --session <uri> --gate <id> --answer-file <path> --ticket-sha256 <ticket> [--dry-run]
+bind-token --url <ws(s)://host:port> --token-file <path> [--allow-host-mismatch]
+                                             # bind a token file to one host origin (no connection made)
 connect | disconnect | connection            # kill-switch
 help [command] | --help | -h | --version | -V  # exit 0
 ```
@@ -319,14 +326,26 @@ AHP_DEVTUNNEL_TOKEN=… ahp-devtunnel-cli read --url wss://agents.example.net --
   and process listings). The token is never printed — not in human
   output, errors, or `--json`. `--token-file` with `--tunnel` is a usage
   error; an ambient `AHP_DEVTUNNEL_TOKEN` is ignored in tunnel mode.
+- **Token-file host binding.** A token file can be bound to one host
+  origin with `bind-token --url <ws(s)://host:port> --token-file <path>`
+  (no connection is made): it writes a sidecar `<token-file>.binding`
+  (mode 0600) holding the normalized origin. From then on, a
+  `--token-file` connection whose target origin differs from the binding
+  is refused before any socket exists; `--allow-host-mismatch` overrides
+  for one run, and the override is recorded in the action log. An
+  unbound token file may still connect to loopback IP literals only;
+  any other target refuses with the `bind-token` command to run.
+  Re-binding to a different origin also requires
+  `--allow-host-mismatch`. Env tokens have no file to bind and skip the
+  check. `health` applies the same check per rig (see "Health").
 - **What direct mode skips.** No GitHub sign-in and no `.tokens.json`
   read, no Dev Tunnels REST call, no gateway handshake, and no tunnel
   connect-token derivation (the `?tkn=` value derived from the tunnel id).
   No proxy: `HTTPS_PROXY` is not used; the socket goes straight to the
   URL's host and port.
 - **What does not change.** The kill-switch, capability tiers, and write
-  gates (flag file + session allowlist + sha256 ticket + canary) apply
-  identically in both modes; ticket hashes are computed the same way,
+  gates (flag file + session allowlist + keyed ticket + canary) apply
+  identically in both modes; tickets are computed the same way,
   except `answer`, whose ticket names the host (`tunnel:<id>` or the
   normalized `--url`) — see [docs/gates.md](docs/gates.md).
 - **Host identity in output.** A direct host is labelled by its
@@ -377,9 +396,15 @@ no write gate and creates nothing (not even a missing state directory).
    each bounded at 5 s for open + initialize, and printed in input order
    with their auth mode:
    - a token is configured (`--token-file`, else `AHP_DEVTUNNEL_TOKEN`):
-     it is sent as `Authorization: Bearer` to **every** rig probed. With
-     no policy in force that is every `AHP_HEALTH_RIGS` host, so list
-     only hosts that should receive that token (or use a policy);
+     it is sent as `Authorization: Bearer` to every rig probed — except
+     that a `--token-file` token is first checked against the file's
+     host binding per rig: a rig the file is not bound to (or any
+     non-loopback rig while the file is unbound) is a per-rig error and
+     is never connected to. `--allow-host-mismatch` (which requires
+     `--token-file`) overrides per run, and each override is recorded in
+     the action log. With no policy in force the rig list is every
+     `AHP_HEALTH_RIGS` host, so list only hosts that should receive
+     that token (or use a policy);
    - no token configured: only loopback IP literals (`127.0.0.0/8`,
      `::1`) are probed, with no Authorization header (`auth: "none"`);
      any other rig is an error on its own line, and no socket is opened.
@@ -480,17 +505,30 @@ ahp-devtunnel-cli probe --json | jq .breakdown.input_needed
 ahp-devtunnel-cli send ... --dry-run --json | jq -r .textSha256
 ```
 
-### What the ticket hash covers
+### What the ticket covers
 
-The hash covers **only** the inputs listed here. Each input is the file
-read as a UTF-8 string and hashed as that UTF-8 string (`sha256Hex` in
-`src/prompt.ts`), not the raw file bytes. Everything else is
-approved by reading the dry-run print, not by the hash.
+Every ticket is a keyed ticket: `v1.<issuedAtMs>.<nonce>.<hmac-sha256>`,
+where the HMAC is computed over the preimage listed here, keyed by a
+per-install secret (`.ticket-secret` in the state directory, mode 0600,
+generated on first mint; delete it to rotate — every outstanding ticket
+then stops verifying). A ticket **expires 15 minutes** after it is
+minted and is **single-use**: a verified live ticket is consumed
+(recorded in `.consumed-tickets.json`) and can never verify again;
+verification alone never consumes one, so a dry-run can check a ticket
+without burning it. A bare 64-hex value — the pre-keyed ticket form —
+is refused as an unkeyed legacy ticket; there is no legacy fallback.
+Mint tickets with the command's `--dry-run`: every dry-run now mints
+the ticket it prints (a first mint creates `.ticket-secret`). A ticket
+cannot be computed by hand.
 
-| Command | Ticket flag | Hash input |
+The preimage covers **only** the inputs listed here. Each input is the
+file read as a UTF-8 string, not the raw file bytes. Everything else
+is approved by reading the dry-run print, not by the ticket.
+
+| Command | Ticket flag | Ticket preimage |
 |---|---|---|
 | `prompt` | `--confirm-sha256` | text file UTF-8 string |
-| `send` | `--ticket-sha256` | text file UTF-8 string |
+| `send` | `--ticket-sha256` | canonical JSON of the full send envelope: host scope, session, text hash, attachments (label + hash), mode, the resolved agent and model, and the turn a stop-and-send cancels |
 | `spawn` | `--ticket-sha256` | spec file UTF-8 string |
 | `spawn-send` | `--ticket-sha256` | spec file UTF-8 string + `"\n"` + text file UTF-8 string (the spec carries `provider`, `workingDirectories`, `config`, and `agent`) |
 | `archive` | `--confirm-sha256` | `"<archive\|unarchive>\n<sessionUri>"` |
@@ -502,21 +540,22 @@ approved by reading the dry-run print, not by the hash.
 Spawn spec shape (JSON object): `{provider?, workingDirectories?: string[], config?: object, agent? (spawn-send), build?: object}` (`build`: see "Build registration on spawn"; it is never sent to the host).
 A spec that is not a JSON object, a non-object `config`, a
 `workingDirectories` that is not an array of strings, or a non-string
-`provider`/`agent` is refused as a `usage` error after the hash check,
+`provider`/`agent` is refused as a `usage` error after the ticket check,
 before any gate file or network I/O. `config` is passed to
 `createSession` verbatim (unknown keys and `{}` included; no client-side
 schema check); an empty `workingDirectories` array is omitted.
 
 `spec.config` and `--model`/`--effort` are different things. `spec.config`
-is session-create config: it is inside the spec file, so the ticket hash
+is session-create config: it is inside the spec file, so the ticket
 covers it, and it is sent once on `createSession`. `--model`/`--effort`
 on `spawn-send` are per-turn selections on the first message, not covered
 by any hash (see below). If both pin the same setting (e.g. a model in
 `config` and a different `--model`), which one wins is host-determined
 and unverified by this tool.
 
-**Not covered by any hash:** `--model`, `--effort`, `--agent` on
-`prompt`/`send`, `--tunnel`, `--session`, `--expect-title`,
+**Not covered by any ticket:** `--model`, `--effort`, `--agent` on
+`prompt` (on `send` they are bound by the envelope above), `--tunnel`,
+`--session`, `--expect-title`,
 `--timeout-ms` (except on `answer`, whose ticket covers the host,
 `--session`, and `--gate`, and the host-bound `--confirm-sha256`, which
 covers the host and, on `send`, `--session`). `--model`/`--effort` (or `model=(host default)`) and
@@ -530,9 +569,10 @@ the file afterward), so the allowlist adds no independent check there.
 `archive` sets (or, with `--unarchive`, clears) the archived flag on one
 existing session via `session/isArchivedChanged` on the session channel.
 Same discipline as `prompt`: the session must be in `.write-sessions`,
-live runs need `.write-enabled`, and `--confirm-sha256` must equal
-`sha256("<archive|unarchive>\n<sessionUri>")` — the dry-run prints host,
-session, direction, and that ticket hash and dispatches nothing. The
+live runs need `.write-enabled`, and `--confirm-sha256` must be the
+keyed ticket over `"<archive|unarchive>\n<sessionUri>"` — the dry-run
+prints host, session, direction, and mints that ticket, and dispatches
+nothing. The
 canary aborts if the session is already in the target state. After the
 single dispatch the tool reads the `IsArchived` status flag back; a
 verify timeout is reported as outcome unknown and never retried.
@@ -583,8 +623,8 @@ outcome unknown — never blind-retry.
 > **stop-and-send cancels running work.** Never infer it from a plain
 > send approval. The ticket for a stop-and-send must name the session
 > **and** the turn being cancelled (the `cancelsTurn=` id from the
-> dry-run). The sha256 ticket still covers the exact text only, so the
-> mode and cancelled turn have to be approved explicitly alongside it.
+> dry-run). Send's envelope ticket binds the mode and the cancelled
+> turn, so both are inside the approval, not alongside it.
 
 `spawn-send` is unchanged: a freshly created session has no turn in
 flight, so it always sends `immediate`.
@@ -706,7 +746,7 @@ pipeline order and the secret scrubber.
 ### Build registration on spawn
 
 A spawn spec (`spawn` and `spawn-send` alike) may carry an optional
-`build` block, covered by the spec ticket hash like every other field:
+`build` block, covered by the spec ticket like every other field:
 
 ```json
 { "provider": "copilotcli",
@@ -933,9 +973,9 @@ payload `{"approve":true}` (no trailing newline): approve this one call,
 never selecting a server-offered option, so never "allow always".
 
 **Answering = the `answer` verb.** For a covered gate attend writes that
-payload to a private temp file, derives the ticket from those exact
-bytes as the manual verb does —
-`sha256("<hostScope>\n<sessionUri>\n<gateId>\n{"approve":true}")`, where
+payload to a private temp file, mints the keyed ticket over those
+exact bytes as the manual verb does — the preimage
+`"<hostScope>\n<sessionUri>\n<gateId>\n{"approve":true}"`, where
 `hostScope` is `tunnel:<id>` or the normalized `--url` — and runs this
 CLI's own `answer` command as a child process with the same targeting
 flags. Every rail of `answer` applies to every attend answer: the kill

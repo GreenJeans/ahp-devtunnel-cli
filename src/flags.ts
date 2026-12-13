@@ -18,7 +18,14 @@ export interface CommandFlags {
 const T = "--tunnel";
 /** Host targeting: a Dev Tunnel (--tunnel) or a direct WebSocket URL
  *  (--url, with --token-file or env AHP_DEVTUNNEL_TOKEN). Mutually
- *  exclusive; checked in cli.ts (resolveHost). */
+ *  exclusive; checked in cli.ts (resolveHost). Every command that takes
+ *  --url also takes --allow-host-mismatch: the explicit override
+ *  for a token file whose host binding does not match --url (or that
+ *  has no binding and a non-loopback target). It is accepted here via
+ *  the --url rule in validateFlags rather than repeated in each
+ *  command's bools; each use is recorded in the action log. `health`
+ *  is the one exception: it takes no --url (its targets are rigs), so
+ *  it lists the flag in its own bools for its per-rig binding check. */
 const HOST = [T, "--url", "--token-file"] as const;
 const TGT = "(--tunnel <name|id> | --url <ws(s)://host:port> [--token-file <path>])";
 const TGT_OPT = "[--tunnel <name|id> | --url <ws(s)://host:port> [--token-file <path>]]";
@@ -29,7 +36,7 @@ export const COMMANDS: Record<string, CommandFlags> = {
   auth: { values: [], bools: [], usage: "ahp-devtunnel-cli auth" },
   hosts: { values: [], bools: ["--json"], usage: "ahp-devtunnel-cli hosts [--json]" },
   health: {
-    values: ["--token-file"], bools: ["--rigs-only", "--json"], usage: "ahp-devtunnel-cli health [--rigs-only] [--token-file <path>] [--json]",
+    values: ["--token-file"], bools: ["--rigs-only", "--allow-host-mismatch", "--json"], usage: "ahp-devtunnel-cli health [--rigs-only] [--token-file <path>] [--allow-host-mismatch] [--json]",
     notes: [
       "Prints the state-directory roll-up first (target policy, read-only latch, kill switch, recent action-log outcomes), then probes:",
       "  tunnels  every agent-host Dev Tunnel on the account, or only the target policy's tunnels when a policy is in force;",
@@ -39,6 +46,10 @@ export const COMMANDS: Record<string, CommandFlags> = {
       "Rig auth: the --token-file token, else AHP_DEVTUNNEL_TOKEN, is sent as Authorization: Bearer to EVERY rig probed — with",
       "no policy in force that is every AHP_HEALTH_RIGS host. With no token configured, only loopback IP literals",
       "(127.0.0.0/8, ::1) are probed, unauthenticated; any other rig is reported as an error without connecting.",
+      "A --token-file token is checked against its host binding (bind-token) per rig before that rig is probed:",
+      "a rig the file is not bound to — or any non-loopback rig while the file is unbound — is an error for that rig",
+      "and is never connected to; --allow-host-mismatch overrides per run and each use is recorded in the action log.",
+      "An env token has no file to bind and skips the check. --allow-host-mismatch requires --token-file.",
       "A configured token that is empty, malformed, or unreadable is a usage error before any connection.",
       "Changed: rig URLs follow the --url rules (wss:// for host names; ws:// only to loopback/private IP literals; no",
       "userinfo/query/fragment) — a ws:// rig naming a host name is rejected as a usage-rule error, and a non-loopback rig",
@@ -48,6 +59,18 @@ export const COMMANDS: Record<string, CommandFlags> = {
   connect: { values: [], bools: [], usage: "ahp-devtunnel-cli connect" },
   disconnect: { values: [], bools: [], usage: "ahp-devtunnel-cli disconnect" },
   connection: { values: [], bools: [], usage: "ahp-devtunnel-cli connection" },
+  "bind-token": {
+    values: ["--url", "--token-file"], bools: ["--allow-host-mismatch", "--json"],
+    usage: "ahp-devtunnel-cli bind-token --url <ws(s)://host:port> --token-file <path> [--allow-host-mismatch] [--json]",
+    notes: [
+      "Bind a direct-mode token file to one host origin: writes <token-file>.binding (mode 0600) holding the",
+      "normalized origin of --url. No connection is made. Afterwards, any direct use of that token file whose",
+      "--url origin differs refuses, and an unbound token file may be sent only to a loopback IP literal — in",
+      "both cases --allow-host-mismatch overrides for a single run and the override is recorded in the action",
+      "log. Re-binding to a different origin also requires --allow-host-mismatch. Env tokens",
+      "(AHP_DEVTUNNEL_TOKEN) have no file and cannot be bound.",
+    ].join("\n"),
+  },
   probe: { values: [...HOST], bools: ["--json"], usage: `ahp-devtunnel-cli probe ${TGT_OPT} [--json]` },
   sync: { values: [...HOST], bools: ["--dry-run", "--json"], usage: `ahp-devtunnel-cli sync --dry-run ${TGT_OPT} [--json]` },
   enrich: { values: [...HOST, "--sessions-file", "--out"], bools: ["--json"], usage: `ahp-devtunnel-cli enrich ${TGT_OPT} [--sessions-file <path>] [--out <path>] [--json]` },
@@ -69,25 +92,25 @@ export const COMMANDS: Record<string, CommandFlags> = {
   },
   answer: {
     values: [...HOST, "--session", "--gate", "--answer-file", "--ticket-sha256"], bools: ["--dry-run", "--json"],
-    usage: "ahp-devtunnel-cli answer (--tunnel <id> | --url <ws(s)://host:port> [--token-file <path>]) --session <ahp-session:/…> --gate <id> --answer-file <path> --ticket-sha256 <hex> [--dry-run] [--json]",
+    usage: "ahp-devtunnel-cli answer (--tunnel <id> | --url <ws(s)://host:port> [--token-file <path>]) --session <ahp-session:/…> --gate <id> --answer-file <path> --ticket-sha256 <ticket> [--dry-run] [--json]",
   },
   prompt: {
     values: [...HOST, "--session", "--text-file", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run", "--json"],
-    usage: `ahp-devtunnel-cli prompt ${TGT} --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--json]`,
+    usage: `ahp-devtunnel-cli prompt ${TGT} --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <ticket>) [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--json]`,
   },
   send: {
     values: [...HOST, "--session", "--text-file", "--ticket-sha256", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run", "--json"],
-    usage: `ahp-devtunnel-cli send ${TGT} --session <ahp-session:/…> --text-file <path> --ticket-sha256 <hex> [--confirm-sha256 <host-bound hex>] [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--dry-run] [--json]`,
+    usage: `ahp-devtunnel-cli send ${TGT} --session <ahp-session:/…> --text-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--dry-run] [--json]`,
   },
   archive: {
     values: [...HOST, "--session", "--confirm-sha256", "--expect-title"], bools: ["--dry-run", "--unarchive", "--json"],
-    usage: `ahp-devtunnel-cli archive ${TGT} --session <ahp-session:/…> [--unarchive] (--dry-run | --confirm-sha256 <hex>) [--expect-title <title>] [--json]`,
+    usage: `ahp-devtunnel-cli archive ${TGT} --session <ahp-session:/…> [--unarchive] (--dry-run | --confirm-sha256 <ticket>) [--expect-title <title>] [--json]`,
   },
-  spawn: { values: [...HOST, "--spec-file", "--ticket-sha256", "--confirm-sha256"], bools: ["--dry-run", "--json"], usage: `ahp-devtunnel-cli spawn ${TGT} --spec-file <path> --ticket-sha256 <hex> [--confirm-sha256 <host-bound hex>] [--dry-run] [--json]` },
+  spawn: { values: [...HOST, "--spec-file", "--ticket-sha256", "--confirm-sha256"], bools: ["--dry-run", "--json"], usage: `ahp-devtunnel-cli spawn ${TGT} --spec-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--dry-run] [--json]` },
   "spawn-send": {
-    // No --agent: spawn-send takes the agent from the spec JSON so the ticket hash covers it.
+    // No --agent: spawn-send takes the agent from the spec JSON so the ticket covers it.
     values: [...HOST, "--spec-file", "--text-file", "--ticket-sha256", "--confirm-sha256", "--timeout-ms", ...ATTACH, ...MODEL], bools: ["--dry-run", "--json"],
-    usage: `ahp-devtunnel-cli spawn-send ${TGT} --spec-file <path> --text-file <path> --ticket-sha256 <hex> [--confirm-sha256 <host-bound hex>] [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run] [--json]  (agent: set "agent" in the spec JSON)`,
+    usage: `ahp-devtunnel-cli spawn-send ${TGT} --spec-file <path> --text-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run] [--json]  (agent: set "agent" in the spec JSON)`,
   },
 };
 
@@ -115,7 +138,9 @@ export function validateFlags(cmd: string, rest: readonly string[]): void {
       const v = rest[i + 1];
       if (v === undefined || isFlag(v)) throw new FlagError(`${name} requires a value`, spec.usage);
       i++;
-    } else if (!spec.bools.includes(name)) {
+    } else if (spec.bools.includes(name) || (name === "--allow-host-mismatch" && spec.values.includes("--url"))) {
+      // --allow-host-mismatch: valid on every --url command (see HOST above).
+    } else {
       throw new FlagError(`unknown or unsupported flag for ${cmd}: ${name}`, spec.usage);
     }
   }

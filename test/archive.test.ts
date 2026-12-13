@@ -1,7 +1,6 @@
 import { test } from "node:test"; import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import type { AhpClient } from "@microsoft/agent-host-protocol/client";
-import { archiveTicketSha, buildArchiveAction, dispatchArchive, planArchive } from "../src/archive.js";
+import { archiveTicketPreimage, buildArchiveAction, dispatchArchive, planArchive } from "../src/archive.js";
 import { assertAllowed, CapabilityDeniedError } from "../src/capability.js";
 import { CanaryError } from "../src/prompt.js";
 import { SessionStatus } from "../src/map-session.js";
@@ -49,14 +48,11 @@ test("buildArchiveAction: exact protocol shape", () => {
   assert.deepEqual(buildArchiveAction(false), { type: "session/isArchivedChanged", isArchived: false });
 });
 
-test("archiveTicketSha: sha256 of direction + newline + uri; stable; directions differ", () => {
-  const expect = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
-  assert.equal(archiveTicketSha(SESSION_URI, true), expect(`archive\n${SESSION_URI}`));
-  assert.equal(archiveTicketSha(SESSION_URI, false), expect(`unarchive\n${SESSION_URI}`));
-  assert.equal(archiveTicketSha(SESSION_URI, true), archiveTicketSha(SESSION_URI, true));
-  assert.notEqual(archiveTicketSha(SESSION_URI, true), archiveTicketSha(SESSION_URI, false));
-  assert.notEqual(archiveTicketSha(SESSION_URI, true), archiveTicketSha("ahp-session:/other", true));
-  assert.match(archiveTicketSha(SESSION_URI, true), /^[0-9a-f]{64}$/);
+test("archiveTicketPreimage: direction + newline + uri; directions and sessions differ", () => {
+  assert.equal(archiveTicketPreimage(SESSION_URI, true), `archive\n${SESSION_URI}`);
+  assert.equal(archiveTicketPreimage(SESSION_URI, false), `unarchive\n${SESSION_URI}`);
+  assert.notEqual(archiveTicketPreimage(SESSION_URI, true), archiveTicketPreimage(SESSION_URI, false));
+  assert.notEqual(archiveTicketPreimage(SESSION_URI, true), archiveTicketPreimage("ahp-session:/other", true));
 });
 
 test("capability: session/isArchivedChanged allowed only on the gated session channel", () => {

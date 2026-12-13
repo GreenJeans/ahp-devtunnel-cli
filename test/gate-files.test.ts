@@ -1,5 +1,7 @@
 import { test } from "node:test"; import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"; import { tmpdir } from "node:os"; import { join } from "node:path";
+import { execFile } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs"; import { tmpdir } from "node:os"; import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { GateFilesError, withSendGate, withSpawnGate, withWriteFlag, withWriteGateFiles } from "../src/gate-files.js";
 import { loadWriteGate } from "../src/capability.js";
 
@@ -155,4 +157,64 @@ test("gate files: invalid-UTF-8 .write-sessions restored byte-for-byte (normal +
     assert.ok(readFileSync(join(dir, ".write-sessions")).equals(prior), `byte-exact restore (viaSignal=${viaSignal})`);
     assert.deepEqual(exits, viaSignal ? [143] : []);
   }
+});
+
+// ---- exclusive create (O_EXCL) + ownership-checked cleanup ----
+
+test("gate files: the flag carries an owner token (0600) while the gate is up", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ahp-send-"));
+  await withWriteFlag(dir, async () => {
+    const p = join(dir, ".write-enabled");
+    assert.ok(readFileSync(p, "utf8").trim().length > 0, "flag holds an owner token, not an empty file");
+    assert.equal(statSync(p).mode & 0o777, 0o600);
+  });
+  assert.equal(existsSync(join(dir, ".write-enabled")), false, "own flag removed by cleanup");
+});
+
+test("gate files: cleanup leaves a later send's flag standing (ownership check)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ahp-send-"));
+  await withWriteGateFiles(dir, SESSION_URI, async () => {
+    // This call's flag is removed as stale mid-send and another send
+    // creates its own gate: our cleanup must not remove the new flag.
+    writeFileSync(join(dir, ".write-enabled"), "another-owner\n");
+  });
+  assert.equal(readFileSync(join(dir, ".write-enabled"), "utf8"), "another-owner\n");
+  assert.equal(existsSync(join(dir, ".write-sessions")), false, "sessions file still restored (it was created by this call)");
+});
+
+test("gate files: two processes racing for the flag — exactly one wins (O_EXCL)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ahp-race-"));
+  const scriptDir = mkdtempSync(join(tmpdir(), "ahp-race-script-"));
+  const script = join(scriptDir, "race.ts");
+  const gateFilesUrl = new URL("../src/gate-files.ts", import.meta.url).href;
+  writeFileSync(script, [
+    `import { withWriteFlag } from ${JSON.stringify(gateFilesUrl)};`,
+    'import { existsSync, writeFileSync } from "node:fs";',
+    'import { join } from "node:path";',
+    "const dir = process.argv[2] as string;",
+    "void (async () => {",
+    // Barrier: announce readiness, then wait for the parent's go signal so
+    // both children attempt the flag together regardless of boot-time skew.
+    '  writeFileSync(join(dir, "ready-" + process.pid), "");',
+    '  const go = join(dir, "go");',
+    '  const deadline = Date.now() + 30000;',
+    "  while (!existsSync(go)) { if (Date.now() > deadline) { console.log(\"NO-GO\"); return; } await new Promise((r) => setTimeout(r, 25)); }",
+    "  try { await withWriteFlag(dir, async () => { await new Promise((r) => setTimeout(r, 700)); }); console.log(\"WON\"); }",
+    "  catch { console.log(\"LOST\"); }",
+    "})();",
+  ].join("\n"));
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const runChild = () => new Promise<string>((resolve, reject) => {
+    execFile(process.execPath, ["--import", "tsx", script, dir], { cwd: root }, (e, stdout) => (e ? reject(e) : resolve(stdout.trim())));
+  });
+  const pending = [runChild(), runChild()];
+  const readyDeadline = Date.now() + 30000;
+  while (readdirSync(dir).filter((f) => f.startsWith("ready-")).length < 2) {
+    assert.ok(Date.now() < readyDeadline, "both children announced readiness");
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  writeFileSync(join(dir, "go"), "");
+  const results = await Promise.all(pending);
+  assert.deepEqual([...results].sort(), ["LOST", "WON"], "exactly one process holds the gate");
+  assert.equal(existsSync(join(dir, ".write-enabled")), false, "the winner cleaned up its own flag");
 });

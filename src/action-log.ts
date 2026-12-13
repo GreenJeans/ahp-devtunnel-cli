@@ -25,7 +25,7 @@ import { closeSync, constants, fchmodSync, openSync, writeSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { STATE_FILE_MODE } from "./state-dir.js";
-import { EnvelopeRefusal } from "./envelope.js";
+import { EnvelopeRefusal, isReadOnly, readOnlyRefusal } from "./envelope.js";
 
 export const ACTION_LOG_FILE = ".action-log.jsonl";
 
@@ -92,12 +92,26 @@ export class ActionAttempt {
     else this.warn(`warning: action log write failed (${err}); the ${e.command} ${e.phase} is not recorded in ${ACTION_LOG_FILE}`);
     return err;
   }
+  /** The read-only latch, re-checked at the point of dispatch:
+   *  the front-door check (cli dispatch) runs before host resolution,
+   *  the canary, and ticket verification, so a latch dropped at any
+   *  point in that window would otherwise be seen only by the gate
+   *  files' earlier backstop. intent()/dispatchAgain() are the last
+   *  moments before a write frame leaves the process — the closest
+   *  point to "use" the code has — so the latch is re-read here,
+   *  against the attempt's own state dir. */
+  private assertLatchClear(): void {
+    let dir: string | undefined;
+    try { dir = this.dir(); } catch { /* the write below surfaces dir failures */ }
+    if (dir !== undefined && isReadOnly(dir)) throw readOnlyRefusal(dir, this.command);
+  }
   /** Call immediately before the first write frame / create request.
    *  Fail-closed under a target policy: if the intent line cannot be
    *  recorded, the mutation must not dispatch unlogged — throw before
    *  the stage advances. Without a policy the failure stays warn-only. */
   intent(): void {
     if (this.stage !== "pre") return;
+    this.assertLatchClear();
     const err = this.write(this.entry("intent", null, "UNKNOWN"));
     if (err !== undefined && this.policyActive()) {
       throw new EnvelopeRefusal("gate-disabled", `${this.command}: the intent could not be recorded in ${ACTION_LOG_FILE} (${err}) — a target policy is in force, so the mutation is refused before dispatch rather than sent unlogged`);
@@ -106,7 +120,7 @@ export class ActionAttempt {
   }
   /** A further write in the same attempt (e.g. spawn-send's first turn
    *  after createSession): its outcome is unknown again until acked/read. */
-  dispatchAgain(): void { if (this.stage !== "pre") this.stage = "dispatched"; }
+  dispatchAgain(): void { if (this.stage !== "pre") { this.assertLatchClear(); this.stage = "dispatched"; } }
   accepted(): void { if (this.stage === "dispatched") this.stage = "accepted"; }
   verified(): void { if (this.stage !== "pre") this.stage = "verified"; }
   /** Write the outcome line (once). Before dispatch nothing reached the

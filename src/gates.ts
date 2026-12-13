@@ -10,15 +10,17 @@
  *    option id). Approval is binary: edited tool input is never sent.
  *
  *  Reading gates is READ tier. Answering is WRITE tier under the same
- *  discipline as `send`/`archive`: flag file, session allowlist, sha256
- *  ticket over the exact answer payload (plus host scope, session, and gate
- *  id), a live canary that the gate is still open and unchanged, a single
- *  dispatch, and a bounded verify that the gate cleared. Never retried. */
+ *  discipline as `send`/`archive`: flag file, session allowlist, a keyed
+ *  ticket (src/tickets.ts) over the exact answer payload (plus host
+ *  scope, session, and gate id), a live canary that the gate is still open
+ *  and unchanged, a single dispatch, and a bounded verify that the gate
+ *  cleared. Never retried. */
 import { createHash } from "node:crypto";
 import { chatReducer, sessionReducer } from "@microsoft/agent-host-protocol";
 import type { ChatState, SessionState } from "@microsoft/agent-host-protocol";
 import type { AhpClient } from "@microsoft/agent-host-protocol/client";
-import { CanaryError, resolveChatUri, sha256Hex, subscribeTracker } from "./prompt.js";
+import { CanaryError, resolveChatUri, subscribeTracker } from "./prompt.js";
+import { mintTicket } from "./tickets.js";
 import { CliError } from "./json-output.js";
 
 type Tracker<S> = NonNullable<Awaited<ReturnType<typeof subscribeTracker<S>>>>;
@@ -165,22 +167,47 @@ export function plainText(v: unknown): string {
   return v === undefined ? "" : JSON.stringify(v);
 }
 
-/** One human line per gate (plus indented detail). */
+/** Escape a host-supplied string for one-line human output. Gate
+ *  text is untrusted: a tool name, invocation message, or tool input
+ *  can carry terminal control sequences (ESC, CR, C1), embedded
+ *  newlines that forge extra "gate" lines, or misleading operator
+ *  text. Every control character is replaced with a visible escape
+ *  (`\e`, `\n`, `\r`, `\t`, `\xHH`); printable text passes through
+ *  unchanged. Fields rendered via JSON.stringify are already escaped
+ *  by the encoder and do not need this. */
+export function escapeGateText(s: string): string {
+  let out = "";
+  for (const ch of s) {
+    const c = ch.codePointAt(0) as number;
+    if (ch === "\n") out += "\\n";
+    else if (ch === "\r") out += "\\r";
+    else if (ch === "\t") out += "\\t";
+    else if (c === 0x1b) out += "\\e";
+    else if (c < 0x20 || (c >= 0x7f && c <= 0x9f)) out += `\\x${c.toString(16).padStart(2, "0")}`;
+    else out += ch;
+  }
+  return out;
+}
+
+/** One human line per gate (plus indented detail). Raw interpolations
+ *  (ids, tool name, invocation, string tool input) are host-supplied
+ *  and pass through escapeGateText; JSON.stringify'd fields are
+ *  escaped by the encoder already. */
 export function formatGates(gates: PendingGate[]): string[] {
   const lines: string[] = [];
   for (const g of gates) {
     if (g.kind === "input") {
-      lines.push(`gate kind=input id=${g.id} turn=${g.turnId} questions=${g.questions.length}${g.message ? ` message=${JSON.stringify(g.message)}` : ""}`);
+      lines.push(`gate kind=input id=${escapeGateText(g.id)} turn=${escapeGateText(g.turnId)} questions=${g.questions.length}${g.message ? ` message=${JSON.stringify(g.message)}` : ""}`);
       for (const q of g.questions) {
-        lines.push(`  question id=${q.id} kind=${q.kind}${q.required ? " required" : ""} ${JSON.stringify(q.title ?? q.message)}`);
-        for (const o of q.options ?? []) lines.push(`    option id=${o.id} ${JSON.stringify(o.label)}${o.recommended ? " (recommended)" : ""}`);
+        lines.push(`  question id=${escapeGateText(q.id)} kind=${escapeGateText(q.kind)}${q.required ? " required" : ""} ${JSON.stringify(q.title ?? q.message)}`);
+        for (const o of q.options ?? []) lines.push(`    option id=${escapeGateText(o.id)} ${JSON.stringify(o.label)}${o.recommended ? " (recommended)" : ""}`);
       }
     } else {
-      lines.push(`gate kind=tool-confirmation id=${g.id} turn=${g.turnId} tool=${g.toolName}${g.confirmationTitle !== undefined ? ` title=${JSON.stringify(plainText(g.confirmationTitle))}` : ""}`);
-      if (g.invocationMessage !== undefined) lines.push(`  invocation: ${plainText(g.invocationMessage)}`);
-      if (typeof g.toolInput === "string") lines.push(`  input: ${g.toolInput}`);
+      lines.push(`gate kind=tool-confirmation id=${escapeGateText(g.id)} turn=${escapeGateText(g.turnId)} tool=${escapeGateText(g.toolName)}${g.confirmationTitle !== undefined ? ` title=${JSON.stringify(plainText(g.confirmationTitle))}` : ""}`);
+      if (g.invocationMessage !== undefined) lines.push(`  invocation: ${escapeGateText(plainText(g.invocationMessage))}`);
+      if (typeof g.toolInput === "string") lines.push(`  input: ${escapeGateText(g.toolInput)}`);
       else if (g.toolInput !== undefined) lines.push(`  input: ${JSON.stringify(g.toolInput)}`);
-      for (const o of g.options ?? []) lines.push(`  option id=${o.id} kind=${o.kind} ${JSON.stringify(o.label)}`);
+      for (const o of g.options ?? []) lines.push(`  option id=${escapeGateText(o.id)} kind=${escapeGateText(o.kind)} ${JSON.stringify(o.label)}`);
     }
   }
   return lines;
@@ -235,13 +262,14 @@ export function parseAnswerPayload(text: string, file: string): AnswerPayload {
  *  host is picked). Direct mode: the normalized `--url`. */
 export function tunnelHostScope(typedId: string): string { return `tunnel:${typedId}`; }
 
-/** Ticket = sha256 of `<hostScope>\n<sessionUri>\n<gateId>\n<answer file
- *  UTF-8 string>` (hashed as UTF-8, like every other ticket). */
+/** Ticket preimage: `<hostScope>\n<sessionUri>\n<gateId>\n<answer file
+ *  UTF-8 string>`. The ticket itself is a keyed ticket (src/tickets.ts)
+ *  over this preimage in the "answer" domain. */
 export function answerTicketPreimage(hostScope: string, sessionUri: string, gateId: string, payloadText: string): string {
   return `${hostScope}\n${sessionUri}\n${gateId}\n${payloadText}`;
 }
-export function answerTicketSha(hostScope: string, sessionUri: string, gateId: string, payloadText: string): string {
-  return sha256Hex(answerTicketPreimage(hostScope, sessionUri, gateId, payloadText));
+export function mintAnswerTicket(dir: string, hostScope: string, sessionUri: string, gateId: string, payloadText: string): string {
+  return mintTicket(dir, "answer", answerTicketPreimage(hostScope, sessionUri, gateId, payloadText));
 }
 
 /** Tunnel mode targets by id only: after picking the host, abort unless

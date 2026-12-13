@@ -17,7 +17,6 @@ import type { IncomingMessage } from "node:http";
 import { AhpClient } from "@microsoft/agent-host-protocol/client";
 import { main } from "../src/cli.js";
 import { sha256Hex } from "../src/prompt.js";
-import { archiveTicketSha } from "../src/archive.js";
 import { parseDirectUrl, plainWsAllowed, resolveDirectToken, TOKEN_ENV } from "../src/direct.js";
 import { openDirectTransport } from "../src/direct-transport.js";
 import { CapabilityDeniedError } from "../src/capability.js";
@@ -396,7 +395,7 @@ test("cli: kill-switch applies in direct mode — disconnected, zero sockets", a
 const TEXT = "Exact approved text.\n";
 function clearGates(): void { rmSync(join(HOME, ".write-sessions"), { force: true }); rmSync(join(HOME, ".write-enabled"), { force: true }); }
 
-test("cli: gate discipline is unchanged in direct mode (allowlist, flag, ticket) — refusals open no socket", async () => {
+test("cli: gate discipline is unchanged in direct mode (allowlist, flag, ticket)", async () => {
   clearGates();
   const f = tmpFiles({ "text.md": TEXT });
   let r = await run(["prompt", ...D(), "--session", S1, "--text-file", f["text.md"], "--dry-run", "--json"]);
@@ -405,33 +404,44 @@ test("cli: gate discipline is unchanged in direct mode (allowlist, flag, ticket)
   r = await run(["prompt", ...D(), "--session", S1, "--text-file", f["text.md"], "--confirm-sha256", sha256Hex(TEXT), "--json"]);
   assert.equal(jsonOf(r).error, "gate-disabled"); assert.equal(r.conns.length, 0);
   clearGates();
+  // Send's ticket is verified against the planned send: the refusal
+  // follows the read-only canary, so a connection exists — but nothing is
+  // dispatched and the gate files are restored exactly as found.
+  const sentBefore = dispatched.length;
   r = await run(["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", "0".repeat(64), "--json"]);
-  assert.equal(jsonOf(r).error, "sha-mismatch"); assert.equal(r.conns.length, 0);
+  assert.equal(jsonOf(r).error, "sha-mismatch");
+  assert.equal(dispatched.length, sentBefore);
   assert.equal(existsSync(join(HOME, ".write-enabled")), false);
+  assert.equal(existsSync(join(HOME, ".write-sessions")), false);
   noLeak(r);
 });
 
 test("cli: direct send --dry-run and archive --dry-run: same JSON shapes, URL label", async () => {
   clearGates();
   const f = tmpFiles({ "text.md": TEXT });
-  let r = await run(["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(TEXT), "--dry-run", "--json"]);
+  let r = await run(["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--dry-run", "--json"]);
   assert.equal(r.exitCode, undefined, r.err);
   let v = jsonOf(r);
   assert.equal(v.host, LABEL()); assert.equal(v.tunnelId, LABEL()); assert.equal(v.dryRun, true); assert.equal(v.textSha256, sha256Hex(TEXT));
+  assert.match(v.ticket as string, /^v1\.\d+\.[0-9a-f]{16}\.[0-9a-f]{64}$/, "dry-run mints the keyed send ticket");
   assert.equal(existsSync(join(HOME, ".write-enabled")), false);
   noLeak(r);
   writeFileSync(join(HOME, ".write-sessions"), `${S1}\n`);
   r = await run(["archive", ...D(), "--session", S1, "--dry-run", "--json"]);
   v = jsonOf(r);
-  assert.deepEqual(v, { dryRun: true, host: LABEL(), tunnelId: LABEL(), session: S1, title: TITLE, direction: "archive", ticketSha256: archiveTicketSha(S1, true), envelope: { channel: S1, action: { type: "session/isArchivedChanged", isArchived: true } } });
+  const { ticketSha256: archiveTicket, ...archiveRest } = v;
+  assert.match(archiveTicket as string, /^v1\./);
+  assert.deepEqual(archiveRest, { dryRun: true, host: LABEL(), tunnelId: LABEL(), session: S1, title: TITLE, direction: "archive", envelope: { channel: S1, action: { type: "session/isArchivedChanged", isArchived: true } } });
   clearGates();
 });
 
 test("cli: direct send live — gates open for the call, dispatched + verified, gates off after", async () => {
   clearGates();
   const f = tmpFiles({ "text.md": TEXT });
+  const mint = await run(["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--dry-run", "--json"]);
+  assert.equal(mint.exitCode, undefined, mint.err);
   const before = dispatched.length;
-  const r = await run(["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(TEXT), "--json"]);
+  const r = await run(["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", jsonOf(mint).ticket as string, "--json"]);
   assert.equal(r.exitCode, undefined, r.err);
   const v = jsonOf(r) as { host: string; gatesOff: boolean; dispatched: { sent: boolean; verified: boolean } };
   assert.equal(v.host, LABEL()); assert.equal(v.gatesOff, true);

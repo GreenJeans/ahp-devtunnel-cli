@@ -10,11 +10,22 @@
  *    (10/8, 172.16/12, 192.168/16, fc00::/7) or 100.64.0.0/10 IP literals;
  *  - no userinfo, query, or fragment;
  *  - the port comes from the URL (scheme default when omitted).
- *  The host is labelled by its normalized URL (scheme + host + port). */
+ *  The host is labelled by its normalized URL (scheme + host + port).
+ *
+ *  Token-file binding: a token file may carry an expected-host
+ *  binding in a sidecar (`<token-file>.binding`, written only by the
+ *  `bind-token` command — never silently on first use). When it does, a
+ *  direct connection whose target origin differs refuses unless the
+ *  caller passes --allow-host-mismatch. With no binding, the token may
+ *  be sent only to a loopback IP literal; a non-loopback target refuses
+ *  and names the binding step. Env-sourced tokens have no file to bind
+ *  and are out of this mechanism's scope. */
 import { BlockList, isIP } from "node:net";
+import { closeSync, constants, fchmodSync, openSync, writeSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { Secret } from "./github-device-auth.js";
 import { CliError } from "./json-output.js";
+import { STATE_FILE_MODE } from "./state-dir.js";
 
 export const TOKEN_ENV = "AHP_DEVTUNNEL_TOKEN";
 
@@ -117,4 +128,62 @@ export async function resolveDirectToken(tokenFile: string | undefined, env: Nod
   if (!t) throw new CliError("usage", `${where}: token is empty`);
   if (!TOKEN_RE.test(t)) throw new CliError("usage", `${where}: token contains whitespace or control characters`);
   return { token: new Secret(t), source };
+}
+
+/** The binding sidecar for a token file: `<token-file>.binding`, holding
+ *  one normalized origin label (`scheme://host:port`), mode 0600. */
+export function tokenBindingPath(tokenFile: string): string {
+  return `${tokenFile}.binding`;
+}
+
+/** Read a token file's binding: the bound origin label, or undefined when
+ *  no sidecar exists. A sidecar that exists but does not parse as a
+ *  direct URL is a usage error — a corrupt binding fails closed, never
+ *  silently degrades to "unbound". */
+export async function readTokenBinding(tokenFile: string): Promise<string | undefined> {
+  const path = tokenBindingPath(tokenFile);
+  let raw: string;
+  try { raw = await readFile(path, "utf8"); }
+  catch (e) {
+    const errno = (e as { code?: unknown } | null)?.code;
+    if (errno === "ENOENT") return undefined;
+    if (errno === "EISDIR" || errno === "ENOTDIR") throw new CliError("usage", `${path}: ${(e as Error).message}`);
+    throw e;
+  }
+  const text = raw.trim();
+  if (!text) throw new CliError("usage", `${path}: binding file is empty — re-bind with \`bind-token\` or remove the file`);
+  try { return parseDirectUrl(text).label; }
+  catch { throw new CliError("usage", `${path}: does not hold a valid host origin — re-bind with \`bind-token\` or remove the file`); }
+}
+
+/** Write (or replace) a token file's binding with `target`'s origin.
+ *  0600, no symlink following — the same posture as the action log. */
+export function writeTokenBinding(tokenFile: string, target: DirectTarget): void {
+  const path = tokenBindingPath(tokenFile);
+  const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0), STATE_FILE_MODE);
+  try {
+    try { fchmodSync(fd, STATE_FILE_MODE); } catch { /* best effort */ }
+    const buf = Buffer.from(`${target.label}\n`, "utf8");
+    if (writeSync(fd, buf) !== buf.length) throw new CliError("host-error", `${path}: short write`);
+  } finally { closeSync(fd); }
+}
+
+export type TokenBindingStatus = "bound-match" | "unbound-loopback" | "override-mismatch" | "override-unbound";
+export interface TokenBindingResult { status: TokenBindingStatus; bound?: string; override: boolean }
+
+/** The binding check, run before any socket: may this token file's token be
+ *  sent to `target`? Bound + match → yes. Bound + mismatch → only with
+ *  the override. Unbound → loopback IP literals only, else only with
+ *  the override. Every refusal is a usage error naming the remedy; an
+ *  override result is the caller's cue to record it in the audit log. */
+export async function assertTokenBinding(tokenFile: string, target: DirectTarget, allowMismatch: boolean): Promise<TokenBindingResult> {
+  const bound = await readTokenBinding(tokenFile);
+  if (bound !== undefined) {
+    if (bound === target.label) return { status: "bound-match", bound, override: false };
+    if (allowMismatch) return { status: "override-mismatch", bound, override: true };
+    throw new CliError("usage", `--token-file ${tokenFile} is bound to ${bound} but --url targets ${target.label} — refusing to send this token to a host it was not bound to. Re-bind it (ahp-devtunnel-cli bind-token --url ${target.label} --token-file ${tokenFile} --allow-host-mismatch) or pass --allow-host-mismatch to override for this run (overrides are recorded in the action log)`);
+  }
+  if (isLoopbackLiteral(new URL(target.url).hostname)) return { status: "unbound-loopback", override: false };
+  if (allowMismatch) return { status: "override-unbound", override: true };
+  throw new CliError("usage", `--token-file ${tokenFile} has no host binding (${tokenBindingPath(tokenFile)} is absent) and --url targets non-loopback ${target.label} — refusing to send this token to an unbound host. Bind it first: ahp-devtunnel-cli bind-token --url ${target.label} --token-file ${tokenFile} (or pass --allow-host-mismatch to override for this run; overrides are recorded in the action log)`);
 }
