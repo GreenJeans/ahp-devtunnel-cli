@@ -175,15 +175,22 @@ export interface TokenBindingResult { status: TokenBindingStatus; bound?: string
  *  sent to `target`? Bound + match → yes. Bound + mismatch → only with
  *  the override. Unbound → loopback IP literals only, else only with
  *  the override. Every refusal is a usage error naming the remedy; an
- *  override result is the caller's cue to record it in the audit log. */
-export async function assertTokenBinding(tokenFile: string, target: DirectTarget, allowMismatch: boolean): Promise<TokenBindingResult> {
+ *  override result is the caller's cue to record it in the audit log.
+ *  Refusals name exactly what the token is bound to and exactly what
+ *  was asked for: the default wording is the `--url` path's; a caller
+ *  checking a different kind of target (health's rigs, which no --url
+ *  named) passes `rig` so the message does not cite a flag the
+ *  invocation never had. */
+export async function assertTokenBinding(tokenFile: string, target: DirectTarget, allowMismatch: boolean, opts: { rig?: boolean } = {}): Promise<TokenBindingResult> {
   const bound = await readTokenBinding(tokenFile);
+  const asked = opts.rig ? `the rig is ${target.label}` : `--url targets ${target.label}`;
+  const askedNonLoopback = opts.rig ? `the rig ${target.label} is not a loopback IP literal` : `--url targets non-loopback ${target.label}`;
   if (bound !== undefined) {
     if (bound === target.label) return { status: "bound-match", bound, override: false };
     if (allowMismatch) return { status: "override-mismatch", bound, override: true };
-    throw new CliError("usage", `--token-file ${tokenFile} is bound to ${bound} but --url targets ${target.label} — refusing to send this token to a host it was not bound to. Re-bind it (ahp-devtunnel-cli bind-token --url ${target.label} --token-file ${tokenFile} --allow-host-mismatch) or pass --allow-host-mismatch to override for this run (overrides are recorded in the action log)`);
+    throw new CliError("usage", `--token-file ${tokenFile} is bound to ${bound} but ${asked} — refusing to send this token to a host it was not bound to. Re-bind it (ahp-devtunnel-cli bind-token --url ${target.label} --token-file ${tokenFile} --allow-host-mismatch) or pass --allow-host-mismatch to override for this run (overrides are recorded in the action log)`);
   }
   if (isLoopbackLiteral(new URL(target.url).hostname)) return { status: "unbound-loopback", override: false };
   if (allowMismatch) return { status: "override-unbound", override: true };
-  throw new CliError("usage", `--token-file ${tokenFile} has no host binding (${tokenBindingPath(tokenFile)} is absent) and --url targets non-loopback ${target.label} — refusing to send this token to an unbound host. Bind it first: ahp-devtunnel-cli bind-token --url ${target.label} --token-file ${tokenFile} (or pass --allow-host-mismatch to override for this run; overrides are recorded in the action log)`);
+  throw new CliError("usage", `--token-file ${tokenFile} has no host binding (${tokenBindingPath(tokenFile)} is absent) and ${askedNonLoopback} — refusing to send this token to an unbound host. Bind it first: ahp-devtunnel-cli bind-token --url ${target.label} --token-file ${tokenFile} (or pass --allow-host-mismatch to override for this run; overrides are recorded in the action log)`);
 }

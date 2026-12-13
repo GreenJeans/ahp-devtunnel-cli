@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-### Hardening batch (B22)
+### Hardening batch
 
 - **Write-gate flag creation is exclusive, and cleanup is ownership-checked.**
   `withWriteFlag` / `withWriteGateFiles` used to check `existsSync` and then
@@ -25,18 +25,22 @@
   terminal or forge gate lines. All raw interpolations in the human render
   now pass through an escaper that turns control characters into visible
   escapes (`\e`, `\n`, `\xHH`, …). JSON output was already escape-safe.
-- **`health`'s rig token is host-binding-checked per rig.** B20 bound
-  `--token-file` tokens to a host origin, but `health` resolved its rig
-  token on a separate path and sent it to every rig. A token file is now
-  checked against each rig before that rig is probed (bound elsewhere, or
-  unbound and non-loopback → a per-rig error, no socket opened).
+- **`health`'s rig token is host-binding-checked per rig.** The
+  direct-mode binding below bound `--token-file` tokens to a host
+  origin on the `--url` path, but `health` resolved its rig token on
+  a separate path and sent it to every rig. A token file is now
+  checked against each rig before that rig is probed (bound elsewhere,
+  or unbound and non-loopback → a per-rig error, no socket opened;
+  a corrupt binding sidecar refuses the whole run). This is the one
+  account of rig-token coverage: the binding applies to `health`
+  exactly as it does to `--url` runs.
   `--allow-host-mismatch` overrides per run and is recorded in the action
   log, as on the `--url` path; it requires `--token-file`.
 - The audit log's fail-closed-under-policy behaviour (a failed intent
   write refuses the mutation before dispatch) was verified against the
   existing end-to-end coverage; no change was needed.
 
-### Tickets are keyed, fully bound, single-use, and expiring (B21)
+### Tickets are keyed, fully bound, single-use, and expiring
 
 **Breaking change (every ticketed mutation: `send`, `prompt`, `answer`,
 `archive`, `spawn`, `spawn-send`, and the host-bound `--confirm-sha256`)**
@@ -60,10 +64,12 @@
   and before any dispatch; a refusal dispatches nothing and restores the
   gate files.
 - **Tickets are single-use and expire after 15 minutes.** A verified
-  live ticket is consumed (its digest is recorded in
-  `.consumed-tickets.json`, mode 0600) and can never verify again;
-  replay refuses with `sha-mismatch`. Dry-runs verify a supplied ticket
-  without consuming it.
+  live ticket is consumed (its digest is recorded as a per-digest file
+  under `consumed/` in the state dir, created exclusively so two
+  concurrent processes cannot both consume it) and can never verify
+  again; replay refuses with `sha-mismatch`. Dry-runs verify a supplied
+  ticket without consuming it — and verification never creates the
+  ticket secret as a side effect.
 - **Rotation**: delete `.ticket-secret` — the next mint generates a
   fresh secret and every outstanding ticket (at most 15 minutes old)
   stops verifying. A malformed secret file fails closed with the remedy
@@ -73,7 +79,7 @@
   file-integrity check, not a ticket; the send envelope binds the
   resulting hash).
 
-### Direct mode: token files are bound to a host origin (B20)
+### Direct mode: token files are bound to a host origin
 
 **Breaking change (direct mode, `--token-file` only)**
 
@@ -95,9 +101,9 @@
   overrides either refusal for one run. Every override use is recorded
   in the action log (`params.allowHostMismatch`), and a mutating run's
   own log lines also carry `params.tokenBinding`.
-- Env tokens (`AHP_DEVTUNNEL_TOKEN`) have no file and are unchanged,
-  as is `health`'s rig token (operator-configured rig list, resolved
-  separately).
+- Env tokens (`AHP_DEVTUNNEL_TOKEN`) have no file and are unchanged.
+  `health`'s rig token resolves on a separate path; it is covered by
+  the same binding, checked per rig — see the hardening batch above.
 
 ### `health`: scoped, authenticated, with a state-directory roll-up
 
@@ -118,7 +124,10 @@
     socket is opened — only loopback literals are probed unauthenticated.
 - **One token goes to every rig.** When `--token-file` or
   `AHP_DEVTUNNEL_TOKEN` is set, that one token is sent as
-  `Authorization: Bearer` to **every** rig probed. With no target policy
+  `Authorization: Bearer` to **every** rig probed — subject to the
+  host binding: a token file is checked against each rig first (see
+  the hardening batch above), so a rig the token is not bound to gets
+  an error, not the token. With no target policy
   in force that is every `AHP_HEALTH_RIGS` host — list only hosts that
   should receive it. A configured token that is empty, malformed, or
   unreadable is now a `usage` error before any connection (never a quiet

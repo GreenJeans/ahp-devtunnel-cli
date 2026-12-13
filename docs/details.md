@@ -64,7 +64,7 @@ Three tiers, enforced in the transport `send` path:
 ## State directory
 
 All on-disk state (`.tokens.json`, `.write-enabled`, `.write-sessions`,
-`.disconnected`, `.ticket-secret`, `.consumed-tickets.json`, the envelope
+`.disconnected`, `.ticket-secret`, the `consumed/` ticket records, the envelope
 files `.target-policy.json`, `.read-only` and `.action-log.jsonl`, and
 `enrich`'s default `captures/`) lives in one
 per-user directory, so it survives `npm install -g` upgrades and
@@ -513,7 +513,9 @@ per-install secret (`.ticket-secret` in the state directory, mode 0600,
 generated on first mint; delete it to rotate — every outstanding ticket
 then stops verifying). A ticket **expires 15 minutes** after it is
 minted and is **single-use**: a verified live ticket is consumed
-(recorded in `.consumed-tickets.json`) and can never verify again;
+(recorded as a per-digest file under `consumed/` in the state directory,
+created exclusively so exactly one concurrent run can claim it) and can
+never verify again;
 verification alone never consumes one, so a dry-run can check a ticket
 without burning it. A bare 64-hex value — the pre-keyed ticket form —
 is refused as an unkeyed legacy ticket; there is no legacy fallback.

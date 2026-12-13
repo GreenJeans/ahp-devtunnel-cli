@@ -864,8 +864,12 @@ async function cmdSpawn(rest: string[], out: Output): Promise<void> {
   if (ticketSha !== undefined) verifyTicket(connectorDir, ticketSha, "spawn", specText, { what: "spawn ticket" });
   const spec = parseSpawnSpec(specText, specFile);
   if (attempt) attempt.ticket = ticketSha ?? null;
-  const bound = hostBoundTicket(out, rest, host, { command: "spawn", spec }, dryRun);
+  // The host-bound confirm is verified here (pre-socket) but consumed
+  // only after the primary ticket is consumed — a confirm burned for a
+  // primary that then refuses (e.g. a replay) would strand the pair.
+  const bound = hostBoundTicket(out, rest, host, { command: "spawn", spec }, dryRun, { consume: false });
   if (!dryRun && ticketSha !== undefined) consumeTicket(connectorDir, ticketSha);
+  if (!dryRun && bound.confirmSha256) consumeTicket(connectorDir, bound.confirmSha256);
   const minted = dryRun ? mintTicket(connectorDir, "spawn", specText) : undefined;
   if (minted) out.line(`ticket: ${minted}`);
   const sessionUri = `ahp-session:/${randomUUID()}`;
@@ -915,8 +919,10 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
   if (ticketSha !== undefined) verifyTicket(connectorDir, ticketSha, "spawn-send", ticketPreimage, { what: "spawn-send ticket" });
   const spec = parseSpawnSpec(specText, specFile);
   if (attempt) attempt.ticket = ticketSha ?? null;
-  const bound = hostBoundTicket(out, rest, host, { command: "spawn-send", spec, text }, dryRun);
+  // Confirm verified pre-socket, consumed after the primary (as spawn).
+  const bound = hostBoundTicket(out, rest, host, { command: "spawn-send", spec, text }, dryRun, { consume: false });
   if (!dryRun && ticketSha !== undefined) consumeTicket(connectorDir, ticketSha);
+  if (!dryRun && bound.confirmSha256) consumeTicket(connectorDir, bound.confirmSha256);
   const minted = dryRun ? mintTicket(connectorDir, "spawn-send", ticketPreimage) : undefined;
   if (minted) out.line(`ticket: ${minted}`);
   const sessionUri = `ahp-session:/${randomUUID()}`;
@@ -1432,7 +1438,9 @@ const RIG_TIMEOUT_MS = 5000;
  *     local read; src/health.ts);
  *  2. pre-IO refusals: kill switch, then a malformed target policy, then a
  *     rig list that conflicts with the policy, then a configured token that
- *     is empty/malformed/unreadable — each carries the roll-up;
+ *     is empty/malformed/unreadable, then a corrupt token-binding sidecar
+ *     (a whole-run usage error — the binding state is the token file's,
+ *     not any one rig's) — each carries the roll-up;
  *  3. the tunnel sweep, only when tunnels are in scope (not --rigs-only,
  *     and the policy, if any, lists a tunnel): one sign-in read, ONE tunnel
  *     list call, then only the policy's tunnels (or every listed tunnel
@@ -1460,6 +1468,13 @@ async function cmdHealth(rest: string[], out: Output): Promise<void> {
       throw new CliError("usage", `--allow-host-mismatch applies only with --token-file (it overrides a rig token file's host binding; an env ${TOKEN_ENV} token has no file to bind)`);
     }
     const token = tokenFile !== undefined || process.env[TOKEN_ENV] !== undefined ? await healthToken(tokenFile) : undefined;
+    // A corrupt binding sidecar is a whole-run usage error, not a
+    // per-rig one: the token file's own state is broken, identically
+    // for every rig. Read it once here, before any probe — a mismatch
+    // (bound elsewhere) stays a per-rig error in the loop below, but a
+    // sidecar that cannot be parsed fails the run closed, as it does
+    // on the --url path.
+    if (token && tokenFile !== undefined) await readTokenBinding(tokenFile);
     const hosts: Record<string, unknown>[] = tunnelScope ? await healthTunnels(policy, out) : [];
     if (!tunnelScope) out.line(`(tunnel sweep skipped: ${rigsOnly ? "--rigs-only" : "the target policy lists no tunnel"} — no sign-in read, no Dev Tunnels call)`);
     const authMode = token ? "bearer" : "none";
@@ -1480,7 +1495,7 @@ async function cmdHealth(rest: string[], out: Output): Promise<void> {
       // token has no file to bind and skips the check, as in resolveHost.
       if (token && tokenFile !== undefined) {
         try {
-          const check = await assertTokenBinding(tokenFile, r.target, allowMismatch);
+          const check = await assertTokenBinding(tokenFile, r.target, allowMismatch, { rig: true });
           if (check.override) logHostMismatchOverride("health", r.target, check, rest);
         } catch (e) {
           const error = e instanceof Error ? e.message : String(e);

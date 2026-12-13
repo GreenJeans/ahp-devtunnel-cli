@@ -6,15 +6,17 @@
  *  once; replay, tampering, wrong host (different install secret) and
  *  wrong session all refuse with nothing dispatched. */
 import { test, mock, before, after } from "node:test"; import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os"; import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { IncomingMessage } from "node:http";
 import { main } from "../src/cli.js";
 import { sha256Hex } from "../src/prompt.js";
 import { buildSendTicketEnvelope, sendTicketPreimage } from "../src/envelope.js";
 import {
-  CONSUMED_TICKETS_FILE, TICKET_SECRET_FILE, TICKET_TTL_MS,
+  CONSUMED_DIR, CONSUMED_TICKETS_FILE, TICKET_SECRET_FILE, TICKET_TTL_MS,
   consumeTicket, mintTicket, verifyAndConsumeTicket, verifyTicket,
 } from "../src/tickets.js";
 import { CliError } from "../src/json-output.js";
@@ -80,10 +82,16 @@ test("single-use: verify+consume succeeds once; the same ticket never verifies a
   const u = mintTicket(dir, "send", "payload");
   verifyTicket(dir, u, "send", "payload");
   assert.doesNotThrow(() => verifyAndConsumeTicket(dir, u, "send", "payload"));
-  // The store records digests only — never the ticket, never the secret.
-  const raw = readFileSync(join(dir, CONSUMED_TICKETS_FILE), "utf8");
-  assert.ok(!raw.includes(t) && !raw.includes(u));
-  assert.equal(statSync(join(dir, CONSUMED_TICKETS_FILE)).mode & 0o777, 0o600);
+  // The store is per-digest files under consumed/: the file NAME is
+  // the ticket's sha256, the content only a timestamp — never the
+  // ticket, never the secret.
+  const cdir = join(dir, CONSUMED_DIR);
+  assert.deepEqual(readdirSync(cdir).sort(), [sha256Hex(t), sha256Hex(u)].sort());
+  for (const d of [sha256Hex(t), sha256Hex(u)]) {
+    assert.match(readFileSync(join(cdir, d), "utf8").trim(), /^\d+$/);
+    assert.equal(statSync(join(cdir, d)).mode & 0o777, 0o600);
+  }
+  assert.equal(existsSync(join(dir, CONSUMED_TICKETS_FILE)), false, "the legacy single-file store is not written");
 });
 
 test("secret: generated on first use at 0600, stable across mints; malformed fails closed; deletion rotates", () => {
@@ -114,6 +122,87 @@ test("consumed store: a corrupt store fails closed (usage) instead of re-arming 
   const t = mintTicket(dir, "send", "payload");
   writeFileSync(join(dir, CONSUMED_TICKETS_FILE), "{not json");
   assert.throws(() => consumeTicket(dir, t), isCliError("usage", /malformed .* delete the file to reset/));
+});
+
+test("consumed store: a digest recorded in the legacy single-file store still counts as consumed", () => {
+  const dir = tmpDir();
+  const t = mintTicket(dir, "send", "payload");
+  // As an older version would have written it: {digest: consumedAtMs}.
+  writeFileSync(join(dir, CONSUMED_TICKETS_FILE), `${JSON.stringify({ [sha256Hex(t)]: Date.now() }, null, 2)}\n`, { mode: 0o600 });
+  assert.throws(() => consumeTicket(dir, t), isCliError("sha-mismatch", /already used/));
+});
+
+test("consumed store: `consumed` existing as a regular file fails closed (usage)", () => {
+  const dir = tmpDir();
+  const t = mintTicket(dir, "send", "payload");
+  writeFileSync(join(dir, CONSUMED_DIR), "not a directory");
+  assert.throws(() => consumeTicket(dir, t), isCliError("usage", /not a directory .* delete it to reset/));
+});
+
+test("consumed store: records older than the TTL are pruned by mtime on the next consume", () => {
+  const dir = tmpDir();
+  const a = mintTicket(dir, "send", "payload-a");
+  const b = mintTicket(dir, "send", "payload-b");
+  consumeTicket(dir, a);
+  const aPath = join(dir, CONSUMED_DIR, sha256Hex(a));
+  assert.ok(existsSync(aPath));
+  const old = new Date(Date.now() - TICKET_TTL_MS - 60_000);
+  utimesSync(aPath, old, old);
+  consumeTicket(dir, b);
+  assert.equal(existsSync(aPath), false, "the expired record is pruned");
+  assert.ok(existsSync(join(dir, CONSUMED_DIR, sha256Hex(b))), "the fresh record stays");
+});
+
+test("consumed store: two processes racing to consume one ticket — exactly one wins", async () => {
+  const dir = tmpDir();
+  const t = mintTicket(dir, "send", "payload");
+  // The child script lives under the repo root (not the OS temp dir):
+  // its import chain reaches the AHP package, and module resolution
+  // walks up from the script's own location.
+  const scriptDir = mkdtempSync(join(fileURLToPath(new URL("../", import.meta.url)), "race-script-"));
+  const script = join(scriptDir, "consume.ts");
+  const ticketsUrl = new URL("../src/tickets.ts", import.meta.url).href;
+  writeFileSync(script, [
+    `import { consumeTicket } from ${JSON.stringify(ticketsUrl)};`,
+    'import { existsSync, writeFileSync } from "node:fs";',
+    'import { join } from "node:path";',
+    "const [dir, ticket] = process.argv.slice(2) as [string, string];",
+    "void (async () => {",
+    // Barrier: announce readiness, then wait for the parent's go signal so
+    // both children attempt the claim together regardless of boot-time skew.
+    '  writeFileSync(join(dir, "ready-" + process.pid), "");',
+    '  const go = join(dir, "go");',
+    '  const deadline = Date.now() + 30000;',
+    '  while (!existsSync(go)) { if (Date.now() > deadline) { console.log("NO-GO"); return; } await new Promise((r) => setTimeout(r, 25)); }',
+    '  try { consumeTicket(dir, ticket); console.log("CONSUMED"); }',
+    '  catch (e) { console.log("REFUSED " + (e as { code?: string }).code); }',
+    "})();",
+  ].join("\n"));
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const runChild = () => new Promise<string>((resolve, reject) => {
+    execFile(process.execPath, ["--import", "tsx", script, dir, t], { cwd: root }, (e, stdout) => (e ? reject(e) : resolve(stdout.trim())));
+  });
+  const pending = [runChild(), runChild()];
+  const readyDeadline = Date.now() + 30000;
+  while (readdirSync(dir).filter((f) => f.startsWith("ready-")).length < 2) {
+    assert.ok(Date.now() < readyDeadline, "both children announced readiness");
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  writeFileSync(join(dir, "go"), "");
+  const results = await Promise.all(pending);
+  assert.deepEqual(results.sort(), ["CONSUMED", "REFUSED sha-mismatch"], "exactly one process consumes the ticket");
+  assert.deepEqual(readdirSync(join(dir, CONSUMED_DIR)), [sha256Hex(t)], "one digest record on disk");
+  rmSync(scriptDir, { recursive: true, force: true });
+});
+
+test("verify is read-only: no secret on disk → mismatch refusal, and no secret file is created", () => {
+  const minted = tmpDir(); const fresh = tmpDir();
+  const t = mintTicket(minted, "send", "payload");
+  assert.throws(() => verifyTicket(fresh, t, "send", "payload"), isCliError("sha-mismatch", /ticket mismatch \(no ticket secret/));
+  assert.equal(existsSync(join(fresh, TICKET_SECRET_FILE)), false, "verification must not mint a secret as a side effect");
+  // Minting in that same dir does create it (the contrast case).
+  mintTicket(fresh, "send", "payload");
+  assert.ok(existsSync(join(fresh, TICKET_SECRET_FILE)));
 });
 
 // ---- unit: the send envelope binds every covered field ----

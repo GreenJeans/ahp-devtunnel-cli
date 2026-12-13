@@ -25,7 +25,8 @@ import { closeSync, constants, fchmodSync, openSync, writeSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { STATE_FILE_MODE } from "./state-dir.js";
-import { EnvelopeRefusal, isReadOnly, readOnlyRefusal } from "./envelope.js";
+import { EnvelopeRefusal, isReadOnly, latchedDir, readOnlyRefusal } from "./envelope.js";
+import type { StateDirEnv } from "./state-dir.js";
 
 export const ACTION_LOG_FILE = ".action-log.jsonl";
 
@@ -79,7 +80,7 @@ export class ActionAttempt {
   params: Record<string, ParamValue> = {};
   stage: Stage = "pre";
   private finished = false;
-  constructor(readonly command: string, private readonly dir: () => string, private readonly warn: (s: string) => void = (s) => console.error(s), private readonly policyActive: () => boolean = () => false) {}
+  constructor(readonly command: string, private readonly dir: () => string, private readonly warn: (s: string) => void = (s) => console.error(s), private readonly policyActive: () => boolean = () => false, private readonly latchEnv?: StateDirEnv) {}
 
   private entry(phase: "intent" | "outcome", result: ActionResult | null, certainty: ActionCertainty): ActionLogEntry {
     return { ts: new Date().toISOString(), command: this.command, host: this.host, session: this.session, ticket: this.ticket, params: { ...this.params }, result, certainty, phase, attempt: this.id };
@@ -98,9 +99,16 @@ export class ActionAttempt {
    *  point in that window would otherwise be seen only by the gate
    *  files' earlier backstop. intent()/dispatchAgain() are the last
    *  moments before a write frame leaves the process — the closest
-   *  point to "use" the code has — so the latch is re-read here,
-   *  against the attempt's own state dir. */
+   *  point to "use" the code has — so the latch is re-read here. The
+   *  re-check is resolution-aware (latchedDir, the same scoping the
+   *  front door uses): an unpinned run's legacy package-root latch
+   *  counts, not just the resolved dir's — checking only the attempt's
+   *  own dir missed a legacy latch dropped after the front-door check.
+   *  The attempt's own dir is checked too, as a backstop for any
+   *  caller whose dir resolution differs from the ambient one. */
   private assertLatchClear(): void {
+    const latched = latchedDir(this.latchEnv);
+    if (latched !== null) throw readOnlyRefusal(latched, this.command);
     let dir: string | undefined;
     try { dir = this.dir(); } catch { /* the write below surfaces dir failures */ }
     if (dir !== undefined && isReadOnly(dir)) throw readOnlyRefusal(dir, this.command);

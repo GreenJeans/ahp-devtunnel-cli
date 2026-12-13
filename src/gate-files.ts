@@ -24,7 +24,13 @@
  *    removed as stale and another send created its own, this call's
  *    cleanup leaves the new gate standing. `.write-sessions` needs no
  *    token: the exclusive flag is the mutex that serializes its
- *    snapshot/restore.
+ *    snapshot/restore. The snapshot is taken only after the flag is
+ *    held, and the restore runs only when ownership is still held at
+ *    cleanup — a call that lost its flag mid-run leaves the sessions
+ *    file to the later send that now owns the gate (restoring a stale
+ *    snapshot would clobber that send's allowlist state; this call's
+ *    own appended line then leaks, the same accepted hazard as a
+ *    SIGKILLed send's, cleared by hand with the stale flag).
  *  - Restores `.write-sessions` byte-for-byte (or deletes it if this call
  *    created it), so pre-existing allowlist entries survive untouched.
  *  - Refuses while the `.read-only` latch is present (envelope.ts), before
@@ -76,16 +82,19 @@ function createFlagExclusive(flagPath: string): string {
   return owner;
 }
 
-/** Remove the flag only if it still carries `owner`'s token. A flag
- *  whose content differs belongs to a later send (this call's flag was
- *  removed as stale and a new gate created) and is left standing; a
- *  flag that is already gone needs nothing. */
-function removeOwnedFlag(flagPath: string, owner: string): void {
+/** Remove the flag only if it still carries `owner`'s token. Returns
+ *  true when this call's flag was there to remove (ownership held
+ *  through cleanup). A flag whose content differs belongs to a later
+ *  send (this call's flag was removed as stale and a new gate created)
+ *  and is left standing; a flag that is already gone means ownership
+ *  was lost mid-run. Both return false. */
+function removeOwnedFlag(flagPath: string, owner: string): boolean {
   let content: string;
   try { content = readFileSync(flagPath, "utf8"); }
-  catch { return; } // already gone (or unreadable): nothing of ours to remove
-  if (content.trim() !== owner) return;
+  catch { return false; } // already gone (or unreadable): ownership not held
+  if (content.trim() !== owner) return false;
   rmSync(flagPath, { force: true });
+  return true;
 }
 
 export interface GateOptions {
@@ -139,23 +148,34 @@ export async function withWriteGateFiles<T>(
   assertNotReadOnly(dir);
   const flagPath = join(dir, WRITE_FLAG_FILE);
   const sessionsPath = join(dir, WRITE_SESSIONS_FILE);
-  // Snapshot as raw bytes so restore is byte-for-byte even for content
-  // that isn't valid UTF-8 (a utf8 string round-trip would replace it).
-  const priorSessions = existsSync(sessionsPath) ? readFileSync(sessionsPath) : null;
-  const alreadyListed = priorSessions
-    ?.toString("utf8")
-    .split(/\r?\n/)
-    .some((line) => line.trim() === sessionUri) ?? false;
   // The exclusive create is the entry gate (and the mutex for the
   // sessions snapshot/restore below): a concurrent send refuses here.
   const owner = createFlagExclusive(flagPath);
-  if (!alreadyListed) {
-    const prior = priorSessions ?? Buffer.alloc(0);
-    const sep = prior.length > 0 && prior[prior.length - 1] !== 0x0a ? "\n" : "";
-    writeStateFile(sessionsPath, Buffer.concat([prior, Buffer.from(sep + sessionUri + "\n", "utf8")]));
+  let priorSessions: Buffer | null;
+  try {
+    // Snapshot AFTER the flag is held — under the mutex, so the bytes
+    // are a state this call owns — as raw bytes so restore is
+    // byte-for-byte even for content that isn't valid UTF-8 (a utf8
+    // string round-trip would replace it).
+    priorSessions = existsSync(sessionsPath) ? readFileSync(sessionsPath) : null;
+    const alreadyListed = priorSessions
+      ?.toString("utf8")
+      .split(/\r?\n/)
+      .some((line) => line.trim() === sessionUri) ?? false;
+    if (!alreadyListed) {
+      const prior = priorSessions ?? Buffer.alloc(0);
+      const sep = prior.length > 0 && prior[prior.length - 1] !== 0x0a ? "\n" : "";
+      writeStateFile(sessionsPath, Buffer.concat([prior, Buffer.from(sep + sessionUri + "\n", "utf8")]));
+    }
+  } catch (e) {
+    removeOwnedFlag(flagPath, owner);
+    throw e;
   }
   return withSignalRestore(() => {
-    removeOwnedFlag(flagPath, owner);
+    // Restore the sessions file only when flag ownership was actually
+    // held at cleanup: if a later send took the gate over, the file is
+    // that send's state now and a stale snapshot would clobber it.
+    if (!removeOwnedFlag(flagPath, owner)) return;
     if (priorSessions === null) rmSync(sessionsPath, { force: true });
     else writeStateFile(sessionsPath, priorSessions);
   }, fn, opts);

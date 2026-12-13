@@ -586,3 +586,29 @@ test("rig token binding: --allow-host-mismatch without --token-file is a usage e
   preIoFailure(r, "usage", /--allow-host-mismatch applies only with --token-file/);
   assert.equal(r.conns.length, 0);
 });
+
+test("rig token binding: a corrupt binding sidecar is a whole-run usage error, not a per-rig error", async () => {
+  const dir = home();
+  const garbage = tmpFile("garbage-token", `${TOKEN}\n`);
+  writeFileSync(`${garbage}.binding`, "not a valid origin\n");
+  const r = await run(dir, ["health", "--rigs-only", "--json", "--token-file", garbage], { AHP_HEALTH_RIGS: RIG() });
+  preIoFailure(r, "usage", /does not hold a valid host origin/);
+  assert.equal(r.conns.length, 0, "no rig was probed");
+  const empty = tmpFile("empty-binding-token", `${TOKEN}\n`);
+  writeFileSync(`${empty}.binding`, "");
+  const r2 = await run(dir, ["health", "--rigs-only", "--json", "--token-file", empty], { AHP_HEALTH_RIGS: RIG() });
+  preIoFailure(r2, "usage", /binding file is empty/);
+  assert.equal(r2.conns.length, 0);
+});
+
+test("rig token binding: a mismatch names the rig as the target (no --url in a health run)", async () => {
+  const dir = home();
+  const foreign = tmpFile("foreign-token-3", `${TOKEN}\n`);
+  writeTokenBinding(foreign, parseDirectUrl("wss://other.example:9187"));
+  const r = await run(dir, ["health", "--rigs-only", "--json", "--token-file", foreign], { AHP_HEALTH_RIGS: RIG() });
+  assert.equal(r.exitCode, undefined, r.err);
+  const [rig] = rigsOf(r);
+  assert.equal(rig.ok, false);
+  assert.match(String(rig.error), /is bound to wss:\/\/other\.example:9187 but the rig is /);
+  assert.doesNotMatch(String(rig.error), /--url targets/);
+});

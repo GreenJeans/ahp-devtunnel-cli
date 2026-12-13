@@ -171,15 +171,19 @@ test("gate files: the flag carries an owner token (0600) while the gate is up", 
   assert.equal(existsSync(join(dir, ".write-enabled")), false, "own flag removed by cleanup");
 });
 
-test("gate files: cleanup leaves a later send's flag standing (ownership check)", async () => {
+test("gate files: cleanup leaves a later send's flag AND sessions file standing (ownership lost)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ahp-send-"));
   await withWriteGateFiles(dir, SESSION_URI, async () => {
     // This call's flag is removed as stale mid-send and another send
-    // creates its own gate: our cleanup must not remove the new flag.
+    // creates its own gate: our cleanup must not remove the new flag,
+    // and must not restore the sessions file either — once ownership
+    // is lost the file is the later send's state, and restoring this
+    // call's snapshot would clobber the session line that send added.
     writeFileSync(join(dir, ".write-enabled"), "another-owner\n");
+    writeFileSync(join(dir, ".write-sessions"), `${SESSION_URI}\n${OTHER_URI}\n`);
   });
   assert.equal(readFileSync(join(dir, ".write-enabled"), "utf8"), "another-owner\n");
-  assert.equal(existsSync(join(dir, ".write-sessions")), false, "sessions file still restored (it was created by this call)");
+  assert.equal(readFileSync(join(dir, ".write-sessions"), "utf8"), `${SESSION_URI}\n${OTHER_URI}\n`, "the later send's sessions state survives untouched");
 });
 
 test("gate files: two processes racing for the flag — exactly one wins (O_EXCL)", async () => {

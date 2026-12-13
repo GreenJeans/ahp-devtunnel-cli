@@ -16,7 +16,7 @@ import { main } from "../src/cli.js";
 import { sha256Hex } from "../src/prompt.js";
 import { mintArchiveTicket } from "../src/archive.js";
 import { mintAnswerTicket } from "../src/gates.js";
-import { mintTicket } from "../src/tickets.js";
+import { consumeTicket, mintTicket, verifyTicket } from "../src/tickets.js";
 import { TOKEN_ENV } from "../src/direct.js";
 import { assertExplicitTarget, buildSendTicketEnvelope, canonicalJson, hostBoundPreimage, latchedDir, loadTargetPolicy, MUTATING_COMMANDS, READ_ONLY_FILE, sendTicketPreimage, TARGET_POLICY_FILE, EnvelopeRefusal, type HostBound } from "../src/envelope.js";
 import { ACTION_LOG_FILE, ActionAttempt, type ActionLogEntry } from "../src/action-log.js";
@@ -711,4 +711,40 @@ test("latch: intent() re-checks the latch at dispatch time (check-to-use)", () =
   // A latch dropped after intent still stops the next dispatch point.
   writeFileSync(join(dir, READ_ONLY_FILE), "");
   assert.throws(() => a.dispatchAgain(), EnvelopeRefusal);
+});
+
+test("preflight: a spent primary ticket refuses spawn before the host-bound confirm is consumed", async () => {
+  const f = tmpFiles({ "spec.json": SPEC });
+  const dir = home();
+  const primary = mintTicket(dir, "spawn", SPEC);
+  const confirm = mintHostBound(dir, NURL(), { command: "spawn", spec: SPEC_OBJ });
+  consumeTicket(dir, primary); // the primary is already spent (a replay)
+  const r = await run(dir, ["spawn", ...D(), "--spec-file", f["spec.json"], "--ticket-sha256", primary, "--confirm-sha256", confirm, "--json"]);
+  refusedNoIo(r, "sha-mismatch", /already used/);
+  // The confirm was checked (verified) but NOT consumed: it still
+  // verifies, and consuming it now succeeds — the pair is not
+  // half-burned by a primary that refused.
+  assert.doesNotThrow(() => verifyTicket(dir, confirm, "host-bound", hostBoundPreimage(NURL(), { command: "spawn", spec: SPEC_OBJ })));
+  assert.doesNotThrow(() => consumeTicket(dir, confirm));
+});
+
+test("latch: intent()'s re-check is resolution-aware (the legacy latch counts when unpinned)", () => {
+  const legacy = mkdtempSync(join(ROOT_TMP, "latch-legacy-att-"));
+  const xdg = mkdtempSync(join(ROOT_TMP, "latch-xdg-att-"));
+  const resolved = join(xdg, "ahp-devtunnel-cli");
+  mkdirSync(resolved, { recursive: true });
+  writeFileSync(join(legacy, READ_ONLY_FILE), "");
+  // Unpinned: the attempt's own dir carries no latch, but the legacy
+  // package-root latch applies — the re-check must refuse, exactly as
+  // the front door would. (Before the fix, intent() consulted only the
+  // attempt's dir and dispatched past a legacy latch dropped late.)
+  const a = new ActionAttempt("send", () => resolved, () => {}, () => false, { env: { XDG_DATA_HOME: xdg }, legacyDir: legacy });
+  assert.throws(() => a.intent(), (e: unknown) => e instanceof EnvelopeRefusal && e.code === "gate-disabled");
+  assert.equal(a.stage, "pre", "a latch refusal leaves the attempt undispatched");
+  // Pinned: the legacy latch is invisible — a pinned dir is
+  // self-contained, at the re-check just as at the front door.
+  const pinned = mkdtempSync(join(ROOT_TMP, "latch-pinned-att-"));
+  const b = new ActionAttempt("send", () => pinned, () => {}, () => false, { env: { AHP_DEVTUNNEL_HOME: pinned }, legacyDir: legacy });
+  b.intent();
+  assert.equal(b.stage, "dispatched");
 });
