@@ -169,8 +169,8 @@ a host-side adapter tails to wake the local agent. The line is also echoed in th
 
 - **Mechanism.** The CLI's existing local notification path, with the same discipline as `.action-log.jsonl` and
   `attend-actions.jsonl`: mode 0600, O_APPEND, O_NOFOLLOW, and one `write` per line. It needs no host connection, no ticket and no
-  network, so it works with every tunnel down. The CLI's host write path (`send`) needs a human sha256 ticket per send, so it cannot
-  carry an automatic wake. What becomes visible on the host is decided on the host side.
+  network, so it works with every tunnel down. The CLI's host write path (`send`) needs a keyed ticket per send (an HMAC over the
+  full send envelope, single-use and expiring), so it cannot carry an automatic wake. What becomes visible on the host is decided on the host side.
 - **Only admitted arrivals ring.** A refused entry never reaches the private inbox, so it can never ring. Receipts are acknowledgements,
   not arrivals, and do not ring. A blocked poll (no gate record, or charter exited) rings nothing.
 - **Doorbell only.** A line carries exactly `type, v, lane_id, count, corr_ids, at`. It never carries a body, a header field or a body
@@ -184,7 +184,9 @@ The doorbell is a local wake signal from this CLI to its own host. It is not a t
 
 Every command that writes the outbound lane is a lane emission: `lane-open`, `lane-post`, `lane-propose`, `lane-leg`, `lane-sync`
 (receipts are written there) and the carry commands. They stop where a host mutation stops, at the `.read-only` latch and at the
-`.disconnected` kill switch, before any work is done.
+`.disconnected` kill switch, before any work is done. The latch check is the same resolution-aware check live host mutations pass:
+the resolved state directory's latch, plus the legacy package-root latch when the state directory is not pinned by
+`AHP_DEVTUNNEL_HOME`. A latch refusal is recorded in the action log like any other envelope refusal.
 
 ## Refusals
 

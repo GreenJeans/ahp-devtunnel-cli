@@ -4,7 +4,7 @@
  *  existing local notification discipline — the action log's (`.action-log.jsonl`, `attend-actions.jsonl`): mode 0600, O_APPEND,
  *  O_NOFOLLOW, exactly one `write` per line. The host-side adapter tails the spool and turns each line into a host-visible event.
  *  Why this path: it needs no host connection, no ticket and no network, so it works with every tunnel down (the design's "tunnel down
- *  = poll"); the CLI's host write path (`send`) needs a human sha256 ticket per send and so cannot carry an automatic wake, and the
+ *  = poll"); the CLI's host write path (`send`) needs a keyed ticket per send (src/tickets.ts) and so cannot carry an automatic wake, and the
  *  host side — not this CLI — owns what becomes visible on the host.
  *
  *  Discipline:
