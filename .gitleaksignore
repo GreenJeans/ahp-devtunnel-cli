@@ -3,3 +3,10 @@
 # scrubber redacts them. Not credentials.
 17babe3c6ebd82893bb58cad455eab39d999bd42:test/term.test.ts:curl-auth-header:28
 17babe3c6ebd82893bb58cad455eab39d999bd42:test/term.test.ts:generic-api-key:19
+# PROVENANCE.json content hashes: the vendored mesh-core provenance manifest
+# maps file paths to SHA-256 hashes of file contents. The two xdev/keys.ts
+# entries are content hashes (the current tree's keys.ts hashes to the
+# /files entry verbatim), not credentials — the generic-api-key rule fires
+# on a 64-hex string beside a "keys" filename.
+55550cd19f2b2f3d86cd545daa8bab8be6da6107:src/xdev/core/PROVENANCE.json:generic-api-key:15
+55550cd19f2b2f3d86cd545daa8bab8be6da6107:src/xdev/core/PROVENANCE.json:generic-api-key:36
