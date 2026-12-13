@@ -22,7 +22,9 @@ intercepts archiving.
 3. **A pending gate becomes one host gate.** The CLI keeps `<workspace>/private/gates.json` (proposals that need this side's leg).
    The adapter keeps one aggregate alert on its row (ref `xdev-gates`) counting them. The resident agent calls the `xdev_gate_ask`
    tool with a `proposal_id`. That asks the principal on the chat (`chat/inputRequested`, a real host input request), and the
-   host's `input_needed_set` links the request to the gate. While one is open, further calls for the same gate ask nothing new. The
+   host's `input_needed_set` links the request to the gate. Each gate (`proposal_hash` + version) is asked **once**. While the ask is
+   open, further calls ask nothing. Once the principal answers (Approve, Decline or cancel), the answer is terminal: later calls return
+   the recorded decision, even after a restart (it is kept in the state dir). An amendment is a new version, so it is a new gate. The
    question is the decision card: the proposal's terms plus the admitted proposal entry's screened rendering (provenance label,
    flags, the body unedited or withheld), shown only when the seam agrees that entry was admitted. The answer is recorded on this
    side only: **the tool never posts a leg.** The leg is posted by running `lane-leg`.

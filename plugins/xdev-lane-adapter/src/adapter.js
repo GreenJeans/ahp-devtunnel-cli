@@ -165,8 +165,23 @@ export class Adapter {
   renderAlert() {
     const open = Object.values(this.state.gates);
     if (open.length === 0) { this.ports.clearAlert(GATES_ALERT_REF); return; }
-    const parts = open.map((e) => `${e.gate.proposal_id} v${e.gate.proposal_version} from ${e.gate.proposer_domain}${e.input_id ? ` (asked in chat as ${e.input_id})` : ' (not yet asked)'}`);
+    const parts = open.map((e) => {
+      const key = `${e.gate.proposal_hash}:v${e.gate.proposal_version}`;
+      const d = this.decisionFor(key);
+      const where = d ? ` (decided: ${d.answer ?? d.response}; not asked again)` : e.input_id ? ` (asked in chat as ${e.input_id})` : ' (not yet asked)';
+      return `${e.gate.proposal_id} v${e.gate.proposal_version} from ${e.gate.proposer_domain}${where}`;
+    });
     this.ports.alert({ level: 'warning', ref: GATES_ALERT_REF, text: `${open.length} cross-domain gate${open.length === 1 ? '' : 's'} awaiting your decision: ${parts.join('; ')}` });
+  }
+
+  /**
+   * The principal's recorded answer for one gate key (`proposal_hash:vN`), read from persisted state so it survives a restart. Any
+   * answer to the host request (accept with Approve or Decline, decline, or cancel) is terminal for that key: the gate is never asked
+   * again. An amendment is a new version, so a new key, and may be asked.
+   * @param {string} key
+   */
+  decisionFor(key) {
+    return this.state.decisions.find((d) => d.gate === key);
   }
 
   /** @param {string} proposalId */
@@ -185,6 +200,10 @@ export class Adapter {
     const found = typeof input.proposal_id === 'string' ? this.gateFor(input.proposal_id) : undefined;
     if (!found) return JSON.stringify({ ok: false, reason: 'no pending cross-domain gate with that proposal_id' });
     const [key, e] = found;
+    // One host gate per pending gate, ever: a recorded answer is terminal (checked first, from persisted state), and while an ask is
+    // in flight no second one opens.
+    const decided = this.decisionFor(key);
+    if (decided) return JSON.stringify({ ok: false, reason: 'this gate has already been decided by your principal; it is not asked again', decision: decided });
     if (this.asking.has(key)) return JSON.stringify({ ok: false, reason: 'this gate is already being asked', input_id: e.input_id });
     e.asks += 1;
     this.persist();

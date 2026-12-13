@@ -97,7 +97,7 @@ function fakeCall(/** @type {Adapter} */ a, session = SESSION) {
   };
 }
 
-test('XA-5 gate: exactly one host gate per pending gate, however often the tool is called; one aggregate alert', async () => {
+test('XA-5 gate: concurrent calls open one host gate per pending gate (a second call while the first is open asks nothing); one aggregate alert', async () => {
   const w = makeWorkspace();
   w.gates([{}, {}]);
   const { seen, ports } = recordingPorts();
@@ -164,4 +164,58 @@ test('XA-7 decision card: the gate ask carries the admitted proposal entry\'s sc
   assert.match(questions[1] ?? '', /proposal body not shown: no admitted inbox record/);
   assert.ok(!(questions[1] ?? '').includes('REFUSED-PROPOSAL'));
   assert.match(questions[2] ?? '', /proposal body not shown: no admitted proposal entry is held/);
+});
+
+test('XA-8 gate: an answer is terminal for its proposal_hash:version, sequentially and across a restart; an amendment is a new gate', async () => {
+  const w = makeWorkspace();
+  w.gates([{ proposal_id: 'prop-1', proposal_hash: 'hash-1', proposal_version: 1 }, { proposal_id: 'prop-2', proposal_hash: 'hash-2', proposal_version: 1 }]);
+  const dir = stateDir();
+  const { seen, ports } = recordingPorts();
+  const a = make(w.root, ports, dir);
+  await a.tick();
+  /** @type {any[]} */
+  const asks = [];
+  /** Answers each ask at once, the way the reviewer's probe does: Decline first, Approve on any later ask. */
+  const answering = (/** @type {Adapter} */ ad, /** @type {any} */ reply) => ({
+    session: SESSION,
+    ask: async (/** @type {any[]} */ q) => {
+      asks.push(q);
+      const id = `input-${asks.length}`;
+      ad.onInputNeededSet({ session: SESSION, id });
+      const r = reply ?? { response: 'accept', answers: { decision: asks.length === 1 ? 'Decline' : 'Approve' } };
+      ad.onInputNeededRemoved({ session: SESSION, id });
+      return r;
+    },
+  });
+  const first = JSON.parse(await a.gateTool({ proposal_id: 'prop-1' }, answering(a)));
+  assert.equal(first.decision.answer, 'Decline');
+  const second = JSON.parse(await a.gateTool({ proposal_id: 'prop-1' }, answering(a)));
+  assert.equal(asks.length, 1, 'a sequential call after the answer opens no new host ask');
+  assert.equal(second.ok, false);
+  assert.match(second.reason, /already been decided/);
+  assert.equal(second.decision.answer, 'Decline', 'the recorded Decline is returned, and it sticks');
+  assert.deepEqual(a.state.decisions.map((d) => d.answer), ['Decline']);
+  assert.match(seen.alerts.at(-1).text, /prop-1 v1 from domain-b\.test \(decided: Decline; not asked again\)/);
+
+  // A restart over the same state dir: still no new ask, still the Decline.
+  const b = make(w.root, recordingPorts().ports, dir);
+  await b.tick();
+  const third = JSON.parse(await b.gateTool({ proposal_id: 'prop-1' }, answering(b)));
+  assert.equal(asks.length, 1, 'no new host ask after a restart');
+  assert.equal(third.decision.answer, 'Decline');
+
+  // A cancelled request is an answer too: terminal, so it cannot be re-driven until someone clicks Approve.
+  const cancelled = JSON.parse(await b.gateTool({ proposal_id: 'prop-2' }, answering(b, { response: 'cancel', answers: {} })));
+  assert.equal(cancelled.decision.response, 'cancel');
+  assert.equal(asks.length, 2);
+  assert.match(JSON.parse(await b.gateTool({ proposal_id: 'prop-2' }, answering(b))).reason, /already been decided/);
+  assert.equal(asks.length, 2);
+
+  // An amendment (same proposal_id, new version and hash) is a new gate and may be asked once.
+  w.gates([{ proposal_id: 'prop-1', proposal_hash: 'hash-1b', proposal_version: 2 }]);
+  const amended = JSON.parse(await b.gateTool({ proposal_id: 'prop-1' }, answering(b)));
+  assert.equal(asks.length, 3);
+  assert.equal(amended.decision.gate, 'hash-1b:v2');
+  assert.match(JSON.parse(await b.gateTool({ proposal_id: 'prop-1' }, answering(b))).reason, /already been decided/);
+  assert.equal(asks.length, 3);
 });

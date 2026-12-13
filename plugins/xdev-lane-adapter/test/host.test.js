@@ -99,5 +99,5 @@ test('XH-5 the gate tool through the recorded contribution, and input_needed_set
   await raise(c.events, /** @type {any} */ ({ type: 'input_needed_removed', session: SESSION, id: 'req-1' }));
   const gateAlerts = h.alerts.filter((a) => a.ref === GATES_ALERT_REF);
   assert.equal(new Set(h.alerts.map((a) => a.ref)).size, 1, 'one alert surface');
-  assert.match(gateAlerts.at(-1).text, /not yet asked/);
+  assert.match(gateAlerts.at(-1).text, /decided: Decline; not asked again/, "an answered gate is shown as decided, not as askable");
 });
