@@ -28,6 +28,7 @@ a sibling to Hostline, not a part of it: same protocol, different job.
 - Attends gates under a declared policy: `attend` is a long-running process that watches one host and answers only tool confirmations on sessions its policy file covers, through the same ticketed `answer` path. Everything else is escalated by default and logged: input requests always, plus human-ticketed and uncovered sessions. Every decision goes to `attend-actions.jsonl`, and a heartbeat file (`{kind, host, target, lastBeat, cadenceS}`) lets a watcher detect a dead driver. Poll-based for now. See [docs/details.md](docs/details.md#attend-policy-gated-gate-answering).
 - Registers builds as a side effect of spawning: an optional `build` block in the spawn spec writes the build-registry record in the same action (artifact path checked against the host first); a spawn without one is logged in a local spawn ledger as `build: null`. See [docs/details.md](docs/details.md#build-registration-on-spawn).
 - Connects through VS Code Dev Tunnels, or direct to a host URL with the same tiers and gates.
+- Runs a cross-developer lane from a local workspace (`lane-*` commands): open a signed outbound lane, post envelopes, sync the counterparty's lane through the lane core's admission pipeline (each entry printed as exactly `admitted` or `refused` plus an opaque correlation id; detailed reasons only behind the local `--audit` flag), file proposals and legs, read receipts and the private audit log. Authority comes from the local Registrar (a spawned read-only CLI); no key of the Registrar's is ever held here. The lane core is installed separately and is not part of this package: it is resolved at runtime and verified against the hash manifest pinned in this release, and without it the `lane-*` commands refuse `core-unresolved`. See [docs/lanes.md](docs/lanes.md).
 
 ## Safety model (the point of the tool)
 
@@ -75,6 +76,7 @@ From a git checkout instead: `npm install`, then `npm run cli -- <command>`
 - [docs/details.md](docs/details.md): why this exists, the full safety model, the state directory, the full command reference, direct connection mode, the JSON output contract, send modes, compatibility, and tests
 - [docs/gates.md](docs/gates.md): gate tickets and the `answer` flow in full
 - [docs/agent-selection.md](docs/agent-selection.md): how `--agent` resolves
+- [docs/lanes.md](docs/lanes.md): cross-developer lanes: the workspace, the Registrar contract, the lane commands, the doorbell, carried payloads, screening
 - [Releases](https://github.com/GreenJeans/ahp-devtunnel-cli/releases)
 - [Hostline](https://github.com/GreenJeans/ahp-android-client): the phone client for the same protocol
 - More from the same author: [capngreenjeans.com](https://capngreenjeans.com) · [Sponsor on GitHub](https://github.com/sponsors/GreenJeans)
