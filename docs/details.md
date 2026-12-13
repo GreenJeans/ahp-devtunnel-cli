@@ -462,6 +462,9 @@ Error codes (fixed set):
 | `title-mismatch` | `--expect-title` canary failed |
 | `host-error` | Dev Tunnels / auth / host failure, tunnel offline or unknown, any other canary abort (busy chat, unknown agent, already archived, no snapshot, gate not open or changed, answer does not fit the gate) |
 | `registration-failed` | `spawn` / `spawn-send` created the session but could not write its build record (or, without a `build` block, its spawn-ledger line); the error carries `session` and the write failure — the session exists and is unregistered (`spawn-send` sends no first turn) |
+| `core-unresolved` | a `lane-*` command found no lane core (`$AHP_XDEV_CORE_PATH`, `~/.ahp/xdev-core/`, then a configured fleet checkout); nothing ran. The error carries `tried` — see [lanes.md](lanes.md#the-lane-core) |
+| `core-hash-mismatch` | a `lane-*` command found a lane core that differs from the hash manifest pinned in this release; nothing ran. The error carries `expected` and the differing files — see [lanes.md](lanes.md#the-lane-core) |
+| `xdev-refused` | a `lane-*` command refused before writing anything; the error carries a named `reason` (for example `charter-gate-closed` with its `stage`, `lane-not-open`, `body-type-dedicated`, `attestation-unsigned`, `revocation-unsigned`, `revocation-signature-invalid`) — see [lanes.md](lanes.md#refusals) |
 | `timeout` | verify timeout (outcome UNKNOWN — never retry), stop-and-send cancel did not clear, `wait` timeout (exit 2, including `--until gate`), `watch --until` timeout (exit 2), `spawn-send` settle timeout (exit 2), gateway timeout |
 
 Schemas (`?` = present only when applicable; `T|null` = may be null):

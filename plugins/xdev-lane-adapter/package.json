@@ -1,0 +1,68 @@
+{
+  "name": "xdev-lane-adapter",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ahpd plugin: surfaces admitted cross-developer lane arrivals and pending cross-domain gates to the resident agent's host.",
+  "type": "module",
+  "license": "MIT",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "ahpd": {
+    "entry": "./src/index.js",
+    "title": "Cross-developer lane adapter",
+    "grants": [
+      "chat:send"
+    ],
+    "callerGrants": [],
+    "optionsSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "workspace",
+        "residentSession",
+        "residentChat"
+      ],
+      "properties": {
+        "workspace": {
+          "type": "string",
+          "description": "Absolute path of the lane workspace (the directory holding xdev.json)."
+        },
+        "residentSession": {
+          "type": "string",
+          "description": "URI of the one session whose agent is this lane's resident."
+        },
+        "residentChat": {
+          "type": "string",
+          "description": "URI of the one chat arrivals are delivered into."
+        },
+        "stateDir": {
+          "type": "string",
+          "description": "Where the adapter keeps its cursor and gate book (default: under the host's config folder)."
+        },
+        "pollMs": {
+          "type": "number",
+          "minimum": 250,
+          "description": "How often the doorbell spool is read, as a floor under the file watch (default 5000)."
+        }
+      }
+    }
+  },
+  "peerDependencies": {
+    "@ahpd/sdk": "0.16.0"
+  },
+  "devDependencies": {
+    "@ahpd/sdk": "0.16.0"
+  }
+}
