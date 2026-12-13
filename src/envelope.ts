@@ -9,10 +9,16 @@
  *    load, socket, or Dev Tunnels API call. Malformed = fail closed.
  *  - `.read-only` — latch. While present, every live mutating command is
  *    refused before any write gate opens (presence only; contents ignored).
+ *    Like the kill switch, an unpinned run also honours a latch in the
+ *    legacy package root (latchedDir); the latch is re-checked at
+ *    dispatch time (ActionAttempt.intent) so a latch dropped after the
+ *    front-door check still refuses the mutation before its first frame.
  *  - host-bound tickets — `--confirm-sha256` on send/spawn/spawn-send
  *    (and the archive ticket under a policy) binds the host scope, the
  *    command, and the exact payload. Optional without a policy; required
- *    with one.
+ *    with one. The ticket is a keyed ticket (src/tickets.ts):
+ *    an HMAC over the preimage below, single-use and expiring — the
+ *    preimage functions here stay the canonical payload definitions.
  *
  *  Refusals use the existing error vocabulary (json-output ERROR_CODES):
  *  off-policy target / malformed policy → `not-allowlisted`; no target
@@ -20,9 +26,10 @@
  *  `gate-disabled`; wrong host-bound ticket → `sha-mismatch`. */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { LEGACY_DIR, resolveStateDir, type StateDirEnv } from "./state-dir.js";
 import { CliError, type ErrorCode } from "./json-output.js";
 import { parseDirectUrl } from "./direct.js";
-import { sha256Hex } from "./prompt.js";
+import type { ModelSelection, SendMode } from "./prompt.js";
 import { READ_ONLY_FILE } from "./capability.js";
 
 export const TARGET_POLICY_FILE = ".target-policy.json";
@@ -126,6 +133,36 @@ export function assertNotReadOnly(dir: string, command: string): void {
   if (isReadOnly(dir)) throw readOnlyRefusal(dir, command);
 }
 
+/** The legacy package-root latch location (pre-resolver state lived in
+ *  the package root; see state-dir.ts). */
+export function legacyLatchPath(o: StateDirEnv = {}): string {
+  return join(o.legacyDir ?? LEGACY_DIR, READ_ONLY_FILE);
+}
+
+/** Which directory's latch, if any, holds for a run resolving its state
+ *  dir from `o`: the resolved dir's latch, or — only when the state dir
+ *  is NOT pinned by AHP_DEVTUNNEL_HOME — the legacy package-root latch.
+ *  This mirrors the `.disconnected` kill switch's scoping exactly
+ *  (connection.ts): a pinned dir is a self-contained client dir and
+ *  never sees legacy files, while an unpinned run must not silently
+ *  lose a latch an operator dropped in the pre-resolver location just
+ *  because the platform dir now exists (state-dir selection must
+ *  not bypass the latch). Pure resolution — creates nothing. */
+export function latchedDir(o: StateDirEnv = {}): string | null {
+  const env = o.env ?? process.env;
+  const { dir } = resolveStateDir(o);
+  if (isReadOnly(dir)) return dir;
+  if (!env.AHP_DEVTUNNEL_HOME && existsSync(legacyLatchPath(o))) return o.legacyDir ?? LEGACY_DIR;
+  return null;
+}
+
+/** Resolution-aware latch assertion for the CLI's front door: refuses
+ *  when either latch location that applies to this run is set. */
+export function assertNotLatched(command: string, o: StateDirEnv = {}): void {
+  const dir = latchedDir(o);
+  if (dir !== null) throw readOnlyRefusal(dir, command);
+}
+
 /** Deterministic JSON: object keys sorted recursively, no whitespace. */
 export function canonicalJson(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(canonicalJson).join(",")}]`;
@@ -157,18 +194,65 @@ export function hostBoundPreimage(hostScope: string, b: HostBound): string {
     default: return `${hostScope}\n${b.command}\n${b.sessionUri}`;
   }
 }
-export function hostBoundTicketSha(hostScope: string, b: HostBound): string {
-  return sha256Hex(hostBoundPreimage(hostScope, b));
-}
 
-/** Property 4 check for send/spawn/spawn-send. Returns the expected digest.
- *  - a given --confirm-sha256 must match (dry-run included);
+/** Property 4 check for send/spawn/spawn-send.
+ *  - a given --confirm-sha256 must verify as a keyed ticket over the
+ *    host-bound preimage (dry-run included) — `verify` throws the
+ *    refusal (CliError sha-mismatch from src/tickets.ts);
  *  - under a policy, a live run without one is refused. */
-export function checkHostBoundTicket(o: { command: string; policy: TargetPolicy | null; hostScope: string; expected: string; confirm: string | undefined; dryRun: boolean }): void {
-  if (o.confirm !== undefined && o.confirm !== o.expected) {
-    throw new EnvelopeRefusal("sha-mismatch", `${o.command}: host-bound ticket mismatch: --confirm-sha256 ${o.confirm} vs expected ${o.expected} (hostScope ${o.hostScope}) — aborting, nothing sent, no gate files touched`);
-  }
+export function checkHostBoundTicket(o: { command: string; policy: TargetPolicy | null; confirm: string | undefined; dryRun: boolean; verify: (confirm: string) => void }): void {
+  if (o.confirm !== undefined) o.verify(o.confirm);
   if (o.confirm === undefined && o.policy && !o.dryRun) {
     throw new EnvelopeRefusal("usage", `${o.command}: a target policy is in force — a live run requires --confirm-sha256 <host-bound ticket> (run with --dry-run to print it)`);
   }
+}
+
+/** The full send envelope: everything a `send` will do, as one
+ *  canonical-JSON payload the send ticket is an HMAC over. Fields the
+ *  plan resolves (agent uri + model pin, the turn stop-and-send will
+ *  cancel) come from the planned send, so the ticket is minted by the
+ *  dry-run — which plans — and verified by the live run against its own
+ *  plan, after the read-only canary and before any dispatch. A field
+ *  that cannot be known at mint time is not in the envelope and cannot
+ *  be varied by the ticket: the pending-message id and the new turn id
+ *  are per-run randoms the protocol assigns no approval meaning. */
+export interface SendTicketEnvelope {
+  v: 1;
+  command: "send";
+  hostScope: string;
+  sessionUri: string;
+  /** sha256 of the exact message text. */
+  textSha256: string;
+  /** Attachments in send order: display label + sha256 of the content. */
+  attachments: { label: string; sha256: string }[];
+  mode: SendMode;
+  /** Resolved custom agent (uri + the model its file pins), or null. */
+  agent: { uri: string; modelPin: string | null } | null;
+  /** Per-message model selection, or null for the host default. */
+  model: { id: string; config: Record<string, string | number | boolean> | null } | null;
+  /** stop-and-send only: the active turn the send cancels first. */
+  cancelTurnId: string | null;
+}
+
+export function sendTicketPreimage(e: SendTicketEnvelope): string {
+  return canonicalJson(e);
+}
+
+/** Build the send envelope from the pieces a run knows: the model
+ *  selection as typed, and the plan-resolved agent / cancel turn. */
+export function buildSendTicketEnvelope(o: {
+  hostScope: string; sessionUri: string; textSha256: string;
+  attachments: { label: string; sha256: string }[];
+  mode: SendMode;
+  agent: { uri: string; model?: string } | undefined;
+  model: ModelSelection | undefined;
+  cancelTurnId: string | undefined;
+}): SendTicketEnvelope {
+  return {
+    v: 1, command: "send", hostScope: o.hostScope, sessionUri: o.sessionUri,
+    textSha256: o.textSha256, attachments: o.attachments, mode: o.mode,
+    agent: o.agent ? { uri: o.agent.uri, modelPin: o.agent.model ?? null } : null,
+    model: o.model ? { id: o.model.id, config: o.model.config ?? null } : null,
+    cancelTurnId: o.cancelTurnId ?? null,
+  };
 }

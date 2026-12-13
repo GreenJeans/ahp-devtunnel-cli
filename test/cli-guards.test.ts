@@ -13,6 +13,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os"; import { join } from "node:path";
 import { main } from "../src/cli.js";
 import { sha256Hex } from "../src/prompt.js";
+import { mintTicket } from "../src/tickets.js";
 import { DISCONNECTED_MESSAGE } from "../src/connection.js";
 import { LEGACY_DIR } from "../src/state-dir.js";
 
@@ -70,12 +71,16 @@ test("cli is importable without running main", () => {
   assert.equal(typeof main, "function");
 });
 
-test("hash-mismatch abort: send refuses before gate files or network", async () => {
+test("usage abort: send live without --ticket-sha256 refuses before gate files or network", async () => {
   const f = tmpFiles({ "text.md": TEXT });
-  const r = await runCli(["send", "--tunnel", "t", "--session", SESSION_URI, "--text-file", f["text.md"], "--ticket-sha256", WRONG]);
+  const r = await runCli(["send", "--tunnel", "t", "--session", SESSION_URI, "--text-file", f["text.md"]]);
   assert.equal(r.exitCode, 1);
-  assert.match(r.err, /sha256 mismatch: ticket 0{64} vs file [0-9a-f]{64} — aborting, nothing sent, no gate files touched/);
+  assert.match(r.err, /^Usage: ahp-devtunnel-cli send .* --ticket-sha256 <ticket>/);
   assert.equal(r.fetches, 0); assert.deepEqual(r.connectorWrites, []);
+  // A bad send ticket can no longer be refused pre-network: the keyed
+  // ticket covers the planned send (agent, cancelled turn), so it is
+  // verified after the read-only canary — covered end-to-end in
+  // test/keyed-tickets.test.ts (nothing dispatches, gates restored).
 });
 
 test("allowlist refusal: prompt refuses a session not in .write-sessions (dry-run and live)", async () => {
@@ -96,11 +101,11 @@ test("write-flag refusal: prompt live refuses when .write-enabled is absent", as
   assert.equal(r.fetches, 0); assert.deepEqual(r.connectorWrites, []);
 });
 
-test("hash-mismatch abort: prompt live with allowlisted session + flag refuses on ticket", async () => {
+test("ticket abort: prompt live with allowlisted session + flag refuses an unkeyed legacy ticket", async () => {
   const f = tmpFiles({ "text.md": TEXT });
   const r = await runCli(["prompt", "--tunnel", "t", "--session", SESSION_URI, "--text-file", f["text.md"], "--confirm-sha256", WRONG], ["writeEnabled", "writeSessions"], `${SESSION_URI}\n`);
   assert.equal(r.exitCode, 1);
-  assert.match(r.err, /^sha256 mismatch: ticket 0{64} vs file [0-9a-f]{64} — aborting, nothing sent$/);
+  assert.match(r.err, /^prompt ticket: unkeyed legacy ticket refused \(a bare sha256\) — tickets are now keyed; re-mint with --dry-run — aborting, nothing sent$/);
   assert.equal(r.fetches, 0); assert.deepEqual(r.connectorWrites, []);
 });
 
@@ -112,41 +117,53 @@ test("hash-mismatch abort: attachment ticket mismatch on send refuses before gat
   assert.equal(r.fetches, 0); assert.deepEqual(r.connectorWrites, []);
 });
 
-test("spawn ticket: spawn mismatch aborts; matching ticket passes the hash check", async () => {
+test("spawn ticket: an unkeyed or wrongly-bound ticket aborts; a valid ticket passes the ticket check", async () => {
   const f = tmpFiles({ "spec.json": SPEC, "bad.json": "{not json" });
   let r = await runCli(["spawn", "--tunnel", "t", "--spec-file", f["spec.json"], "--ticket-sha256", WRONG]);
   assert.equal(r.exitCode, 1);
-  assert.match(r.err, /sha256 mismatch: ticket 0{64} vs spec [0-9a-f]{64} — aborting, nothing created, no gate files touched/);
+  assert.match(r.err, /spawn ticket: unkeyed legacy ticket refused/);
   assert.equal(r.fetches, 0); assert.deepEqual(r.connectorWrites, []);
-  // Correct ticket over an invalid spec: proves the ticket is sha256(spec
-  // bytes) by getting past the hash check to the JSON check — still no I/O.
-  r = await runCli(["spawn", "--tunnel", "t", "--spec-file", f["bad.json"], "--ticket-sha256", sha256Hex("{not json")]);
+  // A keyed ticket over a different payload does not verify for this spec.
+  r = await runCli(["spawn", "--tunnel", "t", "--spec-file", f["spec.json"], "--ticket-sha256", mintTicket(CONNECTOR_DIR, "spawn", "some other spec")]);
+  assert.equal(r.exitCode, 1);
+  assert.match(r.err, /spawn ticket: ticket mismatch/);
+  assert.equal(r.fetches, 0); assert.deepEqual(r.connectorWrites, []);
+  // Valid ticket over an invalid spec: gets past the ticket check to the
+  // JSON check — still no I/O.
+  r = await runCli(["spawn", "--tunnel", "t", "--spec-file", f["bad.json"], "--ticket-sha256", mintTicket(CONNECTOR_DIR, "spawn", "{not json")]);
   assert.equal(r.exitCode, 1);
   assert.match(r.err, /spec file is not valid JSON/);
   assert.equal(r.fetches, 0); assert.deepEqual(r.connectorWrites, []);
 });
 
-test("spawn ticket: spawn-send ticket is sha256(spec + \\n + text); spec-only or text-only hashes refuse", async () => {
+test("spawn ticket: spawn-send's ticket binds spec + \\n + text; legacy hashes and partial bindings refuse", async () => {
   const f = tmpFiles({ "spec.json": SPEC, "text.md": TEXT, "bad.json": "{not json" });
-  for (const ticket of [WRONG, sha256Hex(SPEC), sha256Hex(TEXT), sha256Hex(SPEC + TEXT)]) {
+  for (const ticket of [WRONG, sha256Hex(SPEC), sha256Hex(TEXT), sha256Hex(`${SPEC}\n${TEXT}`)]) {
     const r = await runCli(["spawn-send", "--tunnel", "t", "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", ticket]);
     assert.equal(r.exitCode, 1);
-    assert.match(r.err, /sha256 mismatch: ticket [0-9a-f]{64} vs spec\+text [0-9a-f]{64} — aborting, nothing created, no gate files touched/);
+    assert.match(r.err, /spawn-send ticket: unkeyed legacy ticket refused/);
     assert.equal(r.fetches, 0); assert.deepEqual(r.connectorWrites, []);
   }
-  const r = await runCli(["spawn-send", "--tunnel", "t", "--spec-file", f["bad.json"], "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(`{not json\n${TEXT}`)]);
+  // Keyed, but bound to the spec alone (or the text alone): does not verify.
+  for (const preimage of [SPEC, TEXT]) {
+    const r = await runCli(["spawn-send", "--tunnel", "t", "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", mintTicket(CONNECTOR_DIR, "spawn-send", preimage)]);
+    assert.equal(r.exitCode, 1);
+    assert.match(r.err, /spawn-send ticket: ticket mismatch/);
+    assert.equal(r.fetches, 0); assert.deepEqual(r.connectorWrites, []);
+  }
+  const r = await runCli(["spawn-send", "--tunnel", "t", "--spec-file", f["bad.json"], "--text-file", f["text.md"], "--ticket-sha256", mintTicket(CONNECTOR_DIR, "spawn-send", `{not json\n${TEXT}`)]);
   assert.equal(r.exitCode, 1);
   assert.match(r.err, /spec file is not valid JSON/);
   assert.equal(r.fetches, 0); assert.deepEqual(r.connectorWrites, []);
 });
 
-test("spawn spec shape: malformed specs refuse as usage errors after the hash check, before gate files or network", async () => {
+test("spawn spec shape: malformed specs refuse as usage errors after the ticket check, before gate files or network", async () => {
   const bad = { "null.json": "null", "arr.json": "[]", "cfg.json": JSON.stringify({ config: "autoApprove" }), "wd.json": JSON.stringify({ workingDirectories: "/x" }) };
   const f = tmpFiles({ ...bad, "text.md": TEXT });
   for (const [name, spec] of Object.entries(bad)) {
     for (const argv of [
-      ["spawn", "--tunnel", "t", "--spec-file", f[name], "--ticket-sha256", sha256Hex(spec)],
-      ["spawn-send", "--tunnel", "t", "--spec-file", f[name], "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(`${spec}\n${TEXT}`)],
+      ["spawn", "--tunnel", "t", "--spec-file", f[name], "--ticket-sha256", mintTicket(CONNECTOR_DIR, "spawn", spec)],
+      ["spawn-send", "--tunnel", "t", "--spec-file", f[name], "--text-file", f["text.md"], "--ticket-sha256", mintTicket(CONNECTOR_DIR, "spawn-send", `${spec}\n${TEXT}`)],
     ]) {
       const r = await runCli(argv, ["writeEnabled"]);
       assert.equal(r.exitCode, 1, `${argv[0]} ${name}`);

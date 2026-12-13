@@ -20,7 +20,7 @@ import { tmpdir } from "node:os"; import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { IncomingMessage } from "node:http";
 import { main } from "../src/cli.js";
-import { isLoopbackLiteral, parseDirectUrl, TOKEN_ENV } from "../src/direct.js";
+import { isLoopbackLiteral, parseDirectUrl, writeTokenBinding, TOKEN_ENV } from "../src/direct.js";
 import { openDirectTransport } from "../src/direct-transport.js";
 import { TARGET_POLICY_FILE, READ_ONLY_FILE } from "../src/envelope.js";
 import { ACTION_LOG_FILE, type ActionLogEntry } from "../src/action-log.js";
@@ -526,7 +526,89 @@ test("--json success shape: exactly one value with the roll-up; human text on st
 
 test("help: health documents --rigs-only, --token-file, and that one token goes as Bearer to every rig", async () => {
   const r = await run(home(), ["help", "health"]);
-  assert.match(r.out, /^Usage: ahp-devtunnel-cli health \[--rigs-only\] \[--token-file <path>\] \[--json\]/);
+  assert.match(r.out, /^Usage: ahp-devtunnel-cli health \[--rigs-only\] \[--token-file <path>\] \[--allow-host-mismatch\] \[--json\]/);
+  assert.match(r.out, /checked against its host binding \(bind-token\) per rig/);
   assert.match(r.out, /Authorization: Bearer to EVERY rig probed — with\nno policy in force that is every AHP_HEALTH_RIGS host/);
   assert.match(r.out, /a ws:\/\/ rig naming a host name is rejected/);
+});
+
+// ---- (6) rig token host binding (the token-binding check on health's own path) ----
+
+test("rig token binding: bound to the rig's origin → sent; bound elsewhere → per-rig error, no socket", async () => {
+  const dir = home();
+  const bound = tmpFile("bound-token", `${TOKEN}\n`);
+  writeTokenBinding(bound, parseDirectUrl(RIG()));
+  const ok = await run(dir, ["health", "--rigs-only", "--json", "--token-file", bound], { AHP_HEALTH_RIGS: RIG() });
+  assert.equal(ok.exitCode, undefined, ok.err);
+  assert.equal(rigsOf(ok)[0].ok, true);
+  assert.equal(ok.conns.at(-1)?.authorization, `Bearer ${TOKEN}`);
+
+  const foreign = tmpFile("foreign-token", `${TOKEN}\n`);
+  writeTokenBinding(foreign, parseDirectUrl("wss://other.example:9187"));
+  const refused = await run(dir, ["health", "--rigs-only", "--json", "--token-file", foreign], { AHP_HEALTH_RIGS: RIG() });
+  assert.equal(refused.exitCode, undefined, refused.err);
+  const [rig] = rigsOf(refused);
+  assert.equal(rig.ok, false);
+  assert.match(String(rig.error), /bound to wss:\/\/other\.example:9187/);
+  assert.equal(refused.conns.length, 0, "no socket opened to the rig");
+  noLeak(refused);
+});
+
+test("rig token binding: an unbound token file reaches loopback rigs only", async () => {
+  const dir = home();
+  const unbound = tmpFile("unbound-token", `${TOKEN}\n`);
+  const r = await run(dir, ["health", "--rigs-only", "--json", "--token-file", unbound], { AHP_HEALTH_RIGS: `${RIG()}, wss://rig.example.invalid` });
+  assert.equal(r.exitCode, undefined, r.err);
+  const rigs = rigsOf(r);
+  assert.equal(rigs[0].ok, true, "loopback rig probed (unbound-loopback)");
+  assert.equal(rigs[1].ok, false);
+  assert.match(String(rigs[1].error), /no host binding/);
+  assert.equal(r.conns.length, 1, "only the loopback rig was connected");
+});
+
+test("rig token binding: --allow-host-mismatch overrides for the run and is recorded in the action log", async () => {
+  const dir = home();
+  const foreign = tmpFile("foreign-token-2", `${TOKEN}\n`);
+  writeTokenBinding(foreign, parseDirectUrl("wss://other.example:9187"));
+  const r = await run(dir, ["health", "--rigs-only", "--json", "--token-file", foreign, "--allow-host-mismatch"], { AHP_HEALTH_RIGS: RIG() });
+  assert.equal(r.exitCode, undefined, r.err);
+  assert.equal(rigsOf(r)[0].ok, true);
+  const lines = readFileSync(join(dir, ACTION_LOG_FILE), "utf8").trim().split("\n").map((l) => JSON.parse(l) as ActionLogEntry);
+  const rec = lines.find((l) => l.command === "health");
+  assert.ok(rec, "the override use is in the action log");
+  assert.equal(rec.params.allowHostMismatch, true);
+  assert.equal(rec.params.tokenBinding, "override-mismatch");
+  noLeak(r);
+});
+
+test("rig token binding: --allow-host-mismatch without --token-file is a usage error before any I/O", async () => {
+  const r = await run(home(), ["health", "--rigs-only", "--json", "--allow-host-mismatch"], { AHP_HEALTH_RIGS: RIG(), [TOKEN_ENV]: TOKEN });
+  preIoFailure(r, "usage", /--allow-host-mismatch applies only with --token-file/);
+  assert.equal(r.conns.length, 0);
+});
+
+test("rig token binding: a corrupt binding sidecar is a whole-run usage error, not a per-rig error", async () => {
+  const dir = home();
+  const garbage = tmpFile("garbage-token", `${TOKEN}\n`);
+  writeFileSync(`${garbage}.binding`, "not a valid origin\n");
+  const r = await run(dir, ["health", "--rigs-only", "--json", "--token-file", garbage], { AHP_HEALTH_RIGS: RIG() });
+  preIoFailure(r, "usage", /does not hold a valid host origin/);
+  assert.equal(r.conns.length, 0, "no rig was probed");
+  const empty = tmpFile("empty-binding-token", `${TOKEN}\n`);
+  writeFileSync(`${empty}.binding`, "");
+  const r2 = await run(dir, ["health", "--rigs-only", "--json", "--token-file", empty], { AHP_HEALTH_RIGS: RIG() });
+  preIoFailure(r2, "usage", /binding file is empty/);
+  assert.equal(r2.conns.length, 0);
+});
+
+test("rig token binding: a mismatch names the rig as the target (no --url in a health run)", async () => {
+  const dir = home();
+  const foreign = tmpFile("foreign-token-3", `${TOKEN}\n`);
+  writeTokenBinding(foreign, parseDirectUrl("wss://other.example:9187"));
+  const r = await run(dir, ["health", "--rigs-only", "--json", "--token-file", foreign], { AHP_HEALTH_RIGS: RIG() });
+  assert.equal(r.exitCode, undefined, r.err);
+  const [rig] = rigsOf(r);
+  assert.equal(rig.ok, false);
+  assert.match(String(rig.error), /is bound to wss:\/\/other\.example:9187 but the rig is /);
+  assert.doesNotMatch(String(rig.error), /--url targets/);
 });

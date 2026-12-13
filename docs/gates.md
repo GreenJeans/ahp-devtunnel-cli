@@ -72,7 +72,7 @@ targets:
 
 ```sh
 ahp-devtunnel-cli answer --tunnel <tunnel-id> --session ahp-session:/… \
-  --gate <gate id> --answer-file answer.json --ticket-sha256 <hex> [--dry-run] [--json]
+  --gate <gate id> --answer-file answer.json --ticket-sha256 <ticket> [--dry-run] [--json]
 ```
 
 ### Answer file
@@ -99,8 +99,13 @@ place of an option, are refused. Unknown keys are refused too.
 ### Ticket
 
 ```
-ticket = sha256( "<hostScope>\n<sessionUri>\n<gateId>\n" + <answer file as a UTF-8 string> )
+ticket = keyed ticket over "<hostScope>\n<sessionUri>\n<gateId>\n" + <answer file as a UTF-8 string>
 ```
+
+Tickets are keyed (an HMAC under a per-install secret), single-use,
+and expire 15 minutes after they are minted, so a ticket cannot be
+computed by hand. Mint one with the dry-run: `answer ... --dry-run`
+prints the ticket to present on the live run.
 
 The host scope names the host the answer is approved for:
 
@@ -114,11 +119,6 @@ The host scope names the host the answer is approved for:
   path, for example `ws://127.0.0.1:9191/`. The dry-run prints it as
   `hostScope`.
 
-Computing a ticket by hand:
-
-```sh
-{ printf '%s\n%s\n%s\n' "tunnel:$TUNNEL_ID" "$SESSION" "$GATE"; cat answer.json; } | sha256sum
-```
 
 ### Order of checks
 

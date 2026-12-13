@@ -15,7 +15,8 @@ import { WebSocketServer, type WebSocket } from "ws";
 import type { IncomingMessage } from "node:http";
 import { main, setAttendAnswerRunner } from "../src/cli.js";
 import { TOKEN_ENV, parseDirectUrl } from "../src/direct.js";
-import { answerTicketSha } from "../src/gates.js";
+import { answerTicketPreimage } from "../src/gates.js";
+import { verifyTicket } from "../src/tickets.js";
 import { ACTION_LOG_FILE } from "../src/action-log.js";
 import {
   ATTEND_ACTIONS_FILE, ATTEND_ANSWER_PAYLOAD, ATTEND_POLICY_ENV, ATTEND_POLICY_FILE, DEFAULT_CADENCE_S, DEFAULT_HEARTBEAT_FILE,
@@ -300,7 +301,10 @@ test("attend: covered tool gate answered via the ticket path; input (even listed
     // Exactly one answer call, the covered gate, shaped as the manual answer verb takes it.
     assert.equal(calls.length, 1);
     assert.deepEqual(calls[0].targetArgs, D());
-    assert.deepEqual(calls[0].req, { sessionUri: S.covered, gateId: "tc-cov", payloadText: '{"approve":true}', ticketSha256: answerTicketSha(SCOPE(), S.covered, "tc-cov", '{"approve":true}') });
+    assert.deepEqual([calls[0].req.sessionUri, calls[0].req.gateId, calls[0].req.payloadText], [S.covered, "tc-cov", '{"approve":true}']);
+    // The ticket is a keyed ticket attend minted for exactly this gate.
+    assert.match(calls[0].req.ticketSha256, /^v1\.\d+\.[0-9a-f]{16}\.[0-9a-f]{64}$/);
+    assert.doesNotThrow(() => verifyTicket(h, calls[0].req.ticketSha256, "answer", answerTicketPreimage(SCOPE(), S.covered, "tc-cov", '{"approve":true}')));
     // attend itself is read-tier on the wire: no dispatch from its own connection.
     assert.deepEqual([...new Set(r.frames.map((f) => f.method))].sort(), ["listSessions", "subscribe", "unsubscribe"]);
     const g = byGate(h);
@@ -409,8 +413,8 @@ test("attend (default runner): the covered gate is answered by the real ticketed
   assert.equal(g["tc-cov"].decision, "answered", JSON.stringify(g["tc-cov"]));
   assert.equal(g["tc-cov"].answerOutcome?.result, "ok");
   assert.equal(g["tc-cov"].answerOutcome?.verified, true);
-  const ticket = answerTicketSha(SCOPE(), S.covered, "tc-cov", '{"approve":true}');
-  assert.equal(g["tc-cov"].answerOutcome?.ticketSha256, ticket);
+  const ticket = g["tc-cov"].answerOutcome?.ticketSha256 as string;
+  assert.match(ticket, /^v1\.\d+\.[0-9a-f]{16}\.[0-9a-f]{64}$/);
   // The answer verb logged its own intent/outcome under that ticket; gates are down.
   const log = readFileSync(join(h, ACTION_LOG_FILE), "utf8").trim().split("\n").map((l) => JSON.parse(l));
   assert.deepEqual(log.map((l: any) => [l.command, l.phase, l.ticket, l.result]), [["answer", "intent", ticket, null], ["answer", "outcome", ticket, "ok"]]);

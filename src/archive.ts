@@ -9,7 +9,8 @@
 import type { AhpClient } from "@microsoft/agent-host-protocol/client";
 import { sessionReducer, type SessionState } from "@microsoft/agent-host-protocol";
 import { decodeStatus } from "./map-session.js";
-import { CanaryError, TitleMismatchError, sha256Hex, subscribeTracker } from "./prompt.js";
+import { CanaryError, TitleMismatchError, subscribeTracker } from "./prompt.js";
+import { mintTicket } from "./tickets.js";
 
 export type SessionTracker = NonNullable<Awaited<ReturnType<typeof subscribeTracker<SessionState>>>>;
 
@@ -22,9 +23,15 @@ export function buildArchiveAction(isArchived: boolean): SessionIsArchivedChange
   return { type: "session/isArchivedChanged", isArchived };
 }
 
-/** Ticket hash for an archive call: sha256("<archive|unarchive>\n<sessionUri>"). */
-export function archiveTicketSha(sessionUri: string, isArchived: boolean): string {
-  return sha256Hex(`${isArchived ? "archive" : "unarchive"}\n${sessionUri}`);
+/** Ticket preimage for an archive call: "<archive|unarchive>\n<sessionUri>".
+ *  The ticket itself is a keyed ticket (src/tickets.ts) over this
+ *  preimage in the "archive" domain (or, under a target policy, the
+ *  host-bound preimage in envelope.ts). */
+export function archiveTicketPreimage(sessionUri: string, isArchived: boolean): string {
+  return `${isArchived ? "archive" : "unarchive"}\n${sessionUri}`;
+}
+export function mintArchiveTicket(dir: string, sessionUri: string, isArchived: boolean): string {
+  return mintTicket(dir, "archive", archiveTicketPreimage(sessionUri, isArchived));
 }
 
 export interface ArchivePlan {
