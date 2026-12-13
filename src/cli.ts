@@ -34,6 +34,7 @@ import { classifyError, CliError, closeJsonLines, emitJsonLine, Output, reportEr
 import { formatWatchLine, runWatch, type WatchLine } from "./watch.js";
 import { DEFAULT_TERM_BYTES, DEFAULT_TERM_LINES, fetchTerminal, isTerminalUri, renderTerminal } from "./terminal.js";
 import type { EnrichCounts } from "./enrich.js";
+import { LANE_COMMANDS, runLaneCommand } from "./xdev/cli-xdev.js";
 import { assertExplicitTarget, assertNotReadOnly, assertTargetAllowed, assertUnambiguousPick, checkHostBoundTicket, EnvelopeRefusal, hostBoundTicketSha, hostScopeOf, loadTargetPolicy, MUTATING_COMMANDS, type HostBound, type TargetPolicy, type TargetRef } from "./envelope.js";
 import { ActionAttempt, type ActionResult } from "./action-log.js";
 import { DisconnectedError } from "./connection.js";
@@ -1568,6 +1569,7 @@ async function runCommand(cmd: string, rest: string[], out: Output): Promise<voi
   if (cmd === "answer") return cmdAnswer(rest, out);
   if (cmd === "attend") return cmdAttend(rest, out);
   if (cmd === "health") return cmdHealth(rest, out);
+  if (LANE_COMMANDS.has(cmd)) return runLaneCommand(cmd, rest, out, COMMANDS[cmd].usage);
   throw new CliError("usage", `unknown command: ${cmd}`, { stderrOnly: generalUsage() });
 }
 /** True when this module is the process entry (node/tsx src/cli.ts, or a

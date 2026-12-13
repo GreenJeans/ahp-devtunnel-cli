@@ -1,0 +1,45 @@
+{
+  "upstream": {
+    "library": "mesh-core xdev",
+    "commit": "51918bc4096db3d6875a2062e0c0affff11d5efb",
+    "files": {
+      "canonical.ts": "0c77f4456e661d1dfc8c2122bc4d6a0cca056fb5b88018f6e30baf92bf98b1a8",
+      "xdev/attestation.ts": "2adc4476b4cb069741968844773965afc74edbe027654a490e0fb7a74892d659",
+      "xdev/audit.ts": "7c2b970c897a9d0dde7a1144373e2e629dcab3ca4647e6dd86695a4fda06431f",
+      "xdev/authority.ts": "4ad798618a2cc7ae059713aa7ff8ef0f661624c16d5f0d01d805a0b0eff7242a",
+      "xdev/codes.ts": "959abffd3ffef6110b07c17603c130d76a8b251a8f94036b8605578a846de092",
+      "xdev/envelope.ts": "4fe13107e57b2333e491530ef5d46fb3f57ba588b8dc69bc3ad428974ba7edce",
+      "xdev/fs-util.ts": "05336360ab263a86e6a0c36b644b6d640a29b7067bdd70235f8ae750f9bbafb5",
+      "xdev/identity.ts": "9ccb3906ba9ae0d5173052b7bcc3d192445768ce5084385d15400a4f4a91d43c",
+      "xdev/index.ts": "f7963bcddd29f2ab4f9878871d412dc2b6b83582c0b18e612b77167c470195f4",
+      "xdev/keys.ts": "311ecc3985bfbde8b98ee98d4e5c1b11f1d4219a70c5c211b2526b8fc7dda29c",
+      "xdev/lane.ts": "e1a36f97148aad2d5ce410c91bb1df91545dcfa9cb606567d7730d03375d2cb8",
+      "xdev/receipt.ts": "44cca998817d4b9dbe9edd3367f809cfc4c956f528805c98f0560172904a3282",
+      "xdev/receiver.ts": "2345a9a744f962183bd0869bee8e555f0a54071f0e9e8efb1bc04efe84fcceac",
+      "xdev/references.ts": "e5c1d7b7ea57c926d941d9fe5ee164007db5619fd8ae684011e43d18721a3d43",
+      "xdev/rule-of-two.ts": "014254203f32c03e6655c8699ab133374adce6e34db8d5fa2128f0ce619d28d1",
+      "xdev/system.ts": "d85fc9d483caed0d3da8dd74210392fb1fc74fe2872747a23854168013b6e86d",
+      "xdev/ulid.ts": "fab71edf6b760d168f5386acab367321de49a9b577b82c4905bf7ae72cea857a"
+    }
+  },
+  "transform": "typescript 5.9.3 printer, removeComments",
+  "files": {
+    "canonical.ts": "6f3acbac5f107c131a6bdca68f10ec99d95abfa89b7b911b7433b321bc921c00",
+    "xdev/attestation.ts": "9a59ce6b8b6380486c96860b10c13da983e6a195c7d51dde7bd2ea2b4620f644",
+    "xdev/audit.ts": "d52e514dfca86242650d56ebcf343249e6adf721c2c8e1779af139781600e42b",
+    "xdev/authority.ts": "efc8604b6f0b36f0fbd46dcb4ce77577dc2971a031bc5393ea23bdeab4eec0cc",
+    "xdev/codes.ts": "92418caa514b965ee06787d1bdc31577dab8a8a53a2fc40821e62f6427d5fd19",
+    "xdev/envelope.ts": "1b62ed7e46f02bf2da5251d9201247d210498ce3b3a09077a7f5b453596abf27",
+    "xdev/fs-util.ts": "0a93d71291e67ab887ba9c4993c54402c834a0106bbb1f11f8444d2f6661f6f5",
+    "xdev/identity.ts": "cbe391315002e958ca25aa3558275768277733693ca55670d3524f46a07f3870",
+    "xdev/index.ts": "a3d8d6646e19f9844cab18bbc519fbd30e5d2d48d25e165b03402b7f0a2de85b",
+    "xdev/keys.ts": "de0e642e276263890baa9cbdfb89b963470c350bec7442207661d7552949b3ad",
+    "xdev/lane.ts": "3cf7177b94e4acd1e70ffae7615fbd78d7b6c820549db60fc2166e3725e710c0",
+    "xdev/receipt.ts": "793b196b56c0dff71ddc8ca87738813385850ecf5cd1303b8f0556824bc50ed7",
+    "xdev/receiver.ts": "f5e5e477e9f6c89ab57b18bf514b49902fb0d61e1ad6c7ba6e73b6ce9ebe8e6e",
+    "xdev/references.ts": "805f20684f45af1460cc6b7c5982646e059a831bd48e03368469d6fdf0430fdd",
+    "xdev/rule-of-two.ts": "d55c5756c9e79e5ccacc78711dd1b1816d9417b8ea43b311271cdfe9dd198175",
+    "xdev/system.ts": "c23f463ffc21f2a9e3f7ca8f9cd8d4d5837a462e4d6512272ed3b5a83a440e6a",
+    "xdev/ulid.ts": "7bce3595527e3867797ec316d207ece4940092c80542247f593685ecc5a9c78c"
+  }
+}

@@ -31,7 +31,7 @@ import { CanaryError, TitleMismatchError } from "./prompt.js";
 export const ERROR_CODES = [
   "usage", "disconnected", "gate-disabled", "not-allowlisted",
   "sha-mismatch", "title-mismatch", "host-error", "timeout",
-  "registration-failed",
+  "registration-failed", "xdev-refused",
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
