@@ -18,7 +18,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os"; import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { main } from "../src/cli.js";
-import { sha256Hex } from "../src/prompt.js";
+import { CanaryError, sha256Hex, TitleMismatchError } from "../src/prompt.js";
+import { GatewayTimeout } from "../src/tunnel-gateway.js";
 import { ERROR_CODES, classifyError, emitJson, failJson, resetJsonWriter } from "../src/json-output.js";
 import { COMMANDS } from "../src/flags.js";
 
@@ -166,6 +167,28 @@ test("emitJson writes exactly one value per run; failJson shapes {error, message
     assert.equal(process.exitCode, 2);
     assert.deepEqual(JSON.parse(logs.at(-1)!), { clientSeq: 3, error: "timeout", message: "slow" });
   } finally { process.exitCode = prior; mock.restoreAll(); resetJsonWriter(); }
+});
+
+test("failJson after a value was emitted prints no second value but still sets the exit code", () => {
+  const logs: string[] = [];
+  mock.method(console, "log", (s: string) => { logs.push(s); });
+  const prior = process.exitCode;
+  try {
+    resetJsonWriter();
+    emitJson({ ok: true });
+    const n = logs.length;
+    failJson("host-error", "late failure", {}, 2);
+    assert.equal(logs.length, n, "stdout keeps exactly the one value already emitted");
+    assert.equal(process.exitCode, 2, "the exit code still signals the failure");
+  } finally { process.exitCode = prior; mock.restoreAll(); resetJsonWriter(); }
+});
+
+test("README's error-code list and ERROR_CODES are the same set", () => {
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  const line = readme.split("\n").find((l) => l.startsWith("Error codes (fixed set):"));
+  assert.ok(line, "README carries the fixed-set error-code line");
+  const listed = [...line.matchAll(/`([^`]+)`/g)].map((m) => m[1]).sort();
+  assert.deepEqual(listed, [...ERROR_CODES].sort());
 });
 
 test("COMMANDS: --json is a bool on every in-scope command", () => {
@@ -438,6 +461,30 @@ test("errors: usage for bad caller-supplied paths (missing, directory, bad paren
   assert.match(assertError(await run(["read", ...T, "--session", S1, "--out", badParent, "--json"]), "usage").message as string, /^--out /);
   assertError(await run(["read", ...T, "--session", S1, "--out", dir, "--json"]), "usage");
   assertError(await run(["enrich", ...T, "--out", badParent, "--json"]), "usage");
+});
+
+test("classifyError: gateway timeout → timeout; canary errors carry the canary prefix", () => {
+  const t = classifyError(new GatewayTimeout("the gateway inventory"));
+  assert.equal(t.code, "timeout"); assert.equal(t.exitCode, 1);
+  assert.match(t.message, /Timed out waiting for the gateway inventory/);
+  const c = classifyError(new CanaryError("no session state for ahp-session:/x"));
+  assert.equal(c.code, "host-error"); assert.equal(c.exitCode, 1);
+  assert.equal(c.message, "canary abort: no session state for ahp-session:/x");
+  const m = classifyError(new TitleMismatchError("title is 'Other'"));
+  assert.equal(m.code, "title-mismatch"); assert.equal(m.exitCode, 1);
+  assert.equal(m.message, "canary abort: title is 'Other'");
+});
+
+test("enrich: --sessions-file is parsed before the host is resolved (its usage error wins)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ahp-cli-json-early-"));
+  const f = tmpFiles({ "bad.json": "{not json" });
+  const missingToken = join(dir, "no-such-token");
+  try {
+    // Under the old order resolveHost ran first and this run failed on
+    // the missing token file; the sessions file's own error must win.
+    const v = assertError(await run(["enrich", "--url", "wss://rig.example", "--token-file", missingToken, "--sessions-file", f["bad.json"], "--json"]), "usage");
+    assert.match(v.message as string, /sessions file is not valid JSON/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("classifyError: a bare errno+path (state dir, token file) is host-error, not usage", () => {

@@ -114,9 +114,13 @@ export async function resolveDirectToken(tokenFile: string | undefined, env: Nod
   if (tokenFile !== undefined) {
     try { value = await readFile(tokenFile, "utf8"); }
     catch (e) {
-      const errno = (e as { code?: unknown } | null)?.code;
-      if (errno === "ENOENT" || errno === "EISDIR" || errno === "ENOTDIR") throw new CliError("usage", `--token-file ${tokenFile}: ${(e as Error).message}`);
-      throw e;
+      // Every read failure is a usage error naming the file — not just
+      // the not-there family (ENOENT/EISDIR/ENOTDIR): a permissions
+      // failure, a symlink loop, or any other errno is the caller's
+      // bad input in exactly the same way, on every path that resolves
+      // a token (direct, bind-token, health's rig token). Letting the
+      // raw errno escape would classify it host-error downstream.
+      throw new CliError("usage", `--token-file ${tokenFile}: ${(e as Error).message}`);
     }
     source = "token-file"; where = `--token-file ${tokenFile}`;
   } else if (env[TOKEN_ENV] !== undefined) {

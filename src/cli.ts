@@ -330,13 +330,9 @@ async function cmdEnrich(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
   const arg = argOf(rest);
   const sessionsFile = arg("--sessions-file"), outFile = arg("--out");
-  const host = await resolveHost(rest);
-  let token: Secret | undefined; let targets: TunnelInfo[] = [];
-  if (host.kind === "tunnel") {
-    token = await access();
-    const list = await tunnels.listAgentHostTunnels(token);
-    targets = host.sel ? [pick(list, host.sel)] : list.filter(isOnline);
-  }
+  // The sessions file is caller input: read and parse it BEFORE the
+  // host is resolved, so a bad file is a usage error ahead of any
+  // token load, sign-in read, or host work — not discovered after.
   let onlyExternalKeys: Set<string> | undefined;
   if (sessionsFile) {
     const sessionsText = await readCallerFile("--sessions-file", sessionsFile);
@@ -346,6 +342,13 @@ async function cmdEnrich(rest: string[], out: Output): Promise<void> {
     onlyExternalKeys = new Set((rows as ({ externalKey?: unknown } | null)[]).map((r) => r?.externalKey).filter((k): k is string => typeof k === "string" && !!k));
     if (!onlyExternalKeys.size) throw usageError(`no externalKeys in ${sessionsFile}`, `no externalKeys in ${sessionsFile}`);
     out.line(`targeted enrich: ${onlyExternalKeys.size} sessions from ${sessionsFile}`);
+  }
+  const host = await resolveHost(rest);
+  let token: Secret | undefined; let targets: TunnelInfo[] = [];
+  if (host.kind === "tunnel") {
+    token = await access();
+    const list = await tunnels.listAgentHostTunnels(token);
+    targets = host.sel ? [pick(list, host.sel)] : list.filter(isOnline);
   }
   const record: Record<string, EnrichmentEntry> = {};
   const hosts: Array<{ host: string; tunnelId: string; online: boolean } & Partial<EnrichCounts>> = [];
@@ -1552,14 +1555,12 @@ function withRollup(e: unknown, rollup: StateRollup): unknown {
 }
 /** health's rig token (--token-file, else AHP_DEVTUNNEL_TOKEN), resolved
  *  only when one is configured. Any problem with a configured token is a
- *  usage error before any I/O — never a silent fall back to no token. */
+ *  usage error before any I/O — never a silent fall back to no token.
+ *  resolveDirectToken already maps every token-file problem (missing,
+ *  unreadable, empty, malformed) to usage, so health needs no mapping
+ *  of its own. */
 async function healthToken(tokenFile: string | undefined): Promise<Secret> {
-  try { return (await resolveDirectToken(tokenFile)).token; }
-  catch (e) {
-    if (e instanceof CliError) throw e;
-    const errno = (e as { code?: unknown } | null)?.code;
-    throw new CliError("usage", `--token-file ${tokenFile}: unreadable (${typeof errno === "string" ? errno : "read error"})`);
-  }
+  return (await resolveDirectToken(tokenFile)).token;
 }
 /** One rig: direct transport (Bearer, or none for a loopback literal),
  *  initialize, done — open + initialize bounded by RIG_TIMEOUT_MS. */
@@ -1651,6 +1652,17 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     reportError(out, e);
   }
 }
+/** The dir getter for a run's ActionAttempt. Mutating commands get the
+ *  creating stateDir(): their intent/outcome lines must land, and the
+ *  state dir is theirs to create. health is read-only and creates no
+ *  state directory, so it gets the pure resolution instead: an envelope
+ *  refusal on a machine with no state dir fails the log append with
+ *  ENOENT — surfaced by ActionAttempt's loud ACTION LOG WRITE FAILED
+ *  warning — rather than creating the directory just to log itself.
+ *  The refusal's class and the run's exit are untouched either way. */
+export function attemptDirFor(cmd: string): string {
+  return cmd === "health" ? resolveStateDir().dir : stateDir();
+}
 async function dispatch(cmd: string | undefined, rest: string[], out: Output): Promise<void> {
   // --help / --version: exit 0, no gates, no state dir created, no I/O.
   if (cmd === undefined || HELP.has(cmd)) {
@@ -1669,7 +1681,7 @@ async function dispatch(cmd: string | undefined, rest: string[], out: Output): P
   // Action log: every live mutation attempt, and every envelope refusal
   // (any command), gets an entry; see src/action-log.ts.
   const live = MUTATING_COMMANDS.has(cmd) && !rest.includes("--dry-run");
-  const a = new ActionAttempt(cmd, () => stateDir(), undefined, () => activePolicy !== null);
+  const a = new ActionAttempt(cmd, () => attemptDirFor(cmd), undefined, () => activePolicy !== null);
   attempt = a;
   const ref = targetRefOf(rest);
   a.host = ref ? hostScopeOf(ref) : null;

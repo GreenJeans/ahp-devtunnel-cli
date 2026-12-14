@@ -71,6 +71,17 @@ ahp-devtunnel-cli --help      # every command and flag
 From a git checkout instead: `npm install`, then `npm run cli -- <command>`
 (runs `src/` via tsx), or `npm run build && node dist/cli.js <command>`.
 
+## JSON output and error codes
+
+Commands that accept `--json` print exactly one JSON value on stdout;
+the human text goes to stderr. A failure prints
+`{"error": <code>, "message": <text>}` on stdout and exits nonzero
+(1, or 2 for wait/spawn-send settle timeouts). The codes are a fixed
+set — never extend it without updating this list and the code in the
+same change (a test pins the two against each other):
+
+Error codes (fixed set): `usage`, `disconnected`, `gate-disabled`, `not-allowlisted`, `sha-mismatch`, `title-mismatch`, `host-error`, `timeout`, `registration-failed`, `xdev-refused`, `core-unresolved`, `core-hash-mismatch`
+
 ## More
 
 - [docs/details.md](docs/details.md): why this exists, the full safety model, the state directory, the full command reference, direct connection mode, the JSON output contract, send modes, compatibility, and tests
