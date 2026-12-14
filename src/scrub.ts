@@ -29,3 +29,38 @@ export function scrubSecrets(text: string): string {
     `${name}${nameQuote}${sep}${valueQuote}${scheme ?? ""}${REDACTED}`);
   return out;
 }
+
+/** `--name value` / `-name value`: a CLI flag whose name ends in a secret
+ *  word (SECRET_NAME), whitespace, then a value that is not another flag —
+ *  a double- or single-quoted string (to its closing quote) or a bare word. */
+const FLAG_VALUE_RE = new RegExp(`(?<![A-Za-z0-9_-])(-{1,2}${SECRET_NAME})(?=\\s)(\\s+)("[^"\\n]*"|'[^'\\n]*'|[^\\s"'\\-][^\\s"']*)`, "gi");
+/** `scheme://userinfo@`: userinfo is the run before `@` with no `/ ? # @`
+ *  or whitespace; an optional `:password` part. */
+const USERINFO_RE = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s/?#@:"']+)(?::([^\s/?#@"']*))?@/gi;
+/** Schemes whose bare user part is a login name, not a credential. */
+const LOGIN_USER_SCHEMES = new Set(["ssh://", "git+ssh://", "ssh+git://", "sftp://", "scp://"]);
+
+/** Redact secrets in a command line (attend's gate-event `command_shape`).
+ *  Everything `scrubSecrets` redacts, plus two command-line shapes:
+ *  - a secret-named flag with a space-separated value: `--token v`,
+ *    `--password "a b"`, `-api-key v` → the value is redacted. The flag name
+ *    must END in a secret word (`--token-file x`, `--max-tokens 5` are kept);
+ *    a following `-…` is another flag and is kept.
+ *  - URI userinfo: `scheme://user:pass@` → `scheme://user:[REDACTED]@`;
+ *    a bare `scheme://user@` → `scheme://[REDACTED]@`, except for
+ *    ssh/sftp/scp schemes, where the user is a login name (`ssh://git@…`).
+ *  Boundary (not redacted): attached short-flag values (`-pSECRET`), a
+ *  secret passed positionally or via a flag whose name does not end in a
+ *  secret word, `user@host` without a scheme, and secrets inside files or
+ *  env the command reads. Idempotent. */
+export function scrubCommandLine(text: string): string {
+  let out = text.replace(USERINFO_RE, (m, scheme: string, user: string, pass: string | undefined) => {
+    if (pass !== undefined) return `${scheme}${user}:${REDACTED}@`;
+    return LOGIN_USER_SCHEMES.has(scheme.toLowerCase()) ? m : `${scheme}${REDACTED}@`;
+  });
+  out = scrubSecrets(out);
+  return out.replace(FLAG_VALUE_RE, (_m, flag: string, ws: string, value: string) => {
+    const q = value[0] === '"' || value[0] === "'" ? value[0] : "";
+    return `${flag}${ws}${q}${REDACTED}${q}`;
+  });
+}
