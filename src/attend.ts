@@ -362,14 +362,22 @@ export function subprocessAnswerRunner(cliEntry: string, targetArgs: string[], t
 // when attend first observes it, `gate_escalated` at the same moment when
 // attend's decision is escalate (and later, when an in-envelope answer
 // fails and attend escalates it, classification `escalated:answer-failed`),
-// and `gate_resolved` when the gate is no longer open on a read. Emission
+// and `gate_resolved` when the gate is no longer open on a read — or, in
+// its place, `gate_died` when attend escalated the gate, nothing answered
+// it, and the read that shows it gone shows its session settled (the turn
+// ended with the gate unanswered). Once every gate attend tracked on a turn
+// has closed and a read shows the session settled, one `turn_ended`
+// carries that turn's gate history; it is an observation, not a verdict —
+// a turn that ended right after an answered gate and one that continued
+// both emit it, and the record (activity seen after the last gate) is what
+// tells them apart. Emission
 // is append-only and failure-isolated: appends are queued off the answer
 // path (never awaited by it) and an append failure is logged, never thrown.
 // Events change nothing about what attend answers or how.
 
 export const GATE_EVENT_VERSION = 1;
 export const COMMAND_SHAPE_MAX = 500;
-export type GateEventType = "gate_opened" | "gate_escalated" | "gate_resolved";
+export type GateEventType = "gate_opened" | "gate_escalated" | "gate_resolved" | "gate_died";
 /** How a gate cleared, best-known from attend's own reads; `unknown` when
  *  attend cannot tell (never guessed). */
 export type GateResolvedHow = "answered-by-attend" | "escalated" | "session-surface" | "session-gone" | "unknown";
@@ -389,6 +397,64 @@ export interface GateEvent {
   wait_ms: number | null;
   /** gate_resolved only; null on the other types. */
   how: GateResolvedHow | null;
+}
+
+/** One gate's line in a turn_ended history. */
+export interface TurnGateHistory {
+  gateId: string;
+  kind: string;
+  classification: string;
+  /** The gate's closing event. */
+  end: "gate_resolved" | "gate_died";
+  /** gate_resolved's `how`; null for gate_died. */
+  how: GateResolvedHow | null;
+  answerer: GateEventAnswerer;
+  wait_ms: number;
+  /** When attend wrote the closing event. */
+  closedAt: string;
+}
+/** Turn-end observation, in the gate-event/1 envelope: `gate` carries the
+ *  turn identity (gateId/kind null); the gate-level fields are null. */
+export interface TurnEndedEvent {
+  v: typeof GATE_EVENT_VERSION;
+  ts: string;
+  type: "turn_ended";
+  gate: { target: string; sessionUri: string; turnId: string; gateId: null; kind: null };
+  command_shape: null;
+  classification: null;
+  answerer: null;
+  wait_ms: null;
+  how: null;
+  turn: {
+    /** The settled status the turn end was observed on. */
+    status: string;
+    firstGateOpenedAt: string;
+    lastGateClosedAt: string;
+    /** Reads after the last gate closed that showed the session still
+     *  active (0 = the next look already showed it settled: no
+     *  continuation observed, to one poll's resolution). */
+    activeReadsAfterLastGate: number;
+    /** Active turn ids those reads showed (the same turn continuing, or a
+     *  new one), in first-seen order. */
+    activeTurnIdsAfterLastGate: string[];
+  };
+  /** Every gate attend tracked on the turn, in open order. */
+  history: TurnGateHistory[];
+}
+export type GateStreamEvent = GateEvent | TurnEndedEvent;
+
+/** A session is settled when it has no active turn and its status is idle
+ *  or error. `unknown` (and any other status) is never read as settled. */
+export function sessionSettled(st: { status: string; activeTurnId: string | null } | undefined): boolean {
+  return st !== undefined && st.activeTurnId === null && (st.status === "idle" || st.status === "error");
+}
+
+/** A gate that dies with its turn: attend escalated it and nothing of
+ *  attend's answered it (no answer sent, or the answer verb refused before
+ *  dispatch). An unverified/errored dispatch may be what cleared the gate,
+ *  so it never reads as died. */
+export function diesWithTurn(f: OpenGateFacts): boolean {
+  return f.escalated && (f.answered === null || f.answered === "refused");
 }
 
 /** Gate identity G (the dedupe key for gate_opened). */
@@ -439,12 +505,12 @@ export function resolutionOf(f: OpenGateFacts, sessionPresent: boolean | null): 
   return f.escalated ? { how: "escalated", answerer: "session-surface" } : { how: "session-surface", answerer: "session-surface" };
 }
 
-export interface GateEventSink { emit: (ev: GateEvent) => void; flush: () => Promise<void> }
+export interface GateEventSink { emit: (ev: GateStreamEvent) => void; flush: () => Promise<void> }
 
 /** Append-only JSONL sink (0600). `emit` never throws and never blocks:
  *  lines are queued in order on a promise chain; a failed append calls
  *  `onError` (itself guarded) and the chain continues. */
-export function fileGateEventSink(path: string, onError: (err: Error, ev: GateEvent) => void): GateEventSink {
+export function fileGateEventSink(path: string, onError: (err: Error, ev: GateStreamEvent) => void): GateEventSink {
   let chain: Promise<void> = Promise.resolve();
   return {
     emit: (ev) => {
@@ -473,6 +539,10 @@ export interface CycleRead {
    *  presence unknown (a cleared gate resolves with how `unknown`, unless
    *  attend answered it). */
   presence?: { readable: string[]; unreadable: string[]; complete: boolean };
+  /** Per readable session: its status and active turn id, for gate_died /
+   *  turn_ended only (sessionSettled). A session absent here has no settle
+   *  facts this cycle: none of its gates die and none of its turns end. */
+  sessionStates?: Record<string, { status: string; activeTurnId: string | null }>;
 }
 
 export interface AttendDeps {
@@ -539,7 +609,7 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
   });
   // Gate events: failure-isolated — an emission error goes to the action
   // log (and the log stream), never up into the loop.
-  const onEmitError = (err: Error, ev: GateEvent) => {
+  const onEmitError = (err: Error, ev: GateStreamEvent) => {
     log(`gate-event: ${ev.type} emit failed for session=${ev.gate.sessionUri} gate=${ev.gate.gateId}: ${err.message}`);
     try {
       appendFileSync(actionLog, JSON.stringify({ at: now().toISOString(), target: d.target, gateEventError: { type: ev.type, sessionUri: ev.gate.sessionUri, turnId: ev.gate.turnId, gateId: ev.gate.gateId, file: d.policy.gateEventFile, message: err.message } }) + "\n", { mode: STATE_FILE_MODE });
@@ -551,6 +621,20 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
   const emit = (type: GateEventType, o: OpenGate, extra: Partial<Pick<GateEvent, "answerer" | "wait_ms" | "how">> = {}) => {
     const ev: GateEvent = { v: GATE_EVENT_VERSION, ts: now().toISOString(), type, gate: o.gate, command_shape: o.commandShape, classification: o.classification, answerer: null, wait_ms: null, how: null, ...extra };
     try { sink.emit(ev); } catch (e) { onEmitError(e as Error, ev); }
+    return ev;
+  };
+  // Turn records for turn_ended: every gate attend opened on a turn, until
+  // a read shows the session settled with all of them closed. Dedupe: one
+  // turn_ended per turn identity per run.
+  interface TurnRec { sessionUri: string; turnId: string; firstOpenedMs: number; gates: Map<string, TurnGateHistory | null>; lastClosedMs: number; activeReads: number; activeTurnIds: string[] }
+  const turns = new Map<string, TurnRec>();
+  const turnsEnded = new Set<string>();
+  const turnKeyOf = (uri: string, turnId: string) => `${d.target}|${uri}|${turnId}`;
+  const closeGate = (gid: string, og: OpenGate, ev: GateEvent) => {
+    const t = turns.get(turnKeyOf(og.gate.sessionUri, og.gate.turnId));
+    if (!t || !t.gates.has(gid)) return;
+    t.gates.set(gid, { gateId: og.gate.gateId, kind: og.gate.kind, classification: og.classification, end: ev.type === "gate_died" ? "gate_died" : "gate_resolved", how: ev.how, answerer: ev.answerer, wait_ms: ev.wait_ms ?? 0, closedAt: ev.ts });
+    t.lastClosedMs = Date.parse(ev.ts);
   };
   const record = (a: Omit<AttendAction, "at" | "target">) => {
     appendAttendAction(d.stateDir, { at: now().toISOString(), target: d.target, ...a });
@@ -601,6 +685,12 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
               commandShape: g.commandShape ?? null, classification: classificationOf(dec), answered: null, escalated: !dec.answer,
             };
             open.set(gid, og);
+            const tk = turnKeyOf(s.uri, g.turnId);
+            if (!turnsEnded.has(tk)) {
+              let t = turns.get(tk);
+              if (!t) { t = { sessionUri: s.uri, turnId: g.turnId, firstOpenedMs: og.openedMs, gates: new Map(), lastClosedMs: og.openedMs, activeReads: 0, activeTurnIds: [] }; turns.set(tk, t); }
+              t.gates.set(gid, null);
+            }
             emit("gate_opened", og, { answerer: dec.answer ? "attend" : null });
             if (!dec.answer) emit("gate_escalated", og);
           }
@@ -645,18 +735,51 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
           beat();
         }
       }
-      // gate_resolved for every open gate this read no longer shows.
+      // gate_resolved (or gate_died) for every open gate this read no longer shows.
       const pres = read.presence;
       const readable = pres ? new Set(pres.readable) : null;
       const unreadable = pres ? new Set(pres.unreadable) : null;
+      const states = read.sessionStates ?? {};
       for (const [gid, og] of open) {
         if (openNow.has(gid)) continue;
         const uri = og.gate.sessionUri;
         if (unreadable?.has(uri)) continue; // unread this cycle: still open as far as attend knows
         const present = readable?.has(uri) ? true : pres?.complete ? false : null;
-        const r = resolutionOf(og, present);
         open.delete(gid);
-        emit("gate_resolved", og, { answerer: r.answerer, how: r.how, wait_ms: Math.max(0, now().getTime() - og.openedMs) });
+        const wait_ms = Math.max(0, now().getTime() - og.openedMs);
+        if (present === true && sessionSettled(states[uri]) && diesWithTurn(og)) {
+          // Escalated, unanswered, and the turn is over: the gate died with it.
+          closeGate(gid, og, emit("gate_died", og, { answerer: null, wait_ms }));
+          continue;
+        }
+        const r = resolutionOf(og, present);
+        closeGate(gid, og, emit("gate_resolved", og, { answerer: r.answerer, how: r.how, wait_ms }));
+      }
+      // turn_ended for every tracked turn whose gates have all closed, once
+      // a read shows its session settled; active reads after the last gate
+      // closed are counted (the continuation, visible in the record).
+      for (const [tk, t] of turns) {
+        if ([...t.gates.values()].some((h) => h === null)) continue;
+        const uri = t.sessionUri;
+        if (unreadable?.has(uri)) continue;
+        if (!readable?.has(uri) && pres?.complete) { turns.delete(tk); continue; } // session gone: its gates said so
+        const st = states[uri];
+        if (st === undefined) continue; // no settle facts this cycle
+        if (!sessionSettled(st)) {
+          t.activeReads++;
+          if (st.activeTurnId !== null && !t.activeTurnIds.includes(st.activeTurnId)) t.activeTurnIds.push(st.activeTurnId);
+          continue;
+        }
+        turns.delete(tk);
+        turnsEnded.add(tk);
+        const ev: TurnEndedEvent = {
+          v: GATE_EVENT_VERSION, ts: now().toISOString(), type: "turn_ended",
+          gate: { target: d.target, sessionUri: uri, turnId: t.turnId, gateId: null, kind: null },
+          command_shape: null, classification: null, answerer: null, wait_ms: null, how: null,
+          turn: { status: st.status, firstGateOpenedAt: new Date(t.firstOpenedMs).toISOString(), lastGateClosedAt: new Date(t.lastClosedMs).toISOString(), activeReadsAfterLastGate: t.activeReads, activeTurnIdsAfterLastGate: t.activeTurnIds },
+          history: [...t.gates.values()].filter((h): h is TurnGateHistory => h !== null),
+        };
+        try { sink.emit(ev); } catch (e) { onEmitError(e as Error, ev); }
       }
       lastCycle = { at: now().toISOString(), ok: true, sessions: read.sessions, waiting: read.waiting.length, decisions: made };
       beat();
