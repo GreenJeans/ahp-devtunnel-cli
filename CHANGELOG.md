@@ -25,6 +25,23 @@
   is logged to the action log and never blocks an answer. The 20 s poll
   stays.
 
+### Lane core pin: xdev-core 0.2.0 (single emission path)
+
+- **`xdev-core.pin` now binds xdev-core 0.2.0** (interface `xdev-core/1`,
+  unchanged; digest `757b7211…8f8f`). The lane core now sends every
+  lane-file write through one gated append, which re-checks the charter gate
+  on every call. That covers entries, checkpoints and the Registrar's
+  rule-of-two records, so a checkpoint or a record is refused after a
+  charter exit or a revocation, exactly as an entry is. Three core files
+  changed (the interface module, the lane module, the rule-of-two module).
+  A 0.1.0 core now refuses with `core-hash-mismatch`. Install the 0.2.0
+  core with the core's own install target.
+- **Registrar contract note:** the rule-of-two book writes its settlement
+  and refused-expired records only when it is given the own lane's charter
+  gate. Without one it writes none, failing closed. The test fixture
+  Registrar now hands its book the gate it already serves through
+  `gate-read`.
+
 ### Build registration: host class is declared, never guessed from a name
 
 - **A build's host class now comes from a declaration, not from the

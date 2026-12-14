@@ -1,0 +1,11 @@
+# Test fixtures carry fake curl Authorization headers on purpose: the
+# secret-scrubber tests and the gate-record fixtures need realistic
+# shapes with placeholder values. Allow the curl-auth-header rule in
+# those fixture files only.
+[[allowlists]]
+description = "Fake Authorization headers in test fixtures (scrubber + gate-record tests)"
+rules = ["curl-auth-header"]
+paths = [
+  '''test/attend\.test\.ts''',
+  '''test/term\.test\.ts''',
+]

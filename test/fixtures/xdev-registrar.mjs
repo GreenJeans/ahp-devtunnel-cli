@@ -62,12 +62,20 @@ const fileRegister = {
   bindingsFor: (d, a) => register().bindings.filter((b) => b.domain === d && b.agent_id === a),
 };
 
+// The own lane's charter gate, read from the same gate.json as `gate-read`, live on every call. The core's rule-of-two book writes its
+// Registrar records (settlement, refused-expired) only through the core's single gated append (xdev-core 0.2.0), so it is given the
+// gate explicitly. Without one, the core defaults to a closed gate and the book writes no record at all.
+const gate = {
+  recordFor: (q) => readJson("gate.json", { exited: false, records: [] }).records.find((r) => r.endorsement.subject_domain === q.from_domain && r.endorsement.agent_id === q.from_agent && r.endorsement.counterparty.domain === q.to_domain && r.endorsement.counterparty.agent_id === q.to_agent && r.endorsement.action_classes.includes(q.action_class)),
+  exited: () => readJson("gate.json", { exited: false, records: [] }).exited === true,
+};
+
 function book(input) {
   mkdirSync(join(store, "book"), { recursive: true });
   return new x.ProposalBook({
     domain: meta.domain, agent_id: meta.agent_id, counterpartyDomain: meta.counterparty_domain, ticketDomain: meta.ticket_domain,
     register: fileRegister, attestations: new x.AttestationBook(pins, input.attestations_dir), tickets: x.NO_TICKETS,
-    ownLaneDir: input.own_lane, registrar: key, stateDir: join(store, "book"), clock: () => input.now,
+    ownLaneDir: input.own_lane, registrar: key, gate, stateDir: join(store, "book"), clock: () => input.now,
   });
 }
 

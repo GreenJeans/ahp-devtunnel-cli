@@ -105,7 +105,10 @@ ticket = keyed ticket over "<hostScope>\n<sessionUri>\n<gateId>\n" + <answer fil
 Tickets are keyed (an HMAC under a per-install secret), single-use,
 and expire 15 minutes after they are minted, so a ticket cannot be
 computed by hand. Mint one with the dry-run: `answer ... --dry-run`
-prints the ticket to present on the live run.
+prints the ticket to present on the live run. For the operator
+workflow — why tickets cannot be staged ahead of an approval, the
+two-ticket `send` recipe, and what each refusal means — see
+"Ticket workflow for operators" in details.md.
 
 The host scope names the host the answer is approved for:
 
