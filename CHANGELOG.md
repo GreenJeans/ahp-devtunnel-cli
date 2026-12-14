@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+### Attend: gate lifecycle events (emission; polling unchanged)
+
+- **Attend now records each gate it sees as events.** It writes them as
+  JSONL to `gate-events.jsonl` in the state dir (path override: policy
+  key `gateEventFile`, which must stay inside the state dir), using
+  schema `gate-event/1` (the `v: 1` field is the schema tag). Each gate gets one
+  `gate_opened` when attend first sees it, a `gate_escalated` at the same
+  moment when attend's decision is escalate, and a `gate_resolved` when
+  it clears. The resolve event's `how`/`answerer` are taken only from
+  attend's own reads, and are `unknown` when attend cannot tell. This
+  lets a subscriber route an escalation as soon as attend's poll sees it,
+  instead of waiting for a person to notice. `gate_opened` is once per
+  gate per attend run; subscribers dedupe by gate identity.
+- **Turn deaths are now recorded.** A `gate_died` event replaces
+  `gate_resolved` when attend escalated a gate, attend saw no answer to
+  it, and the gate is gone with its turn over — the session settled, or a
+  new turn already running. `gate_died` means "attend saw no answer", not
+  "nothing answered it". A `turn_ended` event is written once per turn,
+  when the turn is over after all of that turn's gates have closed. It carries the turn's gate history and any activity seen
+  after the last gate, so a router can tell "answered but the turn never
+  continued" apart from a turn that carried on.
+- Dry-run events carry `"dry_run": true`; the heartbeat and the attend
+  result name the gate event file (`gateEventFile`).
+- The event file is confined: each append refuses a symlink, a file
+  outside the state dir, a file not owned by attend's user, or a
+  group/other-writable file. `command_shape` is redacted by a
+  command-line scrubber (secret-named flags with spaced values and URI
+  userinfo included); its boundary is documented in docs/details.md.
+- Answering is unchanged: same policy, same ticketed `answer` path, same
+  payload. Emission is append-only and failure-isolated. A failed append
+  is logged to the action log and never blocks an answer. The 20 s poll
+  stays: gate discovery is still poll-based. Consuming the host's follow
+  stream (with an alarmed fallback when it degrades to polling) is a
+  separate follow-on.
+
 ### Lane core pin: xdev-core 0.2.0 (single emission path)
 
 - **`xdev-core.pin` now binds xdev-core 0.2.0** (interface `xdev-core/1`,

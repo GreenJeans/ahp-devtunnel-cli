@@ -30,10 +30,12 @@
  *  not built here). */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, existsSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync, appendFileSync } from "node:fs";
+import { chmodSync, closeSync, constants as fsConstants, existsSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync, appendFileSync } from "node:fs";
+import { open as openFile, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { CliError } from "./json-output.js";
+import { scrubCommandLine } from "./scrub.js";
 import { STATE_FILE_MODE } from "./state-dir.js";
 
 // ---- policy --------------------------------------------------------------
@@ -42,6 +44,8 @@ export const ATTEND_POLICY_FILE = "attend-policy.json";
 export const ATTEND_POLICY_ENV = "AHP_ATTEND_POLICY";
 export const ATTEND_ACTIONS_FILE = "attend-actions.jsonl";
 export const DEFAULT_HEARTBEAT_FILE = "attend-heartbeat.json";
+/** Gate lifecycle events, JSONL in the state dir by default. */
+export const DEFAULT_GATE_EVENT_FILE = "gate-events.jsonl";
 export const DEFAULT_CADENCE_S = 20;
 /** F-d: a reader treats the driver as dead past this many cadences. */
 export const DEAD_AFTER_CADENCES = 3;
@@ -76,9 +80,13 @@ export interface AttendPolicy {
   cadenceS: number;
   /** Absolute heartbeat path (policy `heartbeat`, relative to the state dir). */
   heartbeat: string;
+  /** Absolute gate-event JSONL path (policy `gateEventFile`, relative to
+   *  the state dir). Confined: it must resolve inside the state dir (P-1);
+   *  every append re-checks it (see appendGateEventLine). */
+  gateEventFile: string;
 }
 
-const POLICY_KEYS = new Set(["sessions", "escalateDefault", "cadenceS", "heartbeat"]);
+const POLICY_KEYS = new Set(["sessions", "escalateDefault", "cadenceS", "heartbeat", "gateEventFile"]);
 const ENTRY_KEYS = new Set(["answer", "humanTicketed"]);
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -112,8 +120,16 @@ export function parseAttendPolicy(text: string, path: string, stateDirPath: stri
   }
   if (raw.cadenceS !== undefined && !(typeof raw.cadenceS === "number" && Number.isInteger(raw.cadenceS) && raw.cadenceS >= 1)) throw bad(`"cadenceS" must be a positive integer (seconds)`);
   if (raw.heartbeat !== undefined && !(typeof raw.heartbeat === "string" && raw.heartbeat.trim())) throw bad(`"heartbeat" must be a non-empty path`);
+  if (raw.gateEventFile !== undefined && !(typeof raw.gateEventFile === "string" && raw.gateEventFile.trim())) throw bad(`"gateEventFile" must be a non-empty path`);
   const hb = (raw.heartbeat as string | undefined) ?? DEFAULT_HEARTBEAT_FILE;
-  return { path, sessions, escalateDefault: true, cadenceS: (raw.cadenceS as number | undefined) ?? DEFAULT_CADENCE_S, heartbeat: isAbsolute(hb) ? hb : join(stateDirPath, hb) };
+  const ge = (raw.gateEventFile as string | undefined) ?? DEFAULT_GATE_EVENT_FILE;
+  const root = resolve(stateDirPath);
+  const geAbs = resolve(root, ge);
+  if (!geAbs.startsWith(root + sep)) throw bad(`"gateEventFile" must be a path inside the state dir (${root}); got "${ge}" — the gate event file is confined to the state dir`);
+  return {
+    path, sessions, escalateDefault: true, cadenceS: (raw.cadenceS as number | undefined) ?? DEFAULT_CADENCE_S,
+    heartbeat: isAbsolute(hb) ? hb : join(stateDirPath, hb), gateEventFile: geAbs,
+  };
 }
 
 /** Load the policy for `attend`: absent is a loud refusal (no policy = no
@@ -214,6 +230,9 @@ export interface Heartbeat {
   dryRun: boolean;
   policy: string;
   actionLog: string;
+  /** The gate event file this driver appends to (policy `gateEventFile`,
+   *  resolved), so a collector can find a non-default path. */
+  gateEventFile: string;
   cycles: number;
   /** The CLI version the running driver was started from. */
   version: string;
@@ -343,11 +362,261 @@ export function subprocessAnswerRunner(cliEntry: string, targetArgs: string[], t
   };
 }
 
+// ---- gate events (emitted by attend itself, at decision time) ---------------
+//
+// Every gate attend observes gets lifecycle events appended to the gate
+// event file (schema `gate-event/1`, one JSON object per line):
+// `gate_opened` once per gate identity G (target|sessionUri|turnId|gateId)
+// per attend run (a restart re-emits it for a still-open gate; subscribers
+// dedupe by G) when attend first observes it, `gate_escalated` at the same moment when
+// attend's decision is escalate (and later, when an in-envelope answer
+// fails and attend escalates it, classification `escalated:answer-failed`),
+// and `gate_resolved` when the gate is no longer open on a read — or, in
+// its place, `gate_died` when attend escalated the gate, attend saw no
+// answer to it, and the read that shows it gone shows its turn over — the
+// session settled, or a different turn active (turnOver). `gate_died`
+// means "attend saw no answer", never "nothing answered it". Once every
+// gate attend tracked on a turn has closed and a read shows that turn
+// over, one `turn_ended`
+// carries that turn's gate history; it is an observation, not a verdict —
+// a turn that ended right after an answered gate and one that continued
+// both emit it, and the record (activity seen after the last gate) is what
+// tells them apart. Emission
+// is append-only and failure-isolated: appends are queued off the answer
+// path (never awaited by it) and an append failure is logged, never thrown.
+// Events change nothing about what attend answers or how.
+
+/** The envelope's `v`. `v: 1` IS the `gate-event/1` schema tag — there
+ *  is no separate `schema` field; additive fields (e.g. `dry_run`) keep
+ *  v at 1. */
+export const GATE_EVENT_VERSION = 1;
+export const COMMAND_SHAPE_MAX = 500;
+export type GateEventType = "gate_opened" | "gate_escalated" | "gate_resolved" | "gate_died";
+/** How a gate cleared, best-known from attend's own reads; `unknown` when
+ *  attend cannot tell (never guessed). */
+export type GateResolvedHow = "answered-by-attend" | "escalated" | "session-surface" | "session-gone" | "unknown";
+export type GateEventAnswerer = "attend" | "session-surface" | "unknown" | null;
+export interface GateEvent {
+  v: typeof GATE_EVENT_VERSION;
+  ts: string;
+  type: GateEventType;
+  gate: { target: string; sessionUri: string; turnId: string; gateId: string; kind: string };
+  /** Tool-confirmation gates: the command string (secret-scrubbed, first
+   *  COMMAND_SHAPE_MAX chars); null for every other kind. */
+  command_shape: string | null;
+  /** in-envelope | escalated:<basis> | kind-excluded | human-ticketed. */
+  classification: string;
+  /** gate_opened: the INTENDED answerer from attend's decision, before any
+   *  answer exists — `attend` for an in-envelope gate, else null; it is
+   *  not a claim that anything answered. gate_resolved: who cleared the
+   *  gate, best-known (resolutionOf). gate_escalated / gate_died: null. */
+  answerer: GateEventAnswerer;
+  /** opened→resolved delta on gate_resolved; null otherwise. */
+  wait_ms: number | null;
+  /** gate_resolved only; null on the other types. */
+  how: GateResolvedHow | null;
+  /** Present (always `true`) only on events attend emits in dry-run mode,
+   *  where no answer will ever be sent; absent otherwise. Additive within
+   *  gate-event/1. */
+  dry_run?: true;
+}
+
+/** One gate's line in a turn_ended history. */
+export interface TurnGateHistory {
+  gateId: string;
+  kind: string;
+  classification: string;
+  /** The gate's closing event. */
+  end: "gate_resolved" | "gate_died";
+  /** gate_resolved's `how`; null for gate_died. */
+  how: GateResolvedHow | null;
+  answerer: GateEventAnswerer;
+  wait_ms: number;
+  /** When attend wrote the closing event. */
+  closedAt: string;
+}
+/** Turn-end observation, in the gate-event/1 envelope: `gate` carries the
+ *  turn identity (gateId/kind null); the gate-level fields are null. */
+export interface TurnEndedEvent {
+  v: typeof GATE_EVENT_VERSION;
+  ts: string;
+  type: "turn_ended";
+  gate: { target: string; sessionUri: string; turnId: string; gateId: null; kind: null };
+  command_shape: null;
+  classification: null;
+  answerer: null;
+  wait_ms: null;
+  how: null;
+  turn: {
+    /** The session status on the read the turn end was observed on: a
+     *  settled status (`idle`/`error`), or — when a different turn was
+     *  already active on that read (turnReplaced) — that read's status. */
+    status: string;
+    firstGateOpenedAt: string;
+    lastGateClosedAt: string;
+    /** Reads after the last gate closed (or on which it closed) that
+     *  showed the session still active — the same turn continuing, or a
+     *  new turn replacing it (the read that ends the turn by replacement
+     *  counts). 0 = the next look already showed it settled: no
+     *  continuation observed, to one poll's resolution. Reset whenever a
+     *  gate on the turn opens or closes, so it counts only activity after
+     *  the turn's LAST gate. */
+    activeReadsAfterLastGate: number;
+    /** Active turn ids those reads showed (the same turn continuing, or a
+     *  new one), in first-seen order. */
+    activeTurnIdsAfterLastGate: string[];
+  };
+  /** Every gate attend tracked on the turn, in open order. */
+  history: TurnGateHistory[];
+  /** As GateEvent.dry_run. */
+  dry_run?: true;
+}
+export type GateStreamEvent = GateEvent | TurnEndedEvent;
+
+/** A session is settled when it has no active turn and its status is idle
+ *  or error. `unknown` (and any other status) is never read as settled. */
+export function sessionSettled(st: { status: string; activeTurnId: string | null } | undefined): boolean {
+  return st !== undefined && st.activeTurnId === null && (st.status === "idle" || st.status === "error");
+}
+
+/** The session's active turn is a DIFFERENT turn than `turnId`: that turn
+ *  has ended even though the session is not settled (a new turn started
+ *  within one poll). Any status; null activeTurnId never counts. */
+export function turnReplaced(st: { activeTurnId: string | null } | undefined, turnId: string): boolean {
+  return st !== undefined && st.activeTurnId !== null && st.activeTurnId !== turnId;
+}
+
+/** The gate's turn is over on this read: the session settled, or another
+ *  turn replaced it (P-3/R1-1). */
+export function turnOver(st: { status: string; activeTurnId: string | null } | undefined, turnId: string): boolean {
+  return sessionSettled(st) || turnReplaced(st, turnId);
+}
+
+/** A gate that dies with its turn: attend escalated it and attend saw no
+ *  answer to it (attend sent none, or the answer verb refused before
+ *  dispatch). An unverified/errored dispatch may be what cleared the gate,
+ *  so it never reads as died. `gate_died` means "attend saw no answer" —
+ *  never "nothing answered it": an answer attend cannot see (a surface
+ *  answer in the same poll the turn ended) is not excluded. */
+export function diesWithTurn(f: OpenGateFacts): boolean {
+  return f.escalated && (f.answered === null || f.answered === "refused");
+}
+
+/** Gate identity G (the dedupe key for gate_opened). The dedupe holds per
+ *  attend RUN: a restarted attend re-emits gate_opened for a gate still
+ *  open, so subscribers dedupe by G. */
+export function gateIdentity(target: string, sessionUri: string, turnId: string, gateId: string): string {
+  return `${target}|${sessionUri}|${turnId}|${gateId}`;
+}
+
+/** Attend's decision in the event vocabulary (reuses DecisionBasis). */
+export function classificationOf(dec: Pick<Decision, "answer" | "basis">): string {
+  if (dec.answer) return "in-envelope";
+  if (dec.basis === "kind-excluded" || dec.basis === "human-ticketed") return dec.basis;
+  return `escalated:${dec.basis}`;
+}
+
+/** The command string of a tool-confirmation gate (its `toolInput`: the
+ *  string itself, or an object's `command` string, else its JSON), scrubbed
+ *  by scrubCommandLine and truncated; null for other kinds or no input.
+ *  The redaction boundary is scrubCommandLine's (src/scrub.ts): what it
+ *  names as not redacted can reach the event file. */
+export function commandShapeOf(g: { kind: string; toolInput?: unknown }): string | null {
+  if (g.kind !== ANSWERABLE_KIND || g.toolInput === undefined || g.toolInput === null) return null;
+  // Total: this runs inside the composed read, where a throw would turn a
+  // readable session into a read error — an unrenderable input is null.
+  try {
+    const ti = g.toolInput;
+    const raw = typeof ti === "string" ? ti : isObj(ti) && typeof ti.command === "string" ? ti.command : JSON.stringify(ti);
+    return typeof raw === "string" ? scrubCommandLine(raw).slice(0, COMMAND_SHAPE_MAX) : null;
+  } catch { return null; }
+}
+
+/** What attend knows about one open gate, for its resolve attribution. */
+export interface OpenGateFacts {
+  /** The answer verb's result for attend's answer (null = attend sent none). */
+  answered: AnswerOutcome["result"] | null;
+  /** Attend escalated (or, in dry-run, would have escalated) this gate. */
+  escalated: boolean;
+}
+
+/** `how` + `answerer` for a gate no longer open. `sessionPresent`: true =
+ *  the session was read this cycle and the gate is gone from it; false =
+ *  the session is absent from a complete listing; null = unknown. */
+export function resolutionOf(f: OpenGateFacts, sessionPresent: boolean | null): { how: GateResolvedHow; answerer: Exclude<GateEventAnswerer, null> } {
+  if (f.answered === "ok") return { how: "answered-by-attend", answerer: "attend" };
+  if (sessionPresent === false) return { how: "session-gone", answerer: "unknown" };
+  // Dispatched with an unverified or errored outcome: attend's own answer
+  // may be what cleared it — cannot tell.
+  if (f.answered === "unknown" || f.answered === "error") return { how: "unknown", answerer: "unknown" };
+  if (sessionPresent === null) return { how: "unknown", answerer: "unknown" };
+  // The session is live, attend did not answer, the gate is gone.
+  return f.escalated ? { how: "escalated", answerer: "session-surface" } : { how: "session-surface", answerer: "session-surface" };
+}
+
+export interface GateEventSink { emit: (ev: GateStreamEvent) => void; flush: () => Promise<void> }
+
+/** Append one line to the gate event file, confined to the state dir
+ *  (P-1). Checked on EVERY append, so a swap after start is caught too:
+ *  - the file's directory, symlinks resolved, is inside the state dir
+ *    (also symlinks resolved);
+ *  - the file is opened O_NOFOLLOW (a symlink at the path is refused) and
+ *    created 0600 if absent;
+ *  - the opened file is a regular file, owned by this process's user, and
+ *    not group- or other-writable.
+ *  Any failed check throws before a byte is written. */
+export async function appendGateEventLine(path: string, stateDir: string, line: string): Promise<void> {
+  const realRoot = await realpath(stateDir);
+  const realParent = await realpath(dirname(path));
+  if (realParent !== realRoot && !realParent.startsWith(realRoot + sep)) throw new Error(`gate event file ${path}: its directory resolves to ${realParent}, outside the state dir ${realRoot} — refusing to append`);
+  const fh = await openFile(path, fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | (fsConstants.O_NOFOLLOW ?? 0), STATE_FILE_MODE);
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) throw new Error(`gate event file ${path} is not a regular file — refusing to append`);
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) throw new Error(`gate event file ${path} is owned by uid ${st.uid}, not this user (${process.getuid()}) — refusing to append`);
+    if ((st.mode & 0o022) !== 0) throw new Error(`gate event file ${path} is group/other-writable (mode ${(st.mode & 0o777).toString(8)}) — refusing to append`);
+    await fh.write(line);
+  } finally { await fh.close(); }
+}
+
+/** Append-only JSONL sink (0600), confined to the state dir (see
+ *  appendGateEventLine). `emit` never throws and never blocks: lines are
+ *  queued in order on a promise chain; a failed append calls `onError`
+ *  (itself guarded) and the chain continues. */
+export function fileGateEventSink(path: string, stateDir: string, onError: (err: Error, ev: GateStreamEvent) => void): GateEventSink {
+  let chain: Promise<void> = Promise.resolve();
+  return {
+    emit: (ev) => {
+      let line: string;
+      try { line = JSON.stringify(ev) + "\n"; } catch (e) { try { onError(e as Error, ev); } catch { /* isolated */ } return; }
+      chain = chain.then(() => appendGateEventLine(path, stateDir, line)).catch((e: unknown) => { try { onError(e as Error, ev); } catch { /* isolated */ } });
+    },
+    flush: () => chain,
+  };
+}
+
 // ---- the watch loop --------------------------------------------------------
 
-export interface ObservedGate { kind: string; id: string; turnId: string }
+export interface ObservedGate {
+  kind: string; id: string; turnId: string;
+  /** Gate-event command_shape (commandShapeOf); absent = null. */
+  commandShape?: string | null;
+}
 export interface ObservedSession { uri: string; gates: ObservedGate[] }
-export interface CycleRead { sessions: number; waiting: ObservedSession[]; host?: { label: string; source: string } }
+export interface CycleRead {
+  sessions: number; waiting: ObservedSession[]; host?: { label: string; source: string };
+  /** Session presence this cycle, for gate_resolved attribution only:
+   *  `readable` = read OK, `unreadable` = enumerated but the read failed
+   *  (its gates are left open, not resolved), `complete` = the host
+   *  listing succeeded (so absence means the session is gone). Absent =
+   *  presence unknown (a cleared gate resolves with how `unknown`, unless
+   *  attend answered it). */
+  presence?: { readable: string[]; unreadable: string[]; complete: boolean };
+  /** Per readable session: its status and active turn id, for gate_died /
+   *  turn_ended only (sessionSettled). A session absent here has no settle
+   *  facts this cycle: none of its gates die and none of its turns end. */
+  sessionStates?: Record<string, { status: string; activeTurnId: string | null }>;
+}
 
 export interface AttendDeps {
   policy: AttendPolicy;
@@ -369,8 +638,10 @@ export interface AttendDeps {
   now?: () => Date;
   log?: (line: string) => void;
   signal?: AbortSignal;
+  /** Gate-event sink override (tests); default appends to policy.gateEventFile. */
+  gateEvents?: GateEventSink;
 }
-export interface AttendSummary { cycles: number; decisions: Record<DecisionName, number>; failedCycles: number; actionLog: string; heartbeat: string }
+export interface AttendSummary { cycles: number; decisions: Record<DecisionName, number>; failedCycles: number; actionLog: string; heartbeat: string; gateEventFile: string }
 
 const defaultSleep = (ms: number, signal: AbortSignal) => new Promise<void>((r) => {
   if (signal.aborted) return r();
@@ -406,9 +677,42 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
   const host = { ...d.host };
   const beat = (state: Heartbeat["state"] = "running") => writeHeartbeat(d.policy.heartbeat, {
     kind: "attend", host: host.label, hostSource: host.source, target: d.target, lastBeat: now().toISOString(), cadenceS: d.policy.cadenceS,
-    pid: process.pid, startedAt, state, dryRun: d.dryRun, policy: d.policy.path, actionLog, cycles,
+    pid: process.pid, startedAt, state, dryRun: d.dryRun, policy: d.policy.path, actionLog, gateEventFile: d.policy.gateEventFile, cycles,
     version: d.version ?? "unknown", alert: shaMismatchStreak >= STALE_REGIME_STREAK ? STALE_TICKET_REGIME : null, lastCycle,
   });
+  // Gate events: failure-isolated — an emission error goes to the action
+  // log (and the log stream), never up into the loop.
+  const onEmitError = (err: Error, ev: GateStreamEvent) => {
+    log(`gate-event: ${ev.type} emit failed for session=${ev.gate.sessionUri} gate=${ev.gate.gateId}: ${err.message}`);
+    try {
+      appendFileSync(actionLog, JSON.stringify({ at: now().toISOString(), target: d.target, gateEventError: { type: ev.type, sessionUri: ev.gate.sessionUri, turnId: ev.gate.turnId, gateId: ev.gate.gateId, file: d.policy.gateEventFile, message: err.message } }) + "\n", { mode: STATE_FILE_MODE });
+    } catch { /* the log line above stands */ }
+  };
+  const sink = d.gateEvents ?? fileGateEventSink(d.policy.gateEventFile, d.stateDir, onEmitError);
+  interface OpenGate extends OpenGateFacts { openedMs: number; gate: GateEvent["gate"]; commandShape: string | null; classification: string }
+  const open = new Map<string, OpenGate>();
+  // W3: events from a dry run carry `dry_run: true` (absent otherwise).
+  const dryMark: { dry_run?: true } = d.dryRun ? { dry_run: true } : {};
+  const emit = (type: GateEventType, o: OpenGate, extra: Partial<Pick<GateEvent, "answerer" | "wait_ms" | "how">> = {}) => {
+    const ev: GateEvent = { v: GATE_EVENT_VERSION, ts: now().toISOString(), type, gate: o.gate, command_shape: o.commandShape, classification: o.classification, answerer: null, wait_ms: null, how: null, ...extra, ...dryMark };
+    try { sink.emit(ev); } catch (e) { onEmitError(e as Error, ev); }
+    return ev;
+  };
+  // Turn records for turn_ended: every gate attend opened on a turn, until
+  // a read shows the session settled with all of them closed. Dedupe: one
+  // turn_ended per turn identity per run.
+  interface TurnRec { sessionUri: string; turnId: string; firstOpenedMs: number; gates: Map<string, TurnGateHistory | null>; lastClosedMs: number; activeReads: number; activeTurnIds: string[] }
+  const turns = new Map<string, TurnRec>();
+  const turnsEnded = new Set<string>();
+  const turnKeyOf = (uri: string, turnId: string) => `${d.target}|${uri}|${turnId}`;
+  const closeGate = (gid: string, og: OpenGate, ev: GateEvent) => {
+    const t = turns.get(turnKeyOf(og.gate.sessionUri, og.gate.turnId));
+    if (!t || !t.gates.has(gid)) return;
+    t.gates.set(gid, { gateId: og.gate.gateId, kind: og.gate.kind, classification: og.classification, end: ev.type === "gate_died" ? "gate_died" : "gate_resolved", how: ev.how, answerer: ev.answerer, wait_ms: ev.wait_ms ?? 0, closedAt: ev.ts });
+    t.lastClosedMs = Date.parse(ev.ts);
+    // P-4: only activity after the turn's LAST gate counts.
+    t.activeReads = 0; t.activeTurnIds = [];
+  };
   const record = (a: Omit<AttendAction, "at" | "target">) => {
     appendAttendAction(d.stateDir, { at: now().toISOString(), target: d.target, ...a });
     decisions[a.decision]++;
@@ -436,6 +740,9 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
         continue;
       }
       let made = 0;
+      // Every gate open on this read (complete before any answer runs, so
+      // an aborted cycle cannot mistake an unvisited gate for a cleared one).
+      const openNow = new Set(read.waiting.flatMap((s) => s.gates.map((g) => gateIdentity(d.target, s.uri, g.turnId, g.id))));
       for (const s of read.waiting) {
         for (const g of s.gates) {
           if (signal.aborted) break;
@@ -445,6 +752,27 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
           made++;
           const dec = decideGate(d.policy, s.uri, g.kind);
           const base = { sessionUri: s.uri, gateId: g.id, turnId: g.turnId, kind: g.kind, policyEntry: dec.policyEntry };
+          // gate_opened once per G (a deferred gate re-decided on a later
+          // cycle is already open), before attend acts on the decision.
+          const gid = gateIdentity(d.target, s.uri, g.turnId, g.id);
+          let og = open.get(gid);
+          if (!og) {
+            og = {
+              openedMs: now().getTime(), gate: { target: d.target, sessionUri: s.uri, turnId: g.turnId, gateId: g.id, kind: g.kind },
+              commandShape: g.commandShape ?? null, classification: classificationOf(dec), answered: null, escalated: !dec.answer,
+            };
+            open.set(gid, og);
+            const tk = turnKeyOf(s.uri, g.turnId);
+            if (!turnsEnded.has(tk)) {
+              let t = turns.get(tk);
+              if (!t) { t = { sessionUri: s.uri, turnId: g.turnId, firstOpenedMs: og.openedMs, gates: new Map(), lastClosedMs: og.openedMs, activeReads: 0, activeTurnIds: [] }; turns.set(tk, t); }
+              t.gates.set(gid, null);
+              // P-4: a new gate on the turn restarts the after-last-gate count.
+              t.activeReads = 0; t.activeTurnIds = [];
+            }
+            emit("gate_opened", og, { answerer: dec.answer ? "attend" : null });
+            if (!dec.answer) emit("gate_escalated", og);
+          }
           if (!dec.answer) { record({ ...base, decision: d.dryRun ? "would-escalate" : "escalated", basis: dec.basis, answerOutcome: null }); beat(); continue; }
           if (d.dryRun) { record({ ...base, decision: "would-answer", basis: dec.basis, answerOutcome: null }); beat(); continue; }
           const ticketSha256 = d.ticketFor(s.uri, g.id, ATTEND_ANSWER_PAYLOAD);
@@ -477,8 +805,65 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
           }
           record({ ...base, decision: "answered", basis: dec.basis, answerOutcome: outcome });
           if (outcome.result !== "ok") record({ ...base, decision: "escalated", basis: "answer-failed", answerOutcome: outcome });
+          og.answered = outcome.result;
+          if (outcome.result !== "ok") {
+            og.escalated = true;
+            og.classification = classificationOf({ answer: false, basis: "answer-failed" });
+            emit("gate_escalated", og);
+          }
           beat();
         }
+      }
+      // gate_resolved (or gate_died) for every open gate this read no longer shows.
+      const pres = read.presence;
+      const readable = pres ? new Set(pres.readable) : null;
+      const unreadable = pres ? new Set(pres.unreadable) : null;
+      const states = read.sessionStates ?? {};
+      for (const [gid, og] of open) {
+        if (openNow.has(gid)) continue;
+        const uri = og.gate.sessionUri;
+        if (unreadable?.has(uri)) continue; // unread this cycle: still open as far as attend knows
+        const present = readable?.has(uri) ? true : pres?.complete ? false : null;
+        open.delete(gid);
+        const wait_ms = Math.max(0, now().getTime() - og.openedMs);
+        if (present === true && turnOver(states[uri], og.gate.turnId) && diesWithTurn(og)) {
+          // Escalated, attend saw no answer, and the turn is over (settled,
+          // or replaced by another turn within the poll): the gate died with it.
+          closeGate(gid, og, emit("gate_died", og, { answerer: null, wait_ms }));
+          continue;
+        }
+        const r = resolutionOf(og, present);
+        closeGate(gid, og, emit("gate_resolved", og, { answerer: r.answerer, how: r.how, wait_ms }));
+      }
+      // turn_ended for every tracked turn whose gates have all closed, once
+      // a read shows the turn over — the session settled, or a different
+      // turn active (P-3); active reads after the last gate closed are
+      // counted (the continuation, visible in the record).
+      for (const [tk, t] of turns) {
+        if ([...t.gates.values()].some((h) => h === null)) continue;
+        const uri = t.sessionUri;
+        if (unreadable?.has(uri)) continue;
+        if (!readable?.has(uri) && pres?.complete) { turns.delete(tk); continue; } // session gone: its gates said so
+        const st = states[uri];
+        if (st === undefined) continue; // no settle facts this cycle
+        const settled = sessionSettled(st);
+        if (!settled) {
+          // Active: the same turn continuing, or another turn replacing it.
+          t.activeReads++;
+          if (st.activeTurnId !== null && !t.activeTurnIds.includes(st.activeTurnId)) t.activeTurnIds.push(st.activeTurnId);
+          if (!turnReplaced(st, t.turnId)) continue; // still this turn
+        }
+        turns.delete(tk);
+        turnsEnded.add(tk);
+        const ev: TurnEndedEvent = {
+          v: GATE_EVENT_VERSION, ts: now().toISOString(), type: "turn_ended",
+          gate: { target: d.target, sessionUri: uri, turnId: t.turnId, gateId: null, kind: null },
+          command_shape: null, classification: null, answerer: null, wait_ms: null, how: null,
+          turn: { status: st.status, firstGateOpenedAt: new Date(t.firstOpenedMs).toISOString(), lastGateClosedAt: new Date(t.lastClosedMs).toISOString(), activeReadsAfterLastGate: t.activeReads, activeTurnIdsAfterLastGate: t.activeTurnIds },
+          history: [...t.gates.values()].filter((h): h is TurnGateHistory => h !== null),
+          ...dryMark,
+        };
+        try { sink.emit(ev); } catch (e) { onEmitError(e as Error, ev); }
       }
       lastCycle = { at: now().toISOString(), ok: true, sessions: read.sessions, waiting: read.waiting.length, decisions: made };
       beat();
@@ -486,7 +871,8 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
       await sleep(d.policy.cadenceS * 1000, signal);
     }
   } finally {
+    try { await sink.flush(); } catch { /* emission is failure-isolated */ }
     try { beat("stopped"); } catch { /* best effort on the way out */ }
   }
-  return { cycles, decisions, failedCycles, actionLog, heartbeat: d.policy.heartbeat };
+  return { cycles, decisions, failedCycles, actionLog, heartbeat: d.policy.heartbeat, gateEventFile: d.policy.gateEventFile };
 }

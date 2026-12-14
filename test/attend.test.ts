@@ -9,7 +9,7 @@
  *  direct mode, as in sessions.test.ts. */
 import { test, mock, before, after } from "node:test"; import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os"; import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { IncomingMessage } from "node:http";
@@ -22,8 +22,10 @@ import {
   ATTEND_ACTIONS_FILE, ATTEND_ANSWER_PAYLOAD, ATTEND_POLICY_ENV, ATTEND_POLICY_FILE, DEFAULT_CADENCE_S, DEFAULT_HEARTBEAT_FILE,
   STALE_TICKET_REGIME, acquireLock, answerArgv, decideGate, heartbeatDead, isHumanTicketed, lockFileFor, outcomeFromAnswerJson, parseAttendPolicy,
   resolvePolicyPath, runAttendLoop, type AnswerOutcome, type AnswerRequest, type AttendAction, type Heartbeat,
+  COMMAND_SHAPE_MAX, DEFAULT_GATE_EVENT_FILE, classificationOf, commandShapeOf, resolutionOf, type GateEvent, type OpenGateFacts, type GateStreamEvent, type TurnEndedEvent, diesWithTurn, sessionSettled, turnReplaced, turnOver, appendGateEventLine,
 } from "../src/attend.js";
 import { composeStatus, deriveAnswerer } from "../src/session-status.js";
+import { scrubCommandLine } from "../src/scrub.js";
 
 const ROOT_TMP = mkdtempSync(join(tmpdir(), "ahp-cli-attend-"));
 delete process.env[TOKEN_ENV];
@@ -221,6 +223,378 @@ test("runAttendLoop: consecutive sha-mismatch refusals trip STALE-TICKET-REGIME 
   assert.equal(reset.logs.some((l) => l.includes(STALE_TICKET_REGIME)), false);
 });
 
+// ---- gate events ---------------------------------------------------------------
+
+type Read = Awaited<ReturnType<Parameters<typeof runAttendLoop>[0]["read"]>>;
+const okOutcome = (req: AnswerRequest): AnswerOutcome => ({ result: "ok", code: null, exitCode: 0, verified: true, resolution: "running", message: null, ticketSha256: req.ticketSha256 });
+/** Drive the loop over a fake tracker sequence (one read per cycle) and
+ *  return the gate-event lines, the action lines, and the answer calls. */
+async function runSequence(policyJson: unknown, seq: Read[], opts: { answer?: (req: AnswerRequest) => Promise<AnswerOutcome>; dryRun?: boolean; gateEventFile?: string; prepare?: (dir: string) => void } = {}) {
+  const dir = mkdtempSync(join(ROOT_TMP, "ge-"));
+  opts.prepare?.(dir);
+  const policy = parseAttendPolicy(JSON.stringify({ ...(policyJson as object), ...(opts.gateEventFile ? { gateEventFile: opts.gateEventFile } : {}) }), join(dir, "p.json"), dir);
+  let clock = Date.parse("2026-12-14T17:00:00.000Z");
+  let i = 0;
+  const calls: AnswerRequest[] = []; const logs: string[] = [];
+  const summary = await runAttendLoop({
+    policy, target: "ws://h:1", stateDir: dir, dryRun: opts.dryRun ?? false, maxCycles: seq.length, sleep: async () => { clock += 20_000; },
+    read: async () => seq[i++],
+    ticketFor: (s, g, p) => `ticket:${s}:${g}:${p}`,
+    answer: async (req) => { calls.push(req); return (opts.answer ?? (async (r) => okOutcome(r)))(req); },
+    host: { label: "box", source: "config" }, now: () => new Date(clock), log: (l) => logs.push(l),
+  });
+  const evFile = policy.gateEventFile;
+  const events = existsSync(evFile) && lstatSync(evFile).isFile() ? readFileSync(evFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as GateEvent) : [];
+  const actionsPath = join(dir, ATTEND_ACTIONS_FILE);
+  const actions = existsSync(actionsPath) ? readFileSync(actionsPath, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, any>) : [];
+  return { dir, policy, events, actions, calls, logs, summary };
+}
+const COVER_ALL = { sessions: { "*": { answer: ["tool-confirmation"] } } };
+const tc = (id: string, toolInput?: unknown) => ({ kind: "tool-confirmation", id, turnId: "t1", commandShape: commandShapeOf({ kind: "tool-confirmation", toolInput }) });
+const sess = (uri: string, ...gates: ReturnType<typeof tc>[]): Read => ({ sessions: 1, waiting: gates.length ? [{ uri, gates }] : [], presence: { readable: [uri], unreadable: [], complete: true } });
+
+test("gate events: policy gateEventFile — default in the state dir, relative override, confined to the state dir (P-1), empty refused", () => {
+  assert.equal(parseAttendPolicy(JSON.stringify({ sessions: {} }), "/p", "/state").gateEventFile, join("/state", DEFAULT_GATE_EVENT_FILE));
+  assert.equal(DEFAULT_GATE_EVENT_FILE, "gate-events.jsonl");
+  assert.equal(parseAttendPolicy(JSON.stringify({ sessions: {}, gateEventFile: "ev/x.jsonl" }), "/p", "/state").gateEventFile, join("/state", "ev/x.jsonl"));
+  assert.equal(parseAttendPolicy(JSON.stringify({ sessions: {}, gateEventFile: "/state/ev.jsonl" }), "/p", "/state").gateEventFile, "/state/ev.jsonl", "an absolute path inside the state dir is accepted");
+  // Outside the state dir: refused at parse (no valid policy, no attend).
+  for (const bad of ["/var/ev.jsonl", "../ev.jsonl", "ev/../../ev.jsonl", "/state-other/ev.jsonl", "/state", "."]) {
+    assert.throws(() => parseAttendPolicy(JSON.stringify({ sessions: {}, gateEventFile: bad }), "/p", "/state"), /"gateEventFile" must be a path inside the state dir/, bad);
+  }
+  assert.throws(() => parseAttendPolicy(JSON.stringify({ sessions: {}, gateEventFile: "" }), "/p", "/s"), /"gateEventFile" must be a non-empty path/);
+});
+
+test("gate events (P-1): every append is confined — symlinked file, symlinked directory escape, group/other-writable file, non-regular file are refused before a byte is written", async () => {
+  const outside = mkdtempSync(join(ROOT_TMP, "ge-outside-"));
+  const victim = join(outside, "victim.txt");
+  const run = (prepare: (dir: string) => void, gateEventFile = "gate-events.jsonl") => runSequence(COVER_ALL, [sess("ahp-session:/p1", tc("tc-p1", "ls")), sess("ahp-session:/p1")], { prepare, gateEventFile });
+  // Symlink at the file path → O_NOFOLLOW refuses; the target is untouched.
+  writeFileSync(victim, "orig\n");
+  const link = await run((dir) => symlinkSync(victim, join(dir, "gate-events.jsonl")));
+  assert.equal(readFileSync(victim, "utf8"), "orig\n", "symlink target never appended to");
+  assert.deepEqual(link.actions.filter((a) => a.gateEventError).map((a) => a.gateEventError.type), ["gate_opened", "gate_resolved"]);
+  assert.equal(link.calls.length, 1, "answering unaffected");
+  // A subdirectory that is a symlink out of the state dir → refused (realpath check).
+  const sub = await run((dir) => symlinkSync(outside, join(dir, "ev")), "ev/out.jsonl");
+  assert.equal(existsSync(join(outside, "out.jsonl")), false, "nothing created outside the state dir");
+  assert.match(sub.actions.find((a) => a.gateEventError)?.gateEventError.message, /outside the state dir/);
+  // Group/other-writable existing file → refused, file unchanged.
+  let gw = "";
+  const wr = await run((dir) => { gw = join(dir, "gate-events.jsonl"); writeFileSync(gw, ""); chmodSync(gw, 0o666); });
+  assert.equal(readFileSync(gw, "utf8"), "");
+  assert.match(wr.actions.find((a) => a.gateEventError)?.gateEventError.message, /group\/other-writable/);
+  // A FIFO / directory at the path → refused (not a regular file / EISDIR).
+  const isdir = await run((dir) => mkdirSync(join(dir, "gate-events.jsonl")));
+  assert.equal(isdir.actions.filter((a) => a.gateEventError).length, 2);
+  // The happy path still works and the file is 0600, owned by us.
+  const ok = await run(() => {});
+  assert.deepEqual(ok.events.map((e) => e.type), ["gate_opened", "gate_resolved"]);
+  const st = statSync(ok.policy.gateEventFile);
+  assert.equal(st.mode & 0o777, 0o600);
+  if (process.getuid) assert.equal(st.uid, process.getuid());
+  // Direct: appendGateEventLine refuses a path whose directory is outside the state dir.
+  await assert.rejects(appendGateEventLine(join(outside, "x.jsonl"), ok.dir, "{}\n"), /outside the state dir/);
+  assert.equal(existsSync(join(outside, "x.jsonl")), false);
+});
+
+test("gate events (a): in-envelope tool-confirmation → gate_opened + gate_resolved answered-by-attend; answer payload unchanged", async () => {
+  const r = await runSequence(COVER_ALL, [sess("ahp-session:/a", tc("tc-1", "npm test")), sess("ahp-session:/a")]);
+  assert.deepEqual(r.events.map((e) => e.type), ["gate_opened", "gate_resolved"]);
+  const [o, z] = r.events;
+  assert.deepEqual(o, {
+    v: 1, ts: "2026-12-14T17:00:00.000Z", type: "gate_opened",
+    gate: { target: "ws://h:1", sessionUri: "ahp-session:/a", turnId: "t1", gateId: "tc-1", kind: "tool-confirmation" },
+    command_shape: "npm test", classification: "in-envelope", answerer: "attend", wait_ms: null, how: null,
+  });
+  assert.deepEqual([z.how, z.answerer, z.classification, z.wait_ms, z.command_shape], ["answered-by-attend", "attend", "in-envelope", 20_000, "npm test"]);
+  // Answering is untouched: one ticketed answer with the exact bytes.
+  assert.deepEqual(r.calls, [{ sessionUri: "ahp-session:/a", gateId: "tc-1", payloadText: ATTEND_ANSWER_PAYLOAD, ticketSha256: `ticket:ahp-session:/a:tc-1:${ATTEND_ANSWER_PAYLOAD}` }]);
+  assert.deepEqual(r.actions.map((a) => [a.decision, a.basis]), [["answered", "policy-covered"]]);
+  assert.equal(statSync(r.policy.gateEventFile).mode & 0o777, 0o600);
+});
+
+test("gate events (b): out-of-envelope gate → gate_opened + gate_escalated (escalated:<basis>), not answered; resolves as escalated via the session surface", async () => {
+  const strict = { sessions: { "ahp-session:/other": { answer: ["tool-confirmation"] } } };
+  const r = await runSequence(strict, [sess("ahp-session:/b", tc("tc-2", "rm -rf build")), sess("ahp-session:/b")]);
+  assert.equal(r.calls.length, 0);
+  assert.deepEqual(r.events.map((e) => [e.type, e.classification, e.answerer, e.how]), [
+    ["gate_opened", "escalated:session-uncovered", null, null],
+    ["gate_escalated", "escalated:session-uncovered", null, null],
+    ["gate_resolved", "escalated:session-uncovered", "session-surface", "escalated"],
+  ]);
+  assert.equal(r.events[0].ts, r.events[1].ts, "the opened/escalated pair is appended at the same moment");
+  const kindUnc = await runSequence({ sessions: { "*": { answer: [] } } }, [sess("ahp-session:/b", tc("tc-3", "ls"))]);
+  assert.deepEqual(kindUnc.events.map((e) => [e.type, e.classification]), [["gate_opened", "escalated:kind-uncovered"], ["gate_escalated", "escalated:kind-uncovered"]]);
+  const human = await runSequence({ sessions: { "*": { answer: ["tool-confirmation"], humanTicketed: true } } }, [sess("ahp-session:/b", tc("tc-4", "ls"))]);
+  assert.deepEqual(human.events.map((e) => [e.type, e.classification]), [["gate_opened", "human-ticketed"], ["gate_escalated", "human-ticketed"]]);
+  assert.equal(human.calls.length, 0);
+});
+
+test("gate events (c): input-kind gate → gate_opened + gate_escalated (kind-excluded), command_shape null, never answered — even when the policy lists input", async () => {
+  const pol = { sessions: { "*": { answer: ["tool-confirmation", "input"] } } };
+  const r = await runSequence(pol, [{ sessions: 1, waiting: [{ uri: "ahp-session:/c", gates: [{ kind: "input", id: "rq-1", turnId: "t1", commandShape: commandShapeOf({ kind: "input", toolInput: "x" }) }] }] }]);
+  assert.equal(r.calls.length, 0);
+  assert.deepEqual(r.events.map((e) => [e.type, e.classification, e.command_shape, e.gate.kind]), [
+    ["gate_opened", "kind-excluded", null, "input"],
+    ["gate_escalated", "kind-excluded", null, "input"],
+  ]);
+});
+
+test("gate events (d): the same gate across 3 polls → exactly one gate_opened (and one gate_escalated)", async () => {
+  const seen = sess("ahp-session:/d", tc("tc-5", "make"));
+  const r = await runSequence({ sessions: {} }, [seen, seen, seen]);
+  assert.equal(r.events.filter((e) => e.type === "gate_opened").length, 1);
+  assert.equal(r.events.filter((e) => e.type === "gate_escalated").length, 1);
+  assert.equal(r.events.filter((e) => e.type === "gate_resolved").length, 0, "still open: no resolve");
+  // A gate-disabled deferral re-decides the gate on later cycles: still one gate_opened.
+  let n = 0;
+  const deferred = await runSequence(COVER_ALL, [sess("ahp-session:/d", tc("tc-6", "make")), sess("ahp-session:/d", tc("tc-6", "make")), sess("ahp-session:/d", tc("tc-6", "make")), sess("ahp-session:/d")], {
+    answer: async (req) => (++n < 3 ? { result: "refused", code: "gate-disabled", exitCode: 1, verified: null, resolution: null, message: "held", ticketSha256: req.ticketSha256 } : okOutcome(req)),
+  });
+  assert.equal(deferred.calls.length, 3);
+  assert.deepEqual(deferred.events.map((e) => [e.type, e.how]), [["gate_opened", null], ["gate_resolved", "answered-by-attend"]]);
+  assert.equal(deferred.events[1].wait_ms, 60_000);
+});
+
+test("gate events: a failed in-envelope answer emits gate_escalated (escalated:answer-failed) at the escalation", async () => {
+  const r = await runSequence(COVER_ALL, [sess("ahp-session:/f", tc("tc-7", "git push")), sess("ahp-session:/f")], {
+    answer: async (req) => ({ result: "refused", code: "not-allowlisted", exitCode: 1, verified: null, resolution: null, message: "m", ticketSha256: req.ticketSha256 }),
+  });
+  assert.deepEqual(r.events.map((e) => [e.type, e.classification, e.answerer, e.how]), [
+    ["gate_opened", "in-envelope", "attend", null],
+    ["gate_escalated", "escalated:answer-failed", null, null],
+    ["gate_resolved", "escalated:answer-failed", "session-surface", "escalated"],
+  ]);
+});
+
+test("gate events: resolve attribution is best-known, never guessed (resolutionOf table + presence from the read)", async () => {
+  const table: [OpenGateFacts, boolean | null, string, string][] = [
+    [{ answered: "ok", escalated: false }, true, "answered-by-attend", "attend"],
+    [{ answered: "ok", escalated: false }, null, "answered-by-attend", "attend"],
+    [{ answered: null, escalated: true }, false, "session-gone", "unknown"],
+    [{ answered: "unknown", escalated: true }, true, "unknown", "unknown"],
+    [{ answered: "error", escalated: true }, true, "unknown", "unknown"],
+    [{ answered: "refused", escalated: true }, true, "escalated", "session-surface"],
+    [{ answered: null, escalated: true }, null, "unknown", "unknown"],
+    [{ answered: null, escalated: false }, true, "session-surface", "session-surface"],
+  ];
+  for (const [f, p, how, answerer] of table) assert.deepEqual(resolutionOf(f, p), { how, answerer }, JSON.stringify([f, p]));
+  const g = tc("tc-8", "ls");
+  // Session absent from a complete listing → session-gone.
+  const gone = await runSequence({ sessions: {} }, [sess("ahp-session:/g", g), { sessions: 0, waiting: [], presence: { readable: [], unreadable: [], complete: true } }]);
+  assert.deepEqual(gone.events.at(-1)?.how, "session-gone");
+  // Unreadable this cycle → not resolved; listing failed → unknown.
+  const unread = await runSequence({ sessions: {} }, [sess("ahp-session:/g", g), { sessions: 1, waiting: [], presence: { readable: [], unreadable: ["ahp-session:/g"], complete: true } }, { sessions: 0, waiting: [], presence: { readable: [], unreadable: [], complete: false } }]);
+  assert.deepEqual(unread.events.map((e) => [e.type, e.how, e.wait_ms]), [["gate_opened", null, null], ["gate_escalated", null, null], ["gate_resolved", "unknown", 40_000]]);
+  // No presence facts at all → unknown.
+  const nopres = await runSequence({ sessions: {} }, [sess("ahp-session:/g", g), { sessions: 1, waiting: [] }]);
+  assert.equal(nopres.events.at(-1)?.how, "unknown");
+  // A failed read cycle resolves nothing.
+  const dir = mkdtempSync(join(ROOT_TMP, "ge-fail-"));
+  const policy = parseAttendPolicy(JSON.stringify({ sessions: {} }), join(dir, "p.json"), dir);
+  let i = 0;
+  await runAttendLoop({ policy, target: "ws://h:1", stateDir: dir, dryRun: false, maxCycles: 2, sleep: async () => {}, read: async () => { if (i++ === 1) throw new Error("socket closed"); return sess("ahp-session:/g", g); }, ticketFor: () => "t", answer: async () => { throw new Error("no"); }, host: { label: null, source: "x" } });
+  assert.deepEqual(readFileSync(policy.gateEventFile, "utf8").trim().split("\n").map((l) => (JSON.parse(l) as GateEvent).type), ["gate_opened", "gate_escalated"]);
+});
+
+/** A read with settle facts: `st` is the session's status + active turn. */
+const withState = (uri: string, st: { status: string; activeTurnId: string | null }, ...gates: ReturnType<typeof tc>[]): Read => ({ ...sess(uri, ...gates), sessionStates: { [uri]: st } });
+const SETTLED = { status: "idle", activeTurnId: null };
+const PARKED = { status: "input_needed", activeTurnId: "t1" };
+const RUNNING = { status: "in_progress", activeTurnId: "t1" };
+const asStream = (evs: GateEvent[]) => evs as unknown as GateStreamEvent[];
+
+test("gate_died: escalated gate + session settles without the gate clearing → exactly one gate_died; answered and still-open gates emit none", async () => {
+  const U = "ahp-session:/dead";
+  const r = await runSequence({ sessions: {} }, [withState(U, PARKED, tc("tc-d1", "git push")), withState(U, SETTLED), withState(U, SETTLED), withState(U, SETTLED)]);
+  assert.equal(r.calls.length, 0, "answering unchanged: nothing sent");
+  const died = r.events.filter((e) => e.type === "gate_died");
+  assert.equal(died.length, 1);
+  assert.deepEqual(died[0], {
+    v: 1, ts: "2026-12-14T17:00:20.000Z", type: "gate_died",
+    gate: { target: "ws://h:1", sessionUri: U, turnId: "t1", gateId: "tc-d1", kind: "tool-confirmation" },
+    command_shape: "git push", classification: "escalated:session-uncovered", answerer: null, wait_ms: 20_000, how: null,
+  });
+  assert.equal(r.events.filter((e) => e.type === "gate_resolved").length, 0, "gate_died is the gate's closing event, in place of gate_resolved");
+  // Answered by attend, then settled: resolved, never died.
+  const ans = await runSequence(COVER_ALL, [withState(U, PARKED, tc("tc-d2", "npm test")), withState(U, SETTLED)]);
+  assert.deepEqual(ans.events.filter((e) => (e.type as string) !== "turn_ended").map((e) => [e.type, e.how]), [["gate_opened", null], ["gate_resolved", "answered-by-attend"]]);
+  // Escalated and still open (session parked on it) across reads: none.
+  const still = await runSequence({ sessions: {} }, [withState(U, PARKED, tc("tc-d3", "make")), withState(U, PARKED, tc("tc-d3", "make")), withState(U, PARKED, tc("tc-d3", "make"))]);
+  assert.deepEqual(still.events.map((e) => e.type), ["gate_opened", "gate_escalated"]);
+  // Escalated, then cleared while the turn keeps running (answered on the session surface): resolved, not died.
+  const cont = await runSequence({ sessions: {} }, [withState(U, PARKED, tc("tc-d4", "make")), withState(U, RUNNING), withState(U, SETTLED)]);
+  assert.deepEqual(cont.events.filter((e) => (e.type as string) !== "turn_ended").map((e) => [e.type, e.how]), [["gate_opened", null], ["gate_escalated", null], ["gate_resolved", "escalated"]]);
+  // input (kind-excluded) dies the same way; classification is the gate's own.
+  const inp = await runSequence({ sessions: {} }, [{ ...withState(U, PARKED), waiting: [{ uri: U, gates: [{ kind: "input", id: "rq-9", turnId: "t1", commandShape: null }] }] }, withState(U, SETTLED)]);
+  assert.deepEqual(inp.events.filter((e) => e.type === "gate_died").map((e) => e.classification), ["kind-excluded"]);
+  // No settle facts on the read (older read shape): no death, no turn end — prior behavior.
+  const legacy = await runSequence({ sessions: {} }, [sess(U, tc("tc-d5", "make")), sess(U)]);
+  assert.deepEqual(legacy.events.map((e) => e.type), ["gate_opened", "gate_escalated", "gate_resolved"]);
+  // Rules, directly.
+  assert.equal(sessionSettled({ status: "idle", activeTurnId: null }), true);
+  assert.equal(sessionSettled({ status: "error", activeTurnId: null }), true);
+  assert.equal(sessionSettled({ status: "idle", activeTurnId: "t1" }), false);
+  assert.equal(sessionSettled({ status: "unknown", activeTurnId: null }), false);
+  assert.equal(sessionSettled(undefined), false);
+  assert.equal(diesWithTurn({ answered: null, escalated: true }), true);
+  assert.equal(diesWithTurn({ answered: "refused", escalated: true }), true);
+  assert.equal(diesWithTurn({ answered: "unknown", escalated: true }), false, "an unverified dispatch may be what cleared it");
+  assert.equal(diesWithTurn({ answered: "ok", escalated: false }), false);
+  assert.equal(diesWithTurn({ answered: null, escalated: false }), false);
+});
+
+test("turn_ended: an answered gate followed by the session settling with no further activity → turn_ended with the answered resolution in its history", async () => {
+  const U = "ahp-session:/turn";
+  const r = await runSequence(COVER_ALL, [withState(U, PARKED, tc("tc-t1", "npm test")), withState(U, SETTLED), withState(U, SETTLED)]);
+  const ended = asStream(r.events).filter((e): e is TurnEndedEvent => e.type === "turn_ended");
+  assert.equal(ended.length, 1, "one turn_ended per turn identity");
+  assert.deepEqual(ended[0], {
+    v: 1, ts: "2026-12-14T17:00:20.000Z", type: "turn_ended",
+    gate: { target: "ws://h:1", sessionUri: U, turnId: "t1", gateId: null, kind: null },
+    command_shape: null, classification: null, answerer: null, wait_ms: null, how: null,
+    turn: { status: "idle", firstGateOpenedAt: "2026-12-14T17:00:00.000Z", lastGateClosedAt: "2026-12-14T17:00:20.000Z", activeReadsAfterLastGate: 0, activeTurnIdsAfterLastGate: [] },
+    history: [{ gateId: "tc-t1", kind: "tool-confirmation", classification: "in-envelope", end: "gate_resolved", how: "answered-by-attend", answerer: "attend", wait_ms: 20_000, closedAt: "2026-12-14T17:00:20.000Z" }],
+  });
+  assert.deepEqual(r.events.map((e) => e.type), ["gate_opened", "gate_resolved", "turn_ended"], "turn_ended follows the closing event");
+  assert.equal(r.calls.length, 1, "answering unchanged: one ticketed answer");
+});
+
+test("turn_ended: a gate answered and the turn CONTINUING emits turn_ended only at the turn's actual end, the continuation in the record; a died gate is in the history", async () => {
+  const U = "ahp-session:/cont";
+  const r = await runSequence(COVER_ALL, [withState(U, PARKED, tc("tc-c1", "npm test")), withState(U, RUNNING), withState(U, RUNNING), withState(U, SETTLED)]);
+  const ended = asStream(r.events).filter((e): e is TurnEndedEvent => e.type === "turn_ended");
+  assert.equal(ended.length, 1);
+  assert.equal(ended[0].ts, "2026-12-14T17:01:00.000Z", "emitted at the read that shows the session settled");
+  assert.deepEqual(ended[0].turn, { status: "idle", firstGateOpenedAt: "2026-12-14T17:00:00.000Z", lastGateClosedAt: "2026-12-14T17:00:20.000Z", activeReadsAfterLastGate: 2, activeTurnIdsAfterLastGate: ["t1"] });
+  // Two gates on one turn: the turn waits for both; the history carries both closings.
+  const two = await runSequence({ sessions: { "*": { answer: ["tool-confirmation"] } } }, [
+    { ...withState(U, PARKED), waiting: [{ uri: U, gates: [tc("tc-c2", "npm test"), { kind: "input", id: "rq-c3", turnId: "t1", commandShape: null }] }] },
+    { ...withState(U, PARKED), waiting: [{ uri: U, gates: [{ kind: "input", id: "rq-c3", turnId: "t1", commandShape: null }] }] },
+    withState(U, SETTLED),
+  ]);
+  assert.deepEqual(two.events.map((e) => e.type), ["gate_opened", "gate_opened", "gate_escalated", "gate_resolved", "gate_died", "turn_ended"]);
+  const h = (asStream(two.events).at(-1) as TurnEndedEvent).history;
+  assert.deepEqual(h.map((x) => [x.gateId, x.end, x.how]), [["tc-c2", "gate_resolved", "answered-by-attend"], ["rq-c3", "gate_died", null]]);
+  // Session gone from a complete listing: no turn_ended (gate_resolved session-gone says it).
+  const gone = await runSequence(COVER_ALL, [withState(U, PARKED, tc("tc-c4", "ls")), { sessions: 0, waiting: [], presence: { readable: [], unreadable: [], complete: true }, sessionStates: {} }]);
+  assert.equal(gone.events.filter((e) => (e.type as string) === "turn_ended").length, 0);
+});
+
+test("gate_died (P-3/R1-1): a NEW turn starts within one poll of an escalated, unanswered gate → gate_died, no gate_resolved; the old turn ends by replacement", async () => {
+  const U = "ahp-session:/replaced";
+  const NEXT = { status: "in_progress", activeTurnId: "t2" };
+  const r = await runSequence({ sessions: {} }, [withState(U, PARKED, tc("tc-r1", "git push")), withState(U, NEXT), withState(U, NEXT)]);
+  assert.equal(r.calls.length, 0, "nothing answered by attend");
+  assert.deepEqual(r.events.map((e) => e.type), ["gate_opened", "gate_escalated", "gate_died", "turn_ended"]);
+  assert.equal(r.events.filter((e) => e.type === "gate_resolved").length, 0, "an unanswered gate never reads as resolved how=escalated/answerer=session-surface");
+  const died = r.events.find((e) => e.type === "gate_died")!;
+  assert.deepEqual([died.answerer, died.how, died.wait_ms, died.gate.turnId], [null, null, 20_000, "t1"]);
+  const ended = asStream(r.events).filter((e): e is TurnEndedEvent => e.type === "turn_ended");
+  assert.equal(ended.length, 1, "once per turn identity");
+  assert.deepEqual(ended[0].turn, { status: "in_progress", firstGateOpenedAt: "2026-12-14T17:00:00.000Z", lastGateClosedAt: "2026-12-14T17:00:20.000Z", activeReadsAfterLastGate: 1, activeTurnIdsAfterLastGate: ["t2"] });
+  assert.deepEqual(ended[0].history.map((h) => [h.gateId, h.end]), [["tc-r1", "gate_died"]]);
+  // Answered by attend, then a new turn: resolved (attend answered), turn ended by replacement.
+  const ans = await runSequence(COVER_ALL, [withState(U, PARKED, tc("tc-r2", "npm test")), withState(U, NEXT)]);
+  assert.deepEqual(ans.events.map((e) => [e.type, e.how]), [["gate_opened", null], ["gate_resolved", "answered-by-attend"], ["turn_ended", null]]);
+  // The SAME turn still active after the gate cleared: resolved via the surface, not died, no turn end yet.
+  const same = await runSequence({ sessions: {} }, [withState(U, PARKED, tc("tc-r3", "make")), withState(U, RUNNING)]);
+  assert.deepEqual(same.events.map((e) => [e.type, e.how]), [["gate_opened", null], ["gate_escalated", null], ["gate_resolved", "escalated"]]);
+  // Rules, directly.
+  assert.equal(turnReplaced({ activeTurnId: "t2" }, "t1"), true);
+  assert.equal(turnReplaced({ activeTurnId: "t1" }, "t1"), false);
+  assert.equal(turnReplaced({ activeTurnId: null }, "t1"), false);
+  assert.equal(turnReplaced(undefined, "t1"), false);
+  assert.equal(turnOver({ status: "unknown", activeTurnId: "t9" }, "t1"), true, "replacement ends the turn whatever the status");
+  assert.equal(turnOver({ status: "unknown", activeTurnId: null }, "t1"), false);
+  assert.equal(turnOver(SETTLED, "t1"), true);
+});
+
+test("turn_ended (P-4): sequential gates on one turn — the after-last-gate count resets on each gate open/close, so a silent death after gate 2 reads as no continuation", async () => {
+  const U = "ahp-session:/seq";
+  const g1 = tc("tc-s1", "npm test"), g2 = tc("tc-s2", "npm run build");
+  // gate 1 answered → two active reads → gate 2 answered → the session settles at once (silent after gate 2).
+  const r = await runSequence(COVER_ALL, [withState(U, PARKED, g1), withState(U, RUNNING), withState(U, RUNNING), withState(U, PARKED, g2), withState(U, SETTLED)]);
+  assert.deepEqual(r.events.map((e) => e.type), ["gate_opened", "gate_resolved", "gate_opened", "gate_resolved", "turn_ended"]);
+  const ended = asStream(r.events).at(-1) as TurnEndedEvent;
+  assert.deepEqual(ended.turn, { status: "idle", firstGateOpenedAt: "2026-12-14T17:00:00.000Z", lastGateClosedAt: "2026-12-14T17:01:20.000Z", activeReadsAfterLastGate: 0, activeTurnIdsAfterLastGate: [] }, "shape (b) — answered, never continued — stays visible");
+  assert.deepEqual(ended.history.map((h) => h.gateId), ["tc-s1", "tc-s2"]);
+  // Same sequence, but the turn DOES continue after gate 2: only the post-gate-2 reads count.
+  const c = await runSequence(COVER_ALL, [withState(U, PARKED, g1), withState(U, RUNNING), withState(U, RUNNING), withState(U, PARKED, g2), withState(U, RUNNING), withState(U, SETTLED)]);
+  assert.equal((asStream(c.events).at(-1) as TurnEndedEvent).turn.activeReadsAfterLastGate, 1);
+});
+
+test("gate events (W3): dry-run emissions carry dry_run: true; non-dry-run events omit the field", async () => {
+  const U = "ahp-session:/dry";
+  const dry = await runSequence(COVER_ALL, [withState(U, PARKED, tc("tc-w1", "ls"), { kind: "input", id: "rq-w2", turnId: "t1", commandShape: null }), withState(U, SETTLED)], { dryRun: true });
+  assert.equal(dry.calls.length, 0, "dry-run answers nothing");
+  assert.deepEqual(dry.events.map((e) => e.type), ["gate_opened", "gate_opened", "gate_escalated", "gate_resolved", "gate_died", "turn_ended"]);
+  for (const e of asStream(dry.events)) assert.equal(e.dry_run, true, `${e.type} carries dry_run`);
+  const live = await runSequence(COVER_ALL, [withState(U, PARKED, tc("tc-w3", "ls")), withState(U, SETTLED)]);
+  for (const e of asStream(live.events)) assert.equal(Object.hasOwn(e, "dry_run"), false, `${e.type} omits dry_run`);
+});
+
+test("gate events (P-6): the heartbeat and the loop summary name the gate event file (non-default path visible to collectors)", async () => {
+  const r = await runSequence({ ...COVER_ALL, gateEventFile: "ev/custom.jsonl" }, [sess("ahp-session:/p6")], { prepare: (dir) => mkdirSync(join(dir, "ev")) });
+  assert.equal(r.summary.gateEventFile, join(r.dir, "ev/custom.jsonl"));
+  const hb = JSON.parse(readFileSync(r.policy.heartbeat, "utf8")) as Heartbeat;
+  assert.equal(hb.gateEventFile, join(r.dir, "ev/custom.jsonl"));
+});
+
+test("gate events: emission failure is isolated — answers proceed byte-identically, the error lands in the action log", async () => {
+  // A directory at the event path (inside the state dir): every append fails (EISDIR).
+  const r = await runSequence(COVER_ALL, [sess("ahp-session:/e", tc("tc-9", "npm test")), sess("ahp-session:/e")], { gateEventFile: "blocker", prepare: (dir) => mkdirSync(join(dir, "blocker")) });
+  assert.deepEqual(r.calls, [{ sessionUri: "ahp-session:/e", gateId: "tc-9", payloadText: ATTEND_ANSWER_PAYLOAD, ticketSha256: `ticket:ahp-session:/e:tc-9:${ATTEND_ANSWER_PAYLOAD}` }]);
+  assert.deepEqual(r.summary.decisions, { answered: 1, escalated: 0, "would-answer": 0, "would-escalate": 0, deferred: 0 });
+  const errs = r.actions.filter((a) => a.gateEventError).map((a) => a.gateEventError.type);
+  assert.deepEqual(errs, ["gate_opened", "gate_resolved"]);
+  assert.deepEqual(r.actions.filter((a) => a.decision).map((a) => [a.decision, a.basis, a.answerOutcome?.result]), [["answered", "policy-covered", "ok"]]);
+  assert.equal(r.logs.filter((l) => l.startsWith("gate-event: ")).length, 2);
+  // A sink that throws synchronously is isolated too.
+  const dir = mkdtempSync(join(ROOT_TMP, "ge-throw-"));
+  const policy = parseAttendPolicy(JSON.stringify(COVER_ALL), join(dir, "p.json"), dir);
+  const calls: AnswerRequest[] = [];
+  await runAttendLoop({ policy, target: "ws://h:1", stateDir: dir, dryRun: false, maxCycles: 1, sleep: async () => {}, read: async () => sess("ahp-session:/e", tc("tc-10")), ticketFor: () => "t", answer: async (req) => { calls.push(req); return okOutcome(req); }, host: { label: null, source: "x" }, gateEvents: { emit: () => { throw new Error("boom"); }, flush: async () => {} } });
+  assert.equal(calls.length, 1);
+});
+
+test("gate events: command_shape — tool input string or .command, secret-scrubbed, truncated at 500; null for other kinds", () => {
+  assert.equal(commandShapeOf({ kind: "tool-confirmation", toolInput: "ls -la" }), "ls -la");
+  assert.equal(commandShapeOf({ kind: "tool-confirmation", toolInput: { command: "git status", cwd: "/x" } }), "git status");
+  assert.equal(commandShapeOf({ kind: "tool-confirmation", toolInput: { path: "/x" } }), '{"path":"/x"}');
+  assert.equal(commandShapeOf({ kind: "tool-confirmation" }), null);
+  assert.equal(commandShapeOf({ kind: "input", toolInput: "ls" }), null);
+  assert.equal(commandShapeOf({ kind: "tool-confirmation", toolInput: "x".repeat(900) })?.length, COMMAND_SHAPE_MAX);
+  assert.equal(commandShapeOf({ kind: "tool-confirmation", toolInput: "curl -H 'Authorization: Bearer abcdef123456' https://x" }), "curl -H 'Authorization: Bearer [REDACTED]' https://x");
+  assert.equal(classificationOf({ answer: true, basis: "policy-covered" }), "in-envelope");
+});
+
+test("gate events (P-2): command_shape redaction boundary — space-separated secret flags and URI userinfo are redacted; the named boundary is kept", () => {
+  const cs = (t: string) => commandShapeOf({ kind: "tool-confirmation", toolInput: t });
+  // Space-separated secret-named flags.
+  assert.equal(cs("deploy --token abc123 --env prod"), "deploy --token [REDACTED] --env prod");
+  assert.equal(cs("mysql --password hunter2 -h db"), "mysql --password [REDACTED] -h db");
+  assert.equal(cs("tool --api-key  k-1 x"), "tool --api-key  [REDACTED] x");
+  assert.equal(cs("tool --client-secret 'a b c' next"), "tool --client-secret '[REDACTED]' next");
+  assert.equal(cs('tool --auth-token "x y"'), 'tool --auth-token "[REDACTED]"');
+  assert.equal(cs("tool -password p"), "tool -password [REDACTED]");
+  assert.equal(cs("tool --token=abc --password:xyz"), "tool --token=[REDACTED] --password:[REDACTED]", "= / : forms, as before");
+  // URI userinfo.
+  assert.equal(cs("git clone https://user:s3cret@github.com/o/r.git"), "git clone https://user:[REDACTED]@github.com/o/r.git");
+  assert.equal(cs("psql postgres://app:pw@db:5432/x"), "psql postgres://app:[REDACTED]@db:5432/x");
+  assert.equal(cs("curl https://tok3n@api.test/x"), "curl https://[REDACTED]@api.test/x", "a bare userinfo on http(s) is a credential");
+  assert.equal(cs("git clone ssh://git@github.com/o/r.git"), "git clone ssh://git@github.com/o/r.git", "ssh login name kept");
+  // Kept: not a secret value, or outside the boundary.
+  assert.equal(cs("tool --token-file ./t --max-tokens 5"), "tool --token-file ./t --max-tokens 5");
+  assert.equal(cs("tool --token --verbose"), "tool --token --verbose", "a following flag is not a value");
+  assert.equal(cs("mysql -pSECRET"), "mysql -pSECRET", "boundary: attached short-flag values are not redacted");
+  assert.equal(cs("scp f git@host:path"), "scp f git@host:path", "boundary: scheme-less user@host");
+  // Idempotent.
+  const once = scrubCommandLine("x --token a https://u:p@h --password 'q r'");
+  assert.equal(scrubCommandLine(once), once);
+});
+
 // ---- end to end against a fake host ------------------------------------------
 
 const TOKEN = "attend-token-5521";
@@ -235,7 +609,7 @@ function addSession(uri: string, status: number, chat: Record<string, unknown>, 
   states.set(chatUri, { resource: chatUri, turns: [], ...chat });
   listedUris.push(uri);
 }
-const toolGate = (turnId: string, id: string) => ({ activeTurn: { id: turnId, startedAt: "2026-12-10T11:00:00.000Z", message: {}, responseParts: [{ kind: "toolCall", toolCall: { status: "pending-confirmation", toolCallId: id, toolName: "bash", displayName: "Bash", options: [{ id: "allow-once", label: "Allow once", kind: "approve" }, { id: "allow-always", label: "Always", kind: "approve" }] } }], usage: undefined } });
+const toolGate = (turnId: string, id: string) => ({ activeTurn: { id: turnId, startedAt: "2026-12-10T11:00:00.000Z", message: {}, responseParts: [{ kind: "toolCall", toolCall: { status: "pending-confirmation", toolCallId: id, toolName: "bash", displayName: "Bash", toolInput: `echo ${id}`, options: [{ id: "allow-once", label: "Allow once", kind: "approve" }, { id: "allow-always", label: "Always", kind: "approve" }] } }], usage: undefined } });
 const inputGate = (turnId: string, id: string) => ({ activeTurn: { id: turnId, startedAt: "2026-12-10T11:05:00.000Z", message: {}, responseParts: [{ kind: "inputRequest", request: { id, questions: [] } }], usage: undefined } });
 
 const S = { covered: "ahp-session:/covered", human: "ahp-session:/human", input: "ahp-session:/input", uncovered: "ahp-session:/uncovered", idle: "ahp-session:/idle" };
@@ -384,6 +758,16 @@ test("attend: covered tool gate answered via the ticket path; input (even listed
     assert.deepEqual(hb.lastCycle && { ok: hb.lastCycle.ok, sessions: hb.lastCycle.sessions, waiting: hb.lastCycle.waiting, decisions: hb.lastCycle.decisions }, { ok: true, sessions: 5, waiting: 4, decisions: 4 });
     // The lock is released on a clean stop.
     assert.ok(!existsSync(join(h, lockFileFor(SCOPE()))));
+    // Gate events through the real read path: one gate_opened per gate,
+    // gate_escalated for each escalation, command_shape from the tool input.
+    const evs = readFileSync(join(h, DEFAULT_GATE_EVENT_FILE), "utf8").trim().split("\n").map((l) => JSON.parse(l) as GateEvent);
+    assert.deepEqual(evs.map((e) => [e.type, e.gate.gateId, e.classification]).sort(), [
+      ["gate_escalated", "rq-in", "kind-excluded"], ["gate_escalated", "tc-hum", "human-ticketed"], ["gate_escalated", "tc-unc", "escalated:session-uncovered"],
+      ["gate_opened", "rq-in", "kind-excluded"], ["gate_opened", "tc-cov", "in-envelope"], ["gate_opened", "tc-hum", "human-ticketed"], ["gate_opened", "tc-unc", "escalated:session-uncovered"],
+    ].sort());
+    assert.ok(evs.every((e) => e.gate.target === SCOPE()));
+    assert.equal(evs.find((e) => e.gate.gateId === "tc-cov")?.command_shape, "echo tc-cov");
+    assert.equal(evs.find((e) => e.gate.gateId === "rq-in")?.command_shape, null);
   } finally { setAttendAnswerRunner(undefined); }
 });
 
@@ -427,6 +811,7 @@ test("attend: the start line and the heartbeat carry the CLI version", async () 
     const r = await run(h, ["attend", ...D(), "--max-cycles", "1"]);
     assert.equal(r.exitCode, undefined, r.err);
     assert.match(r.out, new RegExp(`^attend: target=\\S+ version=${packageVersion().replaceAll(".", "\\.")} policy=`, "m"));
+    assert.ok(r.out.includes(` gateEvents=${join(h, DEFAULT_GATE_EVENT_FILE)} `), "the start line names the gate event file");
     const hb = JSON.parse(readFileSync(join(h, DEFAULT_HEARTBEAT_FILE), "utf8")) as Heartbeat;
     assert.equal(hb.version, packageVersion());
     assert.equal(hb.alert, null);

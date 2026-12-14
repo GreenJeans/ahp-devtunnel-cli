@@ -87,7 +87,8 @@ export interface Observation {
   title: string | null;
   activeTurn: { id: string; startedAt?: string } | null;
   lastTurn: { startedAt?: string; duration?: number } | null;
-  gates: Pick<PendingGate, "kind" | "id" | "turnId">[];
+  /** `toolInput` rides along for attend's gate events (command_shape). */
+  gates: (Pick<PendingGate, "kind" | "id" | "turnId"> & { toolInput?: unknown })[];
 }
 
 // ---- first-seen tracking state ------------------------------------------

@@ -42,7 +42,7 @@ import { DisconnectedError } from "./connection.js";
 import { CapabilityDeniedError } from "./capability.js";
 import { GateFilesError } from "./gate-files.js";
 import { appendSpawnLedger, assertArtifactFamily, assertNameFree, buildRecord, buildsDir, deriveAhpdHost, hostClassOf, isoLocal, localHostLabel, localOsClass, parseBuildBlock, readSpawnLedger, recordPathOf, writeBuildRecord, type BuildBlock, type DerivedHost, type LedgerEntry } from "./build-registry.js";
-import { acquireLock, assertHeartbeatFree, ATTEND_ACTIONS_FILE, EXCLUDED_KINDS, isHumanTicketed, loadAttendPolicy, readPolicyMarker, resolvePolicyPath, runAttendLoop, subprocessAnswerRunner, type AnswerRunner, type CycleRead, type ObservedGate } from "./attend.js";
+import { acquireLock, assertHeartbeatFree, ATTEND_ACTIONS_FILE, commandShapeOf, EXCLUDED_KINDS, isHumanTicketed, loadAttendPolicy, readPolicyMarker, resolvePolicyPath, runAttendLoop, subprocessAnswerRunner, type AnswerRunner, type CycleRead, type ObservedGate } from "./attend.js";
 import { composeStatus, formatDwell, loadTracking, mapLimit, mergeEnumeration, observeSession, saveTracking, trackingKey, type ComposedStatus, type EnumeratedSession, type TrackedSession } from "./session-status.js";
 
 const auth = new GitHubDeviceAuth(); const tunnels = new DevTunnelsClient();
@@ -1268,7 +1268,7 @@ function rowComposer(client: AhpClient, label: HostLabel, tracking: ReturnType<t
       const key = trackingKey(label.tunnelId, row.uri);
       const { composed, next } = composeStatus(obs, tracking.sessions[key], new Date(), markerOf(row.uri));
       updates[key] = next;
-      gatesOut?.set(row.uri, obs.gates.map((g) => ({ kind: g.kind, id: g.id, turnId: g.turnId })));
+      gatesOut?.set(row.uri, obs.gates.map((g) => ({ kind: g.kind, id: g.id, turnId: g.turnId, commandShape: commandShapeOf(g) })));
       return { ...base, title: row.title ?? obs.title, ...composed };
     } catch (e) {
       return { ...base, status: null, activeTurnId: null, waiting: null, statusSince: null, statusSinceSource: null, lastTurnAt: null, readError: (e as Error).message };
@@ -1485,7 +1485,7 @@ async function cmdAttend(rest: string[], out: Output): Promise<void> {
     const listedExcluded = [...new Set(Object.values(policy.sessions).flatMap((e) => e.answer).filter((k) => EXCLUDED_KINDS.has(k)))];
     if (listedExcluded.length) out.err(`warning: policy lists ${listedExcluded.join(", ")} — attend NEVER answers input gates; they are escalated (compile ruling: kind:input excluded)`);
     if (lock.replacedStale !== null) out.err(`attend: replaced a stale lock (pid ${lock.replacedStale} not running)`);
-    out.line(`attend: target=${target} version=${packageVersion()} policy=${policy.path} cadenceS=${policy.cadenceS} heartbeat=${policy.heartbeat} actionLog=${join(dir, ATTEND_ACTIONS_FILE)} lock=${lock.path}${dryRun ? " DRY-RUN (no answers sent)" : ""}`);
+    out.line(`attend: target=${target} version=${packageVersion()} policy=${policy.path} cadenceS=${policy.cadenceS} heartbeat=${policy.heartbeat} gateEvents=${policy.gateEventFile} actionLog=${join(dir, ATTEND_ACTIONS_FILE)} lock=${lock.path}${dryRun ? " DRY-RUN (no answers sent)" : ""}`);
     const typedTunnelId = host.kind === "tunnel" ? host.sel : undefined;
     const initialHost = host.kind === "direct" ? deriveAhpdHost({ stateDir: dir }) : undefined;
     const read = async (): Promise<CycleRead> => {
@@ -1496,10 +1496,15 @@ async function cmdAttend(rest: string[], out: Output): Promise<void> {
         const tracking = loadTracking(dir); const updates: Record<string, TrackedSession> = {};
         const gatesOut = new Map<string, ObservedGate[]>();
         const compose = rowComposer(client, label, tracking, updates, (uri) => ({ humanTicketed: isHumanTicketed(policy, uri) }), gatesOut);
-        const { rows } = await enumerateComposed(client, host, label, dir, compose);
+        const { rows, enumeration } = await enumerateComposed(client, host, label, dir, compose);
         if (Object.keys(updates).length) saveTracking(dir, updates);
         const waiting = rows.filter((r) => r.waiting !== null).map((r) => ({ uri: r.uri, gates: gatesOut.get(r.uri) ?? [] }));
-        return { sessions: rows.length, waiting, ...(derived ? { host: { label: derived.label, source: derived.source } } : {}) };
+        // Presence for gate_resolved attribution (gate events only).
+        const presence = { readable: rows.filter((r) => !("readError" in r)).map((r) => r.uri), unreadable: rows.filter((r) => "readError" in r).map((r) => r.uri), complete: enumeration.mode === "listed+ledger" };
+        // Settle facts for gate_died / turn_ended (gate events only).
+        const sessionStates: Record<string, { status: string; activeTurnId: string | null }> = {};
+        for (const r of rows) if (!("readError" in r) && r.status !== null) sessionStates[r.uri] = { status: r.status, activeTurnId: r.activeTurnId };
+        return { sessions: rows.length, waiting, presence, sessionStates, ...(derived ? { host: { label: derived.label, source: derived.source } } : {}) };
       }, afterPick);
     };
     const summary = await runAttendLoop({

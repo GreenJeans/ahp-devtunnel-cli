@@ -1000,7 +1000,8 @@ the first cycle).
   },
   "escalateDefault": true,
   "cadenceS": 20,
-  "heartbeat": "attend-heartbeat.json"
+  "heartbeat": "attend-heartbeat.json",
+  "gateEventFile": "gate-events.jsonl"
 }
 ```
 
@@ -1014,6 +1015,10 @@ the first cycle).
 - `cadenceS`: poll interval in seconds (positive integer, default 20).
 - `heartbeat`: heartbeat path (default `attend-heartbeat.json`; a
   relative path is relative to the state dir).
+- `gateEventFile`: gate event path (default `gate-events.jsonl`; a
+  relative path is relative to the state dir). It must resolve **inside
+  the state dir**: an absolute path elsewhere, or a `..` escape, refuses
+  the start. See the gate event contract below.
 - Unknown keys, a wrong type, or `escalateDefault: false` refuse the start
   (usage error) — a typo never silently drops a claim. The policy is read
   once at start; restart attend to apply an edit.
@@ -1070,6 +1075,127 @@ A failed answer writes two lines for the gate: `answered` (with the
 outcome), then `escalated` with `basis: "answer-failed"`. If the log line
 cannot be written, attend stops (it never runs unlogged).
 
+**Gate event contract** (`gate-event/1`) — the policy's `gateEventFile`
+(default `gate-events.jsonl` in the state dir), append-only, 0600, one
+JSON object per line. It records each gate's lifecycle as attend sees it
+at decision time, for a subscriber that routes escalations; it changes
+nothing about what attend answers or how. This is the **emission** half
+only: attend still discovers gates by polling (`cadenceS`), so an event
+lands up to one poll after the gate opened. Consuming the host's follow
+stream (and an alarmed fallback when it degrades to polling) is a
+separate follow-on, not delivered here.
+
+`v: 1` is the `gate-event/1` schema tag; there is no separate `schema`
+field. Additive fields (today: `dry_run`) keep `v` at 1; a reader
+ignores fields it does not know.
+
+```json
+{ "v": 1, "ts": "<ISO>", "type": "gate_opened|gate_escalated|gate_resolved|gate_died|turn_ended",
+  "gate": { "target": "<hostScope>", "sessionUri": "ahp-session:/…", "turnId": "<id>",
+            "gateId": "<id>|null (turn_ended)", "kind": "tool-confirmation|input|…|null (turn_ended)" },
+  "command_shape": "<tool input, ≤500 chars, secrets redacted>|null",
+  "classification": "in-envelope|escalated:<basis>|kind-excluded|human-ticketed|null (turn_ended)",
+  "answerer": "attend|session-surface|unknown|null",
+  "wait_ms": 1234 | null,
+  "how": "answered-by-attend|escalated|session-surface|session-gone|unknown|null",
+  "dry_run": true /* present only in dry-run mode */ }
+```
+
+- `gate_opened`: once per gate identity G (target | session | turn | gate
+  id) **per attend run**, when attend first sees the gate and before it
+  acts on its decision. The same gate seen across many polls gets one
+  `gate_opened`; a restarted attend re-emits it for a gate still open, so
+  a subscriber dedupes by G. `answerer` here is the *intended* answerer
+  from attend's decision — `attend` for an in-envelope gate, `null`
+  otherwise. No answer exists yet; who actually cleared the gate is on
+  its `gate_resolved`.
+- `gate_escalated`: written right after `gate_opened` (same `ts`) when the
+  decision is escalate. The pair is the contract a router consumes. An
+  in-envelope gate whose answer fails also gets a `gate_escalated`, at
+  that moment, with classification `escalated:answer-failed`.
+- `gate_resolved`: the first successful read on which the gate is gone.
+  `wait_ms` is the time from open to resolve, accurate to one poll. `how`
+  and `answerer` come only from attend's own reads, and attend never
+  guesses:
+  `answered-by-attend`/`attend` when attend's answer verified;
+  `session-gone`/`unknown` when the session is missing from a complete
+  host listing; `escalated`/`session-surface` when attend escalated the
+  gate and the session is still live; `session-surface`/`session-surface`
+  when attend did not act (dry-run, or a deferral) and the session is
+  still live; `unknown`/`unknown` when attend cannot tell (its answer's
+  outcome was unverified or an error, or the host listing failed). A
+  session whose read fails keeps its gates open, and a failed read cycle
+  resolves nothing.
+- `classification` uses attend's own decision `basis` (the table above):
+  `policy-covered` → `in-envelope`; `kind-excluded` and `human-ticketed`
+  as-is; any other basis → `escalated:<basis>`.
+- `command_shape`: for tool confirmations, the tool input (a string, or
+  an object's `command` string, else its JSON), passed through the
+  command-line secret scrubber and cut to 500 characters. `null` for
+  every other kind. Redacted: `Bearer`/`Basic` values, provider key
+  shapes (`sk-…`, `gh?_…`), secret-named `name=value` / `name: value`
+  pairs, secret-named flags with a space-separated value (`--token v`,
+  `--password "a b"` — the flag name must end in a secret word), and URI
+  userinfo (`scheme://user:pass@` → the password; a bare
+  `https://tok@` → the whole userinfo; ssh/sftp/scp login names kept).
+  **Not** redacted (the boundary): attached short-flag values
+  (`-pSECRET`), secrets passed positionally or under a flag whose name is
+  not secret-shaped, scheme-less `user@host`, and anything the command
+  reads from files or env. Treat `command_shape` as scrubbed, not as
+  guaranteed secret-free.
+- Confined: every append re-checks the file before writing. Its
+  directory (symlinks resolved) must be inside the state dir; the file
+  is opened no-follow (a symlink at the path is refused), must be a
+  regular file owned by attend's user, and must not be group- or
+  other-writable. A failed check is a failed append (below); nothing is
+  written.
+- Failure-isolated: appends are queued away from the answer path, so
+  they never delay an answer. A failed append prints a `gate-event:` log
+  line and adds a `{ "at", "target", "gateEventError": {…} }` line to
+  `attend-actions.jsonl`. Attend keeps running.
+- Events are written in dry-run mode too, to the same file, and every
+  dry-run event carries `"dry_run": true` (no answer will be sent; a
+  subscriber must not read a dry-run gate as one attend is handling).
+  Events from a live run omit the field. Gates still open when attend
+  stops get no `gate_resolved`.
+- `gate_died`: written **in place of** `gate_resolved` when the gate
+  dies with its turn. That means three things hold: attend escalated the
+  gate; attend saw no answer to it (no answer was sent, or the answer
+  verb refused before dispatch); and the read that shows the gate gone
+  shows its **turn over** — the session settled (no active turn, status
+  `idle` or `error`), or a *different* turn already active (a new turn
+  started within one poll). `gate_died` means "attend saw no answer",
+  not "nothing answered it". `answerer` is `null`, `how` is `null`, `wait_ms` is
+  open → died, and `classification` is the gate's own. A gate that clears
+  while the turn is still running resolves as before. If the read has no
+  settle facts for the session, no gate dies.
+- `turn_ended`: an observation, not a verdict. It is written once per
+  turn (target | session | turn) per attend run, on the first read that
+  shows the turn over (settled, or replaced by a different active turn)
+  after every gate attend tracked on that turn has closed. Its `gate`
+  carries the turn identity with `gateId`/`kind` set to `null`, and
+  `command_shape`, `classification`, `answerer`, `wait_ms` and `how` are
+  all `null`. It adds two fields:
+  - `turn`: `{ status, firstGateOpenedAt, lastGateClosedAt,
+    activeReadsAfterLastGate, activeTurnIdsAfterLastGate }`. `status` is
+    the session status on the ending read (`idle`/`error`, or the new
+    turn's status when replaced). `activeReadsAfterLastGate` counts the
+    reads after the turn's **last** gate closed that still showed the
+    session active — the same turn continuing, or a new turn (the read
+    that ends the turn by replacement counts, and its turn id is in
+    `activeTurnIdsAfterLastGate`). The count restarts whenever a gate on
+    the turn opens or closes. `0` means no continuation was seen,
+    accurate to one poll.
+  - `history`: one entry per gate, in open order: `{ gateId, kind,
+    classification, end: "gate_resolved"|"gate_died", how, answerer,
+    wait_ms, closedAt }`.
+
+  A turn that ended right after an answered gate and a turn that kept
+  going both get `turn_ended`. The record is what tells them apart: a
+  reader derives "answered but never continued" from it. A session that
+  disappears from a complete listing gets no `turn_ended`, because its
+  gates already resolved as `session-gone`.
+
 **Heartbeat contract** — the driver surface a census reads. Path: the
 policy's `heartbeat` (default `attend-heartbeat.json` in the state dir),
 rewritten atomically (tmp + rename, 0600) at start, after every decision,
@@ -1079,7 +1205,7 @@ and at the end of every cycle:
 { "kind": "attend", "host": "<label>|null", "hostSource": "tunnel|env|config|hostname|pending",
   "target": "<hostScope>", "lastBeat": "<ISO>", "cadenceS": 20,
   "pid": 12345, "startedAt": "<ISO>", "state": "running|stopped", "dryRun": false,
-  "policy": "<policy path>", "actionLog": "<path>", "cycles": 3,
+  "policy": "<policy path>", "actionLog": "<path>", "gateEventFile": "<path>", "cycles": 3,
   "lastCycle": { "at": "<ISO>", "ok": true, "sessions": 5, "waiting": 2, "decisions": 1 }
               | { "at": "<ISO>", "ok": false, "error": "<message>" } | null }
 ```
