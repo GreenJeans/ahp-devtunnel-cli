@@ -471,7 +471,7 @@ test("no policy: a bad rig URL is an <invalid-url> line (raw never echoed); the 
 });
 
 test("resolveRigs (unit): normalization, dedupe, policy subset", () => {
-  const pol = { tunnels: new Set<string>(), urls: new Set([norm("wss://h.example")]), path: "/p" };
+  const pol = { tunnels: new Set<string>(), urls: new Set([norm("wss://h.example")]), hosts: new Map(), tunnelHosts: new Map(), urlHosts: new Map(), path: "/p" };
   assert.deepEqual(resolveRigs(pol, undefined).map((r) => r.kind === "rig" && r.target.url), ["wss://h.example:443/"]);
   assert.deepEqual(resolveRigs(pol, "wss://H.example:443, wss://h.example").map((r) => r.kind === "rig" && r.target.url), ["wss://h.example:443/"]);
   assert.deepEqual(resolveRigs(null, "").length, 0);

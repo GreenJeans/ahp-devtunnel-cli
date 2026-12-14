@@ -36,12 +36,12 @@ import { formatWatchLine, runWatch, type WatchLine } from "./watch.js";
 import { DEFAULT_TERM_BYTES, DEFAULT_TERM_LINES, fetchTerminal, isTerminalUri, renderTerminal } from "./terminal.js";
 import type { EnrichCounts } from "./enrich.js";
 import { LANE_COMMANDS, runLaneCommand } from "./xdev/cli-xdev.js";
-import { assertExplicitTarget, assertNotLatched, assertTargetAllowed, assertUnambiguousPick, buildSendTicketEnvelope, checkHostBoundTicket, EnvelopeRefusal, hostBoundPreimage, hostScopeOf, loadTargetPolicy, MUTATING_COMMANDS, sendTicketPreimage, type HostBound, type TargetPolicy, type TargetRef } from "./envelope.js";
+import { assertExplicitTarget, assertNotLatched, assertTargetAllowed, assertUnambiguousPick, buildSendTicketEnvelope, checkHostBoundTicket, declaredHostFor, EnvelopeRefusal, hostBoundPreimage, hostScopeOf, loadTargetPolicy, MUTATING_COMMANDS, sendTicketPreimage, type DeclaredHost, type HostBound, type TargetPolicy, type TargetRef } from "./envelope.js";
 import { ActionAttempt, appendActionLog, type ActionResult } from "./action-log.js";
 import { DisconnectedError } from "./connection.js";
 import { CapabilityDeniedError } from "./capability.js";
 import { GateFilesError } from "./gate-files.js";
-import { appendSpawnLedger, assertArtifactFamily, assertNameFree, buildRecord, buildsDir, deriveAhpdHost, hostClassOf, isoLocal, parseBuildBlock, readSpawnLedger, recordPathOf, writeBuildRecord, type BuildBlock, type DerivedHost, type LedgerEntry } from "./build-registry.js";
+import { appendSpawnLedger, assertArtifactFamily, assertNameFree, buildRecord, buildsDir, deriveAhpdHost, hostClassOf, isoLocal, localHostLabel, localOsClass, parseBuildBlock, readSpawnLedger, recordPathOf, writeBuildRecord, type BuildBlock, type DerivedHost, type LedgerEntry } from "./build-registry.js";
 import { acquireLock, assertHeartbeatFree, ATTEND_ACTIONS_FILE, EXCLUDED_KINDS, isHumanTicketed, loadAttendPolicy, readPolicyMarker, resolvePolicyPath, runAttendLoop, subprocessAnswerRunner, type AnswerRunner, type CycleRead, type ObservedGate } from "./attend.js";
 import { composeStatus, formatDwell, loadTracking, mapLimit, mergeEnumeration, observeSession, saveTracking, trackingKey, type ComposedStatus, type EnumeratedSession, type TrackedSession } from "./session-status.js";
 
@@ -800,29 +800,92 @@ export function parseSpawnSpec(specText: string, specFile: string): SpawnSpec {
 }
 
 /** Spawn-side registration state for one spawn / spawn-send run
- *  (src/build-registry.ts). `derived` is the ahpd_host label: known before
- *  any I/O for a build.ahpdHost override or direct mode, else set from the
- *  picked tunnel (withHost's afterPick — before any socket opens). */
+ *  (src/build-registry.ts). `derived` is the ahpd_host label + class:
+ *  resolved in preflight (before any I/O or ticket consumption) for a
+ *  build block whenever a rule settles it — a build.ahpdHost override,
+ *  a policy-declared host, or direct mode — else set from the picked
+ *  tunnel (withHost's afterPick — before any socket opens). */
 type SpawnRegistration = { build?: BuildBlock; derived?: DerivedHost; buildsDir: string; stateDir: string; target: string };
-/** Pre-flight, before any gate file or socket: the registry name must be
- *  free, and (when the host label is already known) the artifact family
- *  must match the host class. A refusal here creates no session. */
+/** Pre-flight, before any gate file, socket, or ticket consumption: the
+ *  registry name must be free, and for a build block the host label and
+ *  class are resolved (resolveBuildHost) so a name/class refusal burns
+ *  no ticket. A refusal here creates no session. */
 function preflightRegistration(spec: SpawnSpec, host: HostSel, connectorDir: string): SpawnRegistration {
   const reg: SpawnRegistration = { build: spec.build, buildsDir: buildsDir(), stateDir: connectorDir, target: scopeOf(host) };
-  if (reg.build) assertNameFree(reg.buildsDir, reg.build.name);
-  if (reg.build?.ahpdHost || host.kind === "direct") setDerivedHost(reg, undefined);
+  if (reg.build) {
+    assertNameFree(reg.buildsDir, reg.build.name);
+    resolveBuildHost(reg, host);
+  } else if (host.kind === "direct") {
+    setDerivedHost(reg, undefined);
+  }
   return reg;
 }
+/** Resolve a build spawn's host label + class, pre-socket. The class
+ *  comes from a declaration, never the label's spelling:
+ *  - `build.ahpdHost` overrides the label. Under a target policy its
+ *    class must be declared for that label (the policy map is keyed by
+ *    label, so an override names a declared host or fails loud); on a
+ *    loopback direct target an undeclared override still classes by
+ *    the local OS — the override renames this machine, it does not
+ *    move the daemon. With no policy, the legacy name rule classes it.
+ *  - A host declared for the target in the policy supplies label +
+ *    class (source "policy").
+ *  - A loopback direct target with no declaration: the daemon is on
+ *    this machine — the local label names it, the local OS classes it
+ *    (a declared class for that same label wins).
+ *  - Under a policy, a tunnel or non-loopback direct target with no
+ *    declared host fails loud with usage: stamping this machine's
+ *    hostname onto a remote daemon is the wrong-daemon registration
+ *    this design exists to prevent, so the local-label fallback is
+ *    gone there.
+ *  - With no policy in force the envelope is off and the legacy
+ *    derivation stands — except the tunnel case, whose label is the
+ *    picked tunnel's name and stays deferred to afterPick. */
+function resolveBuildHost(reg: SpawnRegistration, host: HostSel): void {
+  const build = reg.build!;
+  const policy = activePolicy;
+  const declaredMap = policy?.hosts;
+  const targetDeclared: DeclaredHost | undefined = policy
+    ? declaredHostFor(policy, host.kind === "direct" ? { kind: "direct", url: host.target.url } : { kind: "tunnel", sel: host.sel })
+    : undefined;
+  const loopback = host.kind === "direct" && isLoopbackLiteral(new URL(host.target.url).hostname);
+  const noDeclared = (what: string): CliError => new CliError("usage", `build "${build.name}": ${what} — declare the target's host in the target policy (${policy!.path}), e.g. {"host": {"label": "…", "class": "mac"}}, so the artifact family is checked against a declared class; aborting, nothing created, no ticket consumed`);
+  const finish = (derived: DerivedHost): void => { reg.derived = derived; assertArtifactFamily(build.artifact, derived, declaredMap); };
+  if (build.ahpdHost) {
+    const cls = declaredMap?.get(build.ahpdHost.trim().toLowerCase());
+    if (cls) return finish({ label: build.ahpdHost, source: "override", cls });
+    if (policy) {
+      if (loopback) return finish({ label: build.ahpdHost, source: "override", cls: localOsClass() });
+      throw noDeclared(`build.ahpdHost "${build.ahpdHost}" has no declared host class`);
+    }
+    return finish({ label: build.ahpdHost, source: "override", cls: hostClassOf(build.ahpdHost) });
+  }
+  if (targetDeclared) return finish({ label: targetDeclared.label, source: "policy", cls: targetDeclared.class });
+  if (host.kind === "direct") {
+    if (loopback) {
+      const local = localHostLabel(reg.stateDir);
+      return finish({ ...local, cls: declaredMap?.get(local.label.trim().toLowerCase()) ?? localOsClass() });
+    }
+    if (policy) throw noDeclared(`no host is declared for direct target ${host.target.url}`);
+    return finish(deriveAhpdHost({ stateDir: reg.stateDir }));
+  }
+  if (policy) throw noDeclared(`no host is declared for tunnel target ${host.sel ?? ""}`);
+  // No policy, tunnel target: the label is the picked tunnel's name,
+  // known only at afterPick — derivation and the family check stay there.
+}
 function setDerivedHost(reg: SpawnRegistration, tunnelName: string | undefined): void {
-  reg.derived = deriveAhpdHost({ override: reg.build?.ahpdHost, tunnelName, stateDir: reg.stateDir });
+  const d = deriveAhpdHost({ override: reg.build?.ahpdHost, tunnelName, stateDir: reg.stateDir });
+  reg.derived = { ...d, cls: hostClassOf(d.label) };
   if (reg.build) assertArtifactFamily(reg.build.artifact, reg.derived);
 }
-/** afterPick hook (tunnel mode): derive from the tunnel actually picked. */
-const registrationAfterPick = (reg: SpawnRegistration) => (t: TunnelInfo): void => { if (!reg.derived || reg.derived.source !== "override") setDerivedHost(reg, t.name); };
+/** afterPick hook (tunnel mode): derive from the tunnel actually picked
+ *  — only when preflight did not already resolve the host (a spec
+ *  override or a policy declaration settles it before the pick). */
+const registrationAfterPick = (reg: SpawnRegistration) => (t: TunnelInfo): void => { if (!reg.derived) setDerivedHost(reg, t.name); };
 /** The JSON `build` fact for dry-run (nothing written) — null without a block. */
 function registrationPreview(reg: SpawnRegistration): Record<string, unknown> | null {
   if (!reg.build || !reg.derived) return null;
-  return { name: reg.build.name, record: recordPathOf(reg.buildsDir, reg.build.name), ahpdHost: reg.derived.label, ahpdHostSource: reg.derived.source, hostClass: hostClassOf(reg.derived.label), written: false };
+  return { name: reg.build.name, record: recordPathOf(reg.buildsDir, reg.build.name), ahpdHost: reg.derived.label, ahpdHostSource: reg.derived.source, hostClass: reg.derived.cls ?? hostClassOf(reg.derived.label), written: false };
 }
 /** Register a just-created session — same action as the createSession
  *  accept. With a build block: the registry record (failure is loud: a
@@ -845,7 +908,7 @@ function registerSpawn(out: Output, command: "spawn" | "spawn-send", sessionUri:
       const msg = (e as Error).message;
       throw new CliError("registration-failed", `session ${sessionUri} WAS CREATED but its build record could not be written to ${path}: ${msg} — this build is UNREGISTERED.${notSent} Register it with the registry's backfill tool (session ${sessionUri}) or archive the session.`, { extra: { session: sessionUri, build: { name: b.name, record: path, written: false, error: msg } } });
     }
-    build = { name: b.name, record: path, written: true, ahpdHost: derived.label, ahpdHostSource: derived.source, hostClass: hostClassOf(derived.label), expectedMin: record.expected_min, estimated: record.estimated, unconditioned: record.unconditioned };
+    build = { name: b.name, record: path, written: true, ahpdHost: derived.label, ahpdHostSource: derived.source, hostClass: derived.cls ?? hostClassOf(derived.label), expectedMin: record.expected_min, estimated: record.estimated, unconditioned: record.unconditioned };
     out.line(`registered build=${b.name} record=${path} ahpd_host=${derived.label} (${derived.source})`);
   }
   const entry = { sessionUri, build: build ? { name: String(build.name), record: String(build.record) } : null, host: derived.label, hostSource: derived.source, target: reg.target, command, spawnedAt: isoLocal() };
@@ -885,6 +948,9 @@ async function cmdSpawn(rest: string[], out: Output): Promise<void> {
   // only after the primary ticket is consumed — a confirm burned for a
   // primary that then refuses (e.g. a replay) would strand the pair.
   const bound = hostBoundTicket(out, rest, host, { command: "spawn", spec }, dryRun, { consume: false });
+  // Registration preflight (registry name + host class) runs BEFORE any
+  // ticket is consumed: a name/class refusal must not burn the pair.
+  const reg = preflightRegistration(spec, host, connectorDir);
   if (!dryRun && bound.confirmSha256) assertConfirmUnspent(connectorDir, bound.confirmSha256);
   if (!dryRun && ticketSha !== undefined) consumeTicket(connectorDir, ticketSha);
   if (!dryRun && bound.confirmSha256) consumeTicket(connectorDir, bound.confirmSha256);
@@ -892,7 +958,6 @@ async function cmdSpawn(rest: string[], out: Output): Promise<void> {
   if (minted) out.line(`ticket: ${minted}`);
   const sessionUri = `ahp-session:/${randomUUID()}`;
   if (attempt) attempt.session = sessionUri;
-  const reg = preflightRegistration(spec, host, connectorDir);
   const result = await afterGates(out, dryRun, GATES_OFF_SPAWN, () => withSpawnGate(connectorDir, [sessionUri], dryRun, (gate) =>
     withHost(host, gate, async (client, tunnel) => {
       const params = buildCreateSessionParams(sessionUri, spec);
@@ -939,6 +1004,8 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
   if (attempt) attempt.ticket = ticketSha ?? null;
   // Confirm verified pre-socket, consumed after the primary (as spawn).
   const bound = hostBoundTicket(out, rest, host, { command: "spawn-send", spec, text }, dryRun, { consume: false });
+  // Registration preflight before any ticket consumption (as spawn).
+  const reg = preflightRegistration(spec, host, connectorDir);
   if (!dryRun && bound.confirmSha256) assertConfirmUnspent(connectorDir, bound.confirmSha256);
   if (!dryRun && ticketSha !== undefined) consumeTicket(connectorDir, ticketSha);
   if (!dryRun && bound.confirmSha256) consumeTicket(connectorDir, bound.confirmSha256);
@@ -951,7 +1018,6 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
     attempt.session = sessionUri;
     attempt.params = { model: m?.id ?? null, effort: typeof effort === "string" ? effort : null, timeoutMs, attachSha256: loaded?.attachSha ?? null };
   }
-  const reg = preflightRegistration(spec, host, connectorDir);
   const result = await afterGates(out, dryRun, GATES_OFF_SPAWN, () => withSpawnGate(connectorDir, [sessionUri, chatUri], dryRun, (gate) =>
     withHost(host, gate, async (client, tunnel): Promise<Record<string, unknown>> => {
       const createParams = buildCreateSessionParams(sessionUri, spec);
