@@ -15,10 +15,11 @@ import { WebSocketServer, type WebSocket } from "ws";
 import type { IncomingMessage } from "node:http";
 import { main } from "../src/cli.js";
 import { sha256Hex } from "../src/prompt.js";
-import { mintTicket } from "../src/tickets.js";
+import { isTicketConsumed, mintTicket } from "../src/tickets.js";
 import { TOKEN_ENV } from "../src/direct.js";
 import { CliError } from "../src/json-output.js";
-import { BUILDS_DIR_ENV, HOST_LABEL_ENV, HOST_LABEL_FILE, REGISTRY_LANE, SPAWN_LEDGER_FILE, deriveAhpdHost, hostClassOf, isoLocal, parseBuildBlock } from "../src/build-registry.js";
+import { hostBoundPreimage, TARGET_POLICY_FILE } from "../src/envelope.js";
+import { BUILDS_DIR_ENV, HOST_LABEL_ENV, HOST_LABEL_FILE, REGISTRY_LANE, SPAWN_LEDGER_FILE, deriveAhpdHost, hostClassOf, isoLocal, localOsClass, parseBuildBlock, type HostClass } from "../src/build-registry.js";
 
 const ROOT_TMP = mkdtempSync(join(tmpdir(), "ahp-cli-buildreg-"));
 delete process.env[TOKEN_ENV];
@@ -98,11 +99,12 @@ const T = () => ["--tunnel", TUNNEL];
 const TARGET_D = () => `ws://127.0.0.1:${port}/`;
 
 /** A fresh state dir (with a tunnel sign-in) + a fresh builds dir. */
-function env(o: { hostLabelFile?: string } = {}): { home: string; builds: string } {
+function env(o: { hostLabelFile?: string; policy?: unknown } = {}): { home: string; builds: string } {
   const home = join(ROOT_TMP, `home-${++n}`);
   mkdirSync(home, { mode: 0o700 });
   writeFileSync(join(home, ".tokens.json"), JSON.stringify({ access: "fake-access", refresh: null, expiresAt: null }), { mode: 0o600 });
   if (o.hostLabelFile !== undefined) writeFileSync(join(home, HOST_LABEL_FILE), o.hostLabelFile);
+  if (o.policy !== undefined) writeFileSync(join(home, TARGET_POLICY_FILE), JSON.stringify(o.policy));
   return { home, builds: join(ROOT_TMP, `builds-${n}`) };
 }
 
@@ -154,9 +156,28 @@ function refusedNoSession(r: Run, e: { builds: string }, re: RegExp): void {
 
 // ---- unit ----
 
-test("hostClassOf: exactly 'mac' or a '-mac' suffix is mac-class; all else linux", () => {
+test("hostClassOf: a declared map is authoritative — undeclared labels have no class; with no map, the legacy name rule", () => {
+  // The new rule: class comes from a declaration, never from a label's
+  // spelling. Under a declared map, "mac-mini"/"macbook" are NOT pinned
+  // linux (the old name-rule pin): they are mac when declared mac, and
+  // classless (undefined) when undeclared — the build path fails loud
+  // rather than guess.
+  const declared = new Map<string, HostClass>([["mac-spike", "mac"], ["mac-mini", "mac"], ["build-box", "linux"]]);
+  assert.equal(hostClassOf("mac-spike", declared), "mac");
+  assert.equal(hostClassOf("MAC-MINI", declared), "mac", "a declared class beats the spelling");
+  assert.equal(hostClassOf("build-box", declared), "linux");
+  assert.equal(hostClassOf("macbook", declared), undefined, "undeclared: no class, never guessed");
+  assert.equal(hostClassOf("vm", declared), undefined);
+  assert.equal(hostClassOf("mac", declared), undefined, "even a mac-shaped name is classless when undeclared");
+  // No map at all (no declaration regime in force): the legacy name rule.
   for (const l of ["mac", "MAC", "studio-mac", "build-Mac"]) assert.equal(hostClassOf(l), "mac", l);
   for (const l of ["vm", "mac-mini", "macbook", "fake-box", "machine", ""]) assert.equal(hostClassOf(l), "linux", l);
+});
+
+test("localOsClass: darwin is mac-class; every other platform linux", () => {
+  assert.equal(localOsClass("darwin"), "mac");
+  assert.equal(localOsClass("linux"), "linux");
+  assert.equal(localOsClass("win32"), "linux");
 });
 
 test("deriveAhpdHost precedence: override → tunnel → env → state-dir config → hostname", () => {
@@ -182,6 +203,19 @@ test("parseBuildBlock: shape rules (doneCondition required, 'none' accepted, unk
   assert.throws(() => parseBuildBlock({ ...BUILD, artifact: "rel/DONE.md" }, bad), U(/absolute path/));
   for (const m of [0, -5, 1.5, "60"]) assert.throws(() => parseBuildBlock({ ...BUILD, expectedMin: m }, bad), U(/expectedMin/), String(m));
   assert.throws(() => parseBuildBlock({ ...BUILD, ahpdHost: "" }, bad), U(/ahpdHost/));
+});
+
+test("parseBuildBlock: doneCondition case-variants of 'none' are refused; an empty label falls back to absent", () => {
+  const bad = (what: string) => new CliError("usage", what);
+  const U = (re: RegExp) => (e: unknown) => e instanceof CliError && e.code === "usage" && re.test(e.message);
+  // "None"/"NONE" would be stored as verifiable conditions no watcher
+  // can satisfy — refused at parse time, naming the exact literal.
+  for (const dc of ["None", "NONE", "nOnE", " None "]) assert.throws(() => parseBuildBlock({ ...BUILD, doneCondition: dc }, bad), U(/case-variant of the unconditioned literal/), dc);
+  assert.equal(parseBuildBlock({ ...BUILD, doneCondition: "none" }, bad)?.doneCondition, "none");
+  // Empty label = no label (the record falls back to the build name).
+  assert.equal(parseBuildBlock({ ...BUILD, label: "" }, bad)?.label, undefined);
+  assert.equal(parseBuildBlock({ ...BUILD, label: "   " }, bad)?.label, undefined);
+  assert.equal(parseBuildBlock({ ...BUILD, label: "Nightly" }, bad)?.label, "Nightly");
 });
 
 test("isoLocal: local time with a ±HH:MM offset, seconds precision", () => {
@@ -283,9 +317,9 @@ test("spawn without a build block: build:null in --json and a positive build:nul
 // ---- refusals before any session ----
 
 test("artifact-family mismatch refuses the spawn before any session (both directions, direct and tunnel)", async () => {
+  // Direct loopback: the class is the local OS's (this host is linux),
+  // not the local label's spelling — a /Users artifact refuses.
   let e = env();
-  refusedNoSession(await run(e, spawnArgs(e.home, D(), specOf(BUILD), ["--json"]), { [HOST_LABEL_ENV]: "mac" }), e, /artifact \/home\/builder\/work\/demo-DONE\.md is not a Mac path .*host "mac" \(env\) is mac-class/);
-  e = env();
   refusedNoSession(await run(e, spawnArgs(e.home, D(), specOf({ ...BUILD, artifact: "/Users/x/DONE.md" }), ["--json"]), { [HOST_LABEL_ENV]: "vm-test" }), e, /artifact \/Users\/x\/DONE\.md is a Mac path .*host "vm-test" \(env\) is linux-class/);
   e = env();
   refusedNoSession(await run(e, spawnArgs(e.home, D(), specOf({ ...BUILD, ahpdHost: "studio-mac" }), ["--json"])), e, /host "studio-mac" \(override\) is mac-class/);
@@ -293,6 +327,25 @@ test("artifact-family mismatch refuses the spawn before any session (both direct
   e = env();
   refusedNoSession(await run(e, spawnArgs(e.home, T(), specOf({ ...BUILD, artifact: "/Users/x/DONE.md" }), ["--json"])), e, new RegExp(`host "${TUNNEL_NAME}" \\(tunnel\\) is linux-class`));
   assert.equal(existsSync(join(e.home, ".write-enabled")), false, "gates off after the refusal");
+});
+
+test("loopback direct: the class is the local OS's, never the local label's spelling", async () => {
+  // The local label says "mac", but the daemon is on THIS machine: the
+  // class follows the OS, not the spelling — the old name rule classed
+  // the label "mac" as mac on every OS.
+  const e = env();
+  const r = await run(e, spawnArgs(e.home, D(), specOf(BUILD), ["--json"]), { [HOST_LABEL_ENV]: "mac" });
+  if (localOsClass() === "linux") {
+    // On linux the /home artifact is fine and the record classes the
+    // host linux (the name rule would have refused this spawn).
+    assert.equal(r.exitCode, undefined, r.err);
+    assert.equal(jsonOf(r).build.hostClass, "linux");
+    assert.equal(jsonOf(r).build.ahpdHost, "mac", "the label is still the operator's local label");
+    assert.equal(recordOf(e.builds, "demo-build").ahpd_host, "mac");
+  } else {
+    // On macOS the same spawn refuses: mac-class, non-Mac artifact.
+    refusedNoSession(r, e, /host "mac" \(env\) is mac-class/);
+  }
 });
 
 test("missing / empty doneCondition with a build block refuses before any I/O; explicit 'none' is accepted and stamped", async () => {
@@ -334,7 +387,7 @@ test("dry-run previews the registration (derived host, record path) and writes n
   assert.equal(existsSync(e.builds), false);
   assert.equal(existsSync(join(e.home, SPAWN_LEDGER_FILE)), false);
   // A family mismatch is refused in dry-run too.
-  const bad = await run(e, spawnArgs(e.home, D(), specOf(BUILD), ["--dry-run", "--json"]), { [HOST_LABEL_ENV]: "mac" });
+  const bad = await run(e, spawnArgs(e.home, D(), specOf({ ...BUILD, artifact: "/Users/x/DONE.md" }), ["--dry-run", "--json"]), { [HOST_LABEL_ENV]: "vm-test" });
   assert.equal(bad.exitCode, 1); assert.equal(jsonOf(bad).error, "usage");
 });
 
@@ -392,11 +445,124 @@ test("spawn-send parity: doneCondition and artifact-family refusals create no se
   let e = env();
   refusedNoSession(await run(e, spawnSendArgs(e.home, D(), specOf(noDone), ["--json"]), { [HOST_LABEL_ENV]: "vm-test" }), e, /doneCondition" is required/);
   e = env();
-  refusedNoSession(await run(e, spawnSendArgs(e.home, D(), specOf(BUILD), ["--json"]), { [HOST_LABEL_ENV]: "mac" }), e, /is mac-class/);
+  refusedNoSession(await run(e, spawnSendArgs(e.home, D(), specOf({ ...BUILD, ahpdHost: "studio-mac" }), ["--json"])), e, /is mac-class/);
   e = env();
   const ok = await run(e, spawnSendArgs(e.home, D(), specOf({ ...BUILD, doneCondition: "none" }), ["--timeout-ms", "700", "--json"]), { [HOST_LABEL_ENV]: "vm-test" });
   assert.equal(ok.exitCode, 2, ok.err);
   assert.equal(recordOf(e.builds, "demo-build").unconditioned, true);
+});
+
+test("an empty build.label stamps the build name on the record", async () => {
+  const e = env();
+  const r = await run(e, spawnArgs(e.home, D(), specOf({ ...BUILD, label: "" }), ["--json"]), { [HOST_LABEL_ENV]: "vm-test" });
+  assert.equal(r.exitCode, undefined, r.err);
+  assert.equal(recordOf(e.builds, "demo-build").label, "demo-build");
+});
+
+// ---- declared host map (target policy) ----
+
+const MAC_ART = "/Users/tyler/work/demo-DONE.md";
+const confirmFor = (home: string, scope: string, command: "spawn" | "spawn-send", spec: string): string =>
+  mintTicket(home, "host-bound", hostBoundPreimage(scope, command === "spawn" ? { command, spec: JSON.parse(spec) } : { command, spec: JSON.parse(spec), text: TEXT }));
+
+test("policy-declared host: the declaration classes the build — 'mac-spike' is mac because declared, not spelled", async () => {
+  const policy = { targets: [{ tunnel: TUNNEL, host: { label: "mac-spike", class: "mac" } }] };
+  // No spec override: label + class come from the declaration.
+  let e = env({ policy });
+  const spec = specOf({ ...BUILD, artifact: MAC_ART });
+  let f = tmpFiles({ "spec.json": spec });
+  let r = await run(e, ["spawn", ...T(), "--spec-file", f["spec.json"], "--ticket-sha256", mintTicket(e.home, "spawn", spec), "--confirm-sha256", confirmFor(e.home, `tunnel:${TUNNEL}`, "spawn", spec), "--json"]);
+  assert.equal(r.exitCode, undefined, r.err);
+  assert.equal(jsonOf(r).build.ahpdHost, "mac-spike");
+  assert.equal(jsonOf(r).build.ahpdHostSource, "policy");
+  assert.equal(jsonOf(r).build.hostClass, "mac");
+  assert.equal(recordOf(e.builds, "demo-build").ahpd_host, "mac-spike");
+  // build.ahpdHost naming the declared label: same class, override source.
+  e = env({ policy });
+  const spec2 = specOf({ ...BUILD, ahpdHost: "mac-spike", artifact: MAC_ART });
+  f = tmpFiles({ "spec.json": spec2 });
+  r = await run(e, ["spawn", ...T(), "--spec-file", f["spec.json"], "--ticket-sha256", mintTicket(e.home, "spawn", spec2), "--confirm-sha256", confirmFor(e.home, `tunnel:${TUNNEL}`, "spawn", spec2), "--json"]);
+  assert.equal(r.exitCode, undefined, r.err);
+  assert.equal(jsonOf(r).build.ahpdHostSource, "override");
+  assert.equal(jsonOf(r).build.hostClass, "mac");
+});
+
+test("policy in force: build.ahpdHost naming an undeclared label fails loud, tickets unconsumed", async () => {
+  const e = env({ policy: { targets: [{ tunnel: TUNNEL, host: { label: "mac-spike", class: "mac" } }] } });
+  const spec = specOf({ ...BUILD, ahpdHost: "some-other-mac", artifact: MAC_ART });
+  const primary = mintTicket(e.home, "spawn", spec);
+  const confirm = confirmFor(e.home, `tunnel:${TUNNEL}`, "spawn", spec);
+  const f = tmpFiles({ "spec.json": spec });
+  const r = await run(e, ["spawn", ...T(), "--spec-file", f["spec.json"], "--ticket-sha256", primary, "--confirm-sha256", confirm, "--json"]);
+  refusedNoSession(r, e, /build\.ahpdHost "some-other-mac" has no declared host class/);
+  assert.equal(isTicketConsumed(e.home, primary), false);
+  assert.equal(isTicketConsumed(e.home, confirm), false);
+});
+
+test("policy in force, no declared host: build spawns fail loud (tunnel + non-loopback direct); a bare entry still serves a non-build spawn", async () => {
+  let e = env({ policy: { targets: [{ tunnel: TUNNEL }] } });
+  const spec = specOf(BUILD);
+  const primary = mintTicket(e.home, "spawn", spec);
+  const confirm = confirmFor(e.home, `tunnel:${TUNNEL}`, "spawn", spec);
+  const f = tmpFiles({ "spec.json": spec });
+  const r = await run(e, ["spawn", ...T(), "--spec-file", f["spec.json"], "--ticket-sha256", primary, "--confirm-sha256", confirm, "--json"]);
+  refusedNoSession(r, e, /no host is declared for tunnel target fake-tunnel-1/);
+  assert.equal(isTicketConsumed(e.home, primary), false);
+  assert.equal(isTicketConsumed(e.home, confirm), false);
+  // The same bare entry carries a spawn without a build block unchanged.
+  const bare = specOf();
+  const ok = await run(e, ["spawn", ...T(), "--spec-file", tmpFiles({ "spec.json": bare })["spec.json"], "--ticket-sha256", mintTicket(e.home, "spawn", bare), "--confirm-sha256", confirmFor(e.home, `tunnel:${TUNNEL}`, "spawn", bare), "--json"]);
+  assert.equal(ok.exitCode, undefined, ok.err);
+  assert.equal(jsonOf(ok).build, null);
+  // Non-loopback direct target, listed but with no declared host.
+  e = env({ policy: { targets: [{ url: "ws://10.255.255.1:9999" }] } });
+  const primary2 = mintTicket(e.home, "spawn", spec);
+  const confirm2 = confirmFor(e.home, "ws://10.255.255.1:9999/", "spawn", spec);
+  const r2 = await run(e, ["spawn", "--url", "ws://10.255.255.1:9999", "--spec-file", f["spec.json"], "--ticket-sha256", primary2, "--confirm-sha256", confirm2, "--json"], { [TOKEN_ENV]: TOKEN });
+  refusedNoSession(r2, e, /no host is declared for direct target ws:\/\/10\.255\.255\.1:9999\//);
+  assert.equal(isTicketConsumed(e.home, primary2), false);
+});
+
+test("preflight before consumption: a policy class refusal burns neither ticket (spawn/spawn-send × tunnel/direct)", async () => {
+  const policy = { targets: [{ tunnel: TUNNEL, host: { label: "linux-box", class: "linux" } }, { url: TARGET_D(), host: { label: "loop-mac", class: "mac" } }] };
+  const macSpec = specOf({ ...BUILD, artifact: MAC_ART });
+  const homeSpec = specOf(BUILD);
+  // spawn × tunnel: declared linux, Mac artifact.
+  let e = env({ policy });
+  let primary = mintTicket(e.home, "spawn", macSpec);
+  let confirm = confirmFor(e.home, `tunnel:${TUNNEL}`, "spawn", macSpec);
+  let f = tmpFiles({ "spec.json": macSpec, "text.md": TEXT });
+  let r = await run(e, ["spawn", ...T(), "--spec-file", f["spec.json"], "--ticket-sha256", primary, "--confirm-sha256", confirm, "--json"]);
+  refusedNoSession(r, e, /is linux-class/);
+  assert.equal(isTicketConsumed(e.home, primary), false, "primary unconsumed");
+  assert.equal(isTicketConsumed(e.home, confirm), false, "confirm unconsumed");
+  // spawn-send × tunnel: same refusal shape.
+  e = env({ policy });
+  primary = mintTicket(e.home, "spawn-send", `${macSpec}\n${TEXT}`);
+  confirm = confirmFor(e.home, `tunnel:${TUNNEL}`, "spawn-send", macSpec);
+  f = tmpFiles({ "spec.json": macSpec, "text.md": TEXT });
+  r = await run(e, ["spawn-send", ...T(), "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", primary, "--confirm-sha256", confirm, "--json"]);
+  refusedNoSession(r, e, /is linux-class/);
+  assert.equal(isTicketConsumed(e.home, primary), false, "primary unconsumed");
+  assert.equal(isTicketConsumed(e.home, confirm), false, "confirm unconsumed");
+  // spawn × direct: the loopback URL's declared host is mac-class; a linux artifact refuses.
+  e = env({ policy });
+  primary = mintTicket(e.home, "spawn", homeSpec);
+  confirm = confirmFor(e.home, TARGET_D(), "spawn", homeSpec);
+  f = tmpFiles({ "spec.json": homeSpec, "text.md": TEXT });
+  r = await run(e, ["spawn", ...D(), "--spec-file", f["spec.json"], "--ticket-sha256", primary, "--confirm-sha256", confirm, "--json"]);
+  refusedNoSession(r, e, /is mac-class/);
+  assert.equal(isTicketConsumed(e.home, primary), false, "primary unconsumed");
+  assert.equal(isTicketConsumed(e.home, confirm), false, "confirm unconsumed");
+  // spawn-send × direct: same refusal shape.
+  e = env({ policy });
+  primary = mintTicket(e.home, "spawn-send", `${homeSpec}\n${TEXT}`);
+  confirm = confirmFor(e.home, TARGET_D(), "spawn-send", homeSpec);
+  f = tmpFiles({ "spec.json": homeSpec, "text.md": TEXT });
+  r = await run(e, ["spawn-send", ...D(), "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", primary, "--confirm-sha256", confirm, "--json"]);
+  refusedNoSession(r, e, /is mac-class/);
+  assert.equal(isTicketConsumed(e.home, primary), false, "primary unconsumed");
+  assert.equal(isTicketConsumed(e.home, confirm), false, "confirm unconsumed");
 });
 
 test("spawn-send parity: record-write failure stops before the first turn and reports both facts", async () => {

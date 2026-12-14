@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+### Build registration: host class is declared, never guessed from a name
+
+- **A build's host class now comes from a declaration, not from the
+  host label's spelling.** Registration used to class a host mac when
+  its label was exactly `mac` or ended in `-mac` and linux otherwise,
+  so a Mac daemon labelled e.g. `mac-spike` classed as linux and its
+  `/Users/…` build artifacts were refused as unobservable. A target
+  policy entry can now declare its host —
+  `"host": {"label": "mac-spike", "class": "mac"}` — and that declared
+  label → class mapping is what the artifact-family check uses.
+- **With a target policy in force, a build-carrying `spawn` /
+  `spawn-send` to a tunnel or non-loopback target with no declared
+  host fails with a `usage` error** naming the remedy, instead of
+  stamping this machine's hostname onto a remote daemon. A spec's
+  `build.ahpdHost` still overrides the label, but under a policy its
+  class must be declared for that label. Bare policy entries (no
+  `host`) stay valid for every other command, and a spawn without a
+  build block is unchanged.
+- **A loopback direct target classes by the local OS** (macOS →
+  mac-class, anything else linux): the daemon is on this machine, so
+  the label's spelling no longer decides. A host declared for the
+  loopback target in the policy still wins.
+- **Registration preflight now runs before any ticket is consumed.**
+  A registry-name or host-class refusal used to burn the run's
+  single-use tickets; it now leaves both the primary and the
+  host-bound confirm ticket unconsumed, in both `spawn` and
+  `spawn-send`, for tunnel and direct targets alike.
+- Smaller fixes in the same round: an empty `build.label` falls back
+  to the build name on the record (instead of stamping an empty
+  label), and a `build.doneCondition` that is a case-variant of the
+  unconditioned literal (`None`, `NONE`, …) is refused at parse time
+  instead of being stored as a condition no watcher can satisfy.
+
 ### Health and error-handling fixes
 
 - **An invalid rig URL no longer reads as a usage exit.** The health

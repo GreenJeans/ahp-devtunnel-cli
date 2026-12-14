@@ -13,16 +13,21 @@
  *  positive fact, not an absence. Every spawn, with or without a block,
  *  gets a ledger line.
  *
- *  Host label (`ahpd_host`) precedence: `build.ahpdHost` → the Dev Tunnel
- *  name when connected via a tunnel → the local host label
- *  (`AHP_CLI_HOST_LABEL`, else the first line of `.host-label` in the
- *  state dir, else `os.hostname()`). The source is stamped on the record
- *  (`ahpd_host_source`). An unrecognized label is not an error — the
- *  build watch owns label → probe mapping.
+ *  Host label (`ahpd_host`) precedence: `build.ahpdHost` → the host
+ *  declared for the target in the target policy (see src/envelope.ts)
+ *  → the Dev Tunnel name when connected via a tunnel → the local host
+ *  label (`AHP_CLI_HOST_LABEL`, else the first line of `.host-label`
+ *  in the state dir, else `os.hostname()`). The source is stamped on
+ *  the record (`ahpd_host_source`). An unrecognized label is not an
+ *  error — the build watch owns label → probe mapping.
  *
- *  Host class (artifact-family rule, data-simple on purpose): a label is
- *  Mac-class when it is exactly `mac` or ends in `-mac` (case-insensitive);
- *  every other label is Linux-class. Mac-class → the artifact must start
+ *  Host class (artifact-family rule): a label's spelling never decides
+ *  its class. The class comes from a declaration — the target policy's
+ *  per-target host map (label → class), or, for a daemon on this
+ *  machine (a loopback direct target), the local OS. The legacy name
+ *  rule (exactly `mac` or a `-mac` suffix → mac, else linux) survives
+ *  only where no declaration regime is in force at all (no target
+ *  policy) — see `hostClassOf`. Mac-class → the artifact must start
  *  with `/Users/`; Linux-class → it must not. */
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
@@ -73,14 +78,28 @@ export function parseBuildBlock(raw: unknown, bad: (what: string) => CliError): 
   if (!nonEmpty(b.room)) throw bad(`spec "build.room" must be a non-empty string`);
   if (!nonEmpty(b.artifact) || !isAbsolute(b.artifact)) throw bad(`spec "build.artifact" must be a non-empty absolute path`);
   if (!nonEmpty(b.doneCondition)) throw bad(`spec "build.doneCondition" is required with a build block: a verifiable condition, or the explicit literal "${DONE_CONDITION_NONE}"`);
+  // A case-variant ("None", "NONE") would be stored as a verifiable
+  // condition no watcher can ever satisfy — refuse it at parse time and
+  // name the exact literal instead.
+  if (b.doneCondition.trim().toLowerCase() === DONE_CONDITION_NONE && b.doneCondition.trim() !== DONE_CONDITION_NONE) throw bad(`spec "build.doneCondition" "${b.doneCondition}" is a case-variant of the unconditioned literal — write exactly "${DONE_CONDITION_NONE}" for a deliberately unconditioned build, or a verifiable condition`);
   if (b.expectedMin !== undefined && !(typeof b.expectedMin === "number" && Number.isInteger(b.expectedMin) && b.expectedMin > 0)) throw bad(`spec "build.expectedMin" must be a positive integer (minutes)`);
   if (b.ahpdHost !== undefined && !nonEmpty(b.ahpdHost)) throw bad(`spec "build.ahpdHost" must be a non-empty string`);
   if (b.label !== undefined && typeof b.label !== "string") throw bad(`spec "build.label" must be a string`);
-  return b as unknown as BuildBlock;
+  const block = b as unknown as BuildBlock;
+  // An empty label is no label: the record falls back to the build name.
+  if (block.label !== undefined && !nonEmpty(block.label)) block.label = undefined;
+  return block;
 }
 
-export type HostSource = "override" | "tunnel" | "env" | "config" | "hostname";
-export interface DerivedHost { label: string; source: HostSource }
+export type HostSource = "override" | "policy" | "tunnel" | "env" | "config" | "hostname";
+export interface DerivedHost {
+  label: string;
+  source: HostSource;
+  /** The host class a rule resolved alongside the label (a policy
+   *  declaration, or the local OS for a loopback target). Absent when
+   *  only the label was derived — `hostClassOf` is the fallback. */
+  cls?: HostClass;
+}
 
 /** The CLI's local host label: env → state-dir `.host-label` → hostname. */
 export function localHostLabel(stateDirPath: string | undefined, env: NodeJS.ProcessEnv = process.env): DerivedHost {
@@ -103,15 +122,37 @@ export function deriveAhpdHost(o: { override?: string; tunnelName?: string; stat
 }
 
 export type HostClass = "mac" | "linux";
-export function hostClassOf(label: string): HostClass {
+
+/** A label's host class. With a declared map (the target policy's
+ *  label → class declarations), the map is authoritative: a label it
+ *  does not declare has NO class (undefined) — its spelling is never
+ *  guessed at. With no map at all, the legacy name rule applies
+ *  (exactly `mac` or a `-mac` suffix → mac, else linux): the posture
+ *  for runs with no declaration regime in force. */
+export function hostClassOf(label: string): HostClass;
+export function hostClassOf(label: string, declared: ReadonlyMap<string, HostClass>): HostClass | undefined;
+export function hostClassOf(label: string, declared?: ReadonlyMap<string, HostClass>): HostClass | undefined {
   const l = label.trim().toLowerCase();
+  if (declared) return declared.get(l);
   return l === "mac" || l.endsWith("-mac") ? "mac" : "linux";
 }
 
+/** The local machine's host class, from the OS itself: a daemon on
+ *  this machine (a loopback direct target) is mac-class exactly when
+ *  this machine runs macOS. */
+export function localOsClass(platform: NodeJS.Platform = process.platform): HostClass {
+  return platform === "darwin" ? "mac" : "linux";
+}
+
 /** Artifact-path family check. Throws a usage error naming the artifact
- *  and the host class; callers run it before any session is created. */
-export function assertArtifactFamily(artifact: string, host: DerivedHost): void {
-  const cls = hostClassOf(host.label);
+ *  and the host class; callers run it before any session is created.
+ *  The class is the one resolved with the host (`cls`), else looked up
+ *  in the declared map when one is given, else the no-map name rule.
+ *  A label with no class under a declared map fails loud — the family
+ *  is never guessed from the label's spelling. */
+export function assertArtifactFamily(artifact: string, host: DerivedHost, declared?: ReadonlyMap<string, HostClass>): void {
+  const cls = host.cls ?? (declared ? hostClassOf(host.label, declared) : hostClassOf(host.label));
+  if (cls === undefined) throw new CliError("usage", `build artifact ${artifact}: host "${host.label}" (${host.source}) has no declared host class — declare the host for its target in the target policy (.target-policy.json) so the artifact family can be checked; aborting, nothing created`);
   const macPath = artifact.startsWith("/Users/");
   if (cls === "mac" && !macPath) throw new CliError("usage", `build artifact ${artifact} is not a Mac path (/Users/…) but host "${host.label}" (${host.source}) is mac-class — the watch could never observe it; aborting, nothing created`);
   if (cls === "linux" && macPath) throw new CliError("usage", `build artifact ${artifact} is a Mac path (/Users/…) but host "${host.label}" (${host.source}) is linux-class — the watch could never observe it; aborting, nothing created (set build.ahpdHost if this host is a Mac)`);
