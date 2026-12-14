@@ -1031,7 +1031,7 @@ at decision time, for a subscriber that routes escalations; it changes
 nothing about what attend answers or how.
 
 ```json
-{ "v": 1, "ts": "<ISO>", "type": "gate_opened|gate_escalated|gate_resolved",
+{ "v": 1, "ts": "<ISO>", "type": "gate_opened|gate_escalated|gate_resolved|gate_died|turn_ended",
   "gate": { "target": "<hostScope>", "sessionUri": "ahp-session:/…", "turnId": "<id>", "gateId": "<id>", "kind": "tool-confirmation|input|…" },
   "command_shape": "<tool input, ≤500 chars, secrets redacted>|null",
   "classification": "in-envelope|escalated:<basis>|kind-excluded|human-ticketed",
@@ -1073,6 +1073,34 @@ nothing about what attend answers or how.
   `attend-actions.jsonl`. Attend keeps running.
 - Events are written in dry-run mode too. Gates still open when attend
   stops get no `gate_resolved`.
+- `gate_died`: written **in place of** `gate_resolved` when the gate
+  dies with its turn. That means three things hold: attend escalated the
+  gate; nothing of attend's answered it (no answer was sent, or the
+  answer verb refused before dispatch); and the read that shows the gate
+  gone shows its session **settled** (no active turn, status `idle` or
+  `error`). `answerer` is `null`, `how` is `null`, `wait_ms` is
+  open → died, and `classification` is the gate's own. A gate that clears
+  while the turn is still running resolves as before. If the read has no
+  settle facts for the session, no gate dies.
+- `turn_ended`: an observation, not a verdict. It is written once per
+  turn (target | session | turn), on the first read that shows the
+  session settled after every gate attend tracked on that turn has
+  closed. Its `gate` carries the turn identity with `gateId`/`kind` set
+  to `null`, and the gate-level fields are `null`. It adds two fields:
+  - `turn`: `{ status, firstGateOpenedAt, lastGateClosedAt,
+    activeReadsAfterLastGate, activeTurnIdsAfterLastGate }`.
+    `activeReadsAfterLastGate` counts the reads after the last gate
+    closed that still showed the session active. `0` means no
+    continuation was seen, accurate to one poll.
+  - `history`: one entry per gate, in open order: `{ gateId, kind,
+    classification, end: "gate_resolved"|"gate_died", how, answerer,
+    wait_ms, closedAt }`.
+
+  A turn that ended right after an answered gate and a turn that kept
+  going both get `turn_ended`. The record is what tells them apart: a
+  reader derives "answered but never continued" from it. A session that
+  disappears from a complete listing gets no `turn_ended`, because its
+  gates already resolved as `session-gone`.
 
 **Heartbeat contract** — the driver surface a census reads. Path: the
 policy's `heartbeat` (default `attend-heartbeat.json` in the state dir),

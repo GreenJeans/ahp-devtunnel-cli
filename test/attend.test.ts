@@ -22,7 +22,7 @@ import {
   ATTEND_ACTIONS_FILE, ATTEND_ANSWER_PAYLOAD, ATTEND_POLICY_ENV, ATTEND_POLICY_FILE, DEFAULT_CADENCE_S, DEFAULT_HEARTBEAT_FILE,
   STALE_TICKET_REGIME, acquireLock, answerArgv, decideGate, heartbeatDead, isHumanTicketed, lockFileFor, outcomeFromAnswerJson, parseAttendPolicy,
   resolvePolicyPath, runAttendLoop, type AnswerOutcome, type AnswerRequest, type AttendAction, type Heartbeat,
-  COMMAND_SHAPE_MAX, DEFAULT_GATE_EVENT_FILE, classificationOf, commandShapeOf, resolutionOf, type GateEvent, type OpenGateFacts,
+  COMMAND_SHAPE_MAX, DEFAULT_GATE_EVENT_FILE, classificationOf, commandShapeOf, resolutionOf, type GateEvent, type OpenGateFacts, type GateStreamEvent, type TurnEndedEvent, diesWithTurn, sessionSettled,
 } from "../src/attend.js";
 import { composeStatus, deriveAnswerer } from "../src/session-status.js";
 
@@ -357,6 +357,90 @@ test("gate events: resolve attribution is best-known, never guessed (resolutionO
   let i = 0;
   await runAttendLoop({ policy, target: "ws://h:1", stateDir: dir, dryRun: false, maxCycles: 2, sleep: async () => {}, read: async () => { if (i++ === 1) throw new Error("socket closed"); return sess("ahp-session:/g", g); }, ticketFor: () => "t", answer: async () => { throw new Error("no"); }, host: { label: null, source: "x" } });
   assert.deepEqual(readFileSync(policy.gateEventFile, "utf8").trim().split("\n").map((l) => (JSON.parse(l) as GateEvent).type), ["gate_opened", "gate_escalated"]);
+});
+
+/** A read with settle facts: `st` is the session's status + active turn. */
+const withState = (uri: string, st: { status: string; activeTurnId: string | null }, ...gates: ReturnType<typeof tc>[]): Read => ({ ...sess(uri, ...gates), sessionStates: { [uri]: st } });
+const SETTLED = { status: "idle", activeTurnId: null };
+const PARKED = { status: "input_needed", activeTurnId: "t1" };
+const RUNNING = { status: "in_progress", activeTurnId: "t1" };
+const asStream = (evs: GateEvent[]) => evs as unknown as GateStreamEvent[];
+
+test("gate_died: escalated gate + session settles without the gate clearing → exactly one gate_died; answered and still-open gates emit none", async () => {
+  const U = "ahp-session:/dead";
+  const r = await runSequence({ sessions: {} }, [withState(U, PARKED, tc("tc-d1", "git push")), withState(U, SETTLED), withState(U, SETTLED), withState(U, SETTLED)]);
+  assert.equal(r.calls.length, 0, "answering unchanged: nothing sent");
+  const died = r.events.filter((e) => e.type === "gate_died");
+  assert.equal(died.length, 1);
+  assert.deepEqual(died[0], {
+    v: 1, ts: "2026-12-14T17:00:20.000Z", type: "gate_died",
+    gate: { target: "ws://h:1", sessionUri: U, turnId: "t1", gateId: "tc-d1", kind: "tool-confirmation" },
+    command_shape: "git push", classification: "escalated:session-uncovered", answerer: null, wait_ms: 20_000, how: null,
+  });
+  assert.equal(r.events.filter((e) => e.type === "gate_resolved").length, 0, "gate_died is the gate's closing event, in place of gate_resolved");
+  // Answered by attend, then settled: resolved, never died.
+  const ans = await runSequence(COVER_ALL, [withState(U, PARKED, tc("tc-d2", "npm test")), withState(U, SETTLED)]);
+  assert.deepEqual(ans.events.filter((e) => (e.type as string) !== "turn_ended").map((e) => [e.type, e.how]), [["gate_opened", null], ["gate_resolved", "answered-by-attend"]]);
+  // Escalated and still open (session parked on it) across reads: none.
+  const still = await runSequence({ sessions: {} }, [withState(U, PARKED, tc("tc-d3", "make")), withState(U, PARKED, tc("tc-d3", "make")), withState(U, PARKED, tc("tc-d3", "make"))]);
+  assert.deepEqual(still.events.map((e) => e.type), ["gate_opened", "gate_escalated"]);
+  // Escalated, then cleared while the turn keeps running (answered on the session surface): resolved, not died.
+  const cont = await runSequence({ sessions: {} }, [withState(U, PARKED, tc("tc-d4", "make")), withState(U, RUNNING), withState(U, SETTLED)]);
+  assert.deepEqual(cont.events.filter((e) => (e.type as string) !== "turn_ended").map((e) => [e.type, e.how]), [["gate_opened", null], ["gate_escalated", null], ["gate_resolved", "escalated"]]);
+  // input (kind-excluded) dies the same way; classification is the gate's own.
+  const inp = await runSequence({ sessions: {} }, [{ ...withState(U, PARKED), waiting: [{ uri: U, gates: [{ kind: "input", id: "rq-9", turnId: "t1", commandShape: null }] }] }, withState(U, SETTLED)]);
+  assert.deepEqual(inp.events.filter((e) => e.type === "gate_died").map((e) => e.classification), ["kind-excluded"]);
+  // No settle facts on the read (older read shape): no death, no turn end — prior behavior.
+  const legacy = await runSequence({ sessions: {} }, [sess(U, tc("tc-d5", "make")), sess(U)]);
+  assert.deepEqual(legacy.events.map((e) => e.type), ["gate_opened", "gate_escalated", "gate_resolved"]);
+  // Rules, directly.
+  assert.equal(sessionSettled({ status: "idle", activeTurnId: null }), true);
+  assert.equal(sessionSettled({ status: "error", activeTurnId: null }), true);
+  assert.equal(sessionSettled({ status: "idle", activeTurnId: "t1" }), false);
+  assert.equal(sessionSettled({ status: "unknown", activeTurnId: null }), false);
+  assert.equal(sessionSettled(undefined), false);
+  assert.equal(diesWithTurn({ answered: null, escalated: true }), true);
+  assert.equal(diesWithTurn({ answered: "refused", escalated: true }), true);
+  assert.equal(diesWithTurn({ answered: "unknown", escalated: true }), false, "an unverified dispatch may be what cleared it");
+  assert.equal(diesWithTurn({ answered: "ok", escalated: false }), false);
+  assert.equal(diesWithTurn({ answered: null, escalated: false }), false);
+});
+
+test("turn_ended: an answered gate followed by the session settling with no further activity → turn_ended with the answered resolution in its history", async () => {
+  const U = "ahp-session:/turn";
+  const r = await runSequence(COVER_ALL, [withState(U, PARKED, tc("tc-t1", "npm test")), withState(U, SETTLED), withState(U, SETTLED)]);
+  const ended = asStream(r.events).filter((e): e is TurnEndedEvent => e.type === "turn_ended");
+  assert.equal(ended.length, 1, "one turn_ended per turn identity");
+  assert.deepEqual(ended[0], {
+    v: 1, ts: "2026-12-14T17:00:20.000Z", type: "turn_ended",
+    gate: { target: "ws://h:1", sessionUri: U, turnId: "t1", gateId: null, kind: null },
+    command_shape: null, classification: null, answerer: null, wait_ms: null, how: null,
+    turn: { status: "idle", firstGateOpenedAt: "2026-12-14T17:00:00.000Z", lastGateClosedAt: "2026-12-14T17:00:20.000Z", activeReadsAfterLastGate: 0, activeTurnIdsAfterLastGate: [] },
+    history: [{ gateId: "tc-t1", kind: "tool-confirmation", classification: "in-envelope", end: "gate_resolved", how: "answered-by-attend", answerer: "attend", wait_ms: 20_000, closedAt: "2026-12-14T17:00:20.000Z" }],
+  });
+  assert.deepEqual(r.events.map((e) => e.type), ["gate_opened", "gate_resolved", "turn_ended"], "turn_ended follows the closing event");
+  assert.equal(r.calls.length, 1, "answering unchanged: one ticketed answer");
+});
+
+test("turn_ended: a gate answered and the turn CONTINUING emits turn_ended only at the turn's actual end, the continuation in the record; a died gate is in the history", async () => {
+  const U = "ahp-session:/cont";
+  const r = await runSequence(COVER_ALL, [withState(U, PARKED, tc("tc-c1", "npm test")), withState(U, RUNNING), withState(U, RUNNING), withState(U, SETTLED)]);
+  const ended = asStream(r.events).filter((e): e is TurnEndedEvent => e.type === "turn_ended");
+  assert.equal(ended.length, 1);
+  assert.equal(ended[0].ts, "2026-12-14T17:01:00.000Z", "emitted at the read that shows the session settled");
+  assert.deepEqual(ended[0].turn, { status: "idle", firstGateOpenedAt: "2026-12-14T17:00:00.000Z", lastGateClosedAt: "2026-12-14T17:00:20.000Z", activeReadsAfterLastGate: 2, activeTurnIdsAfterLastGate: ["t1"] });
+  // Two gates on one turn: the turn waits for both; the history carries both closings.
+  const two = await runSequence({ sessions: { "*": { answer: ["tool-confirmation"] } } }, [
+    { ...withState(U, PARKED), waiting: [{ uri: U, gates: [tc("tc-c2", "npm test"), { kind: "input", id: "rq-c3", turnId: "t1", commandShape: null }] }] },
+    { ...withState(U, PARKED), waiting: [{ uri: U, gates: [{ kind: "input", id: "rq-c3", turnId: "t1", commandShape: null }] }] },
+    withState(U, SETTLED),
+  ]);
+  assert.deepEqual(two.events.map((e) => e.type), ["gate_opened", "gate_opened", "gate_escalated", "gate_resolved", "gate_died", "turn_ended"]);
+  const h = (asStream(two.events).at(-1) as TurnEndedEvent).history;
+  assert.deepEqual(h.map((x) => [x.gateId, x.end, x.how]), [["tc-c2", "gate_resolved", "answered-by-attend"], ["rq-c3", "gate_died", null]]);
+  // Session gone from a complete listing: no turn_ended (gate_resolved session-gone says it).
+  const gone = await runSequence(COVER_ALL, [withState(U, PARKED, tc("tc-c4", "ls")), { sessions: 0, waiting: [], presence: { readable: [], unreadable: [], complete: true }, sessionStates: {} }]);
+  assert.equal(gone.events.filter((e) => (e.type as string) === "turn_ended").length, 0);
 });
 
 test("gate events: emission failure is isolated — answers proceed byte-identically, the error lands in the action log", async () => {

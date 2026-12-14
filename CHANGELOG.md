@@ -13,6 +13,13 @@
   attend's own reads, and are `unknown` when attend cannot tell. This
   lets a subscriber route escalations the moment they happen, instead of
   waiting for a person to notice.
+- **Turn deaths are now recorded.** A `gate_died` event replaces
+  `gate_resolved` when attend escalated a gate, nothing answered it, and
+  the session settled with the gate gone. A `turn_ended` event is written
+  once per turn, when the session settles after all of that turn's gates
+  have closed. It carries the turn's gate history and any activity seen
+  after the last gate, so a router can tell "answered but the turn never
+  continued" apart from a turn that carried on.
 - Answering is unchanged: same policy, same ticketed `answer` path, same
   payload. Emission is append-only and failure-isolated. A failed append
   is logged to the action log and never blocks an answer. The 20 s poll

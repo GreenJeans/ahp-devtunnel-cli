@@ -1501,7 +1501,10 @@ async function cmdAttend(rest: string[], out: Output): Promise<void> {
         const waiting = rows.filter((r) => r.waiting !== null).map((r) => ({ uri: r.uri, gates: gatesOut.get(r.uri) ?? [] }));
         // Presence for gate_resolved attribution (gate events only).
         const presence = { readable: rows.filter((r) => !("readError" in r)).map((r) => r.uri), unreadable: rows.filter((r) => "readError" in r).map((r) => r.uri), complete: enumeration.mode === "listed+ledger" };
-        return { sessions: rows.length, waiting, presence, ...(derived ? { host: { label: derived.label, source: derived.source } } : {}) };
+        // Settle facts for gate_died / turn_ended (gate events only).
+        const sessionStates: Record<string, { status: string; activeTurnId: string | null }> = {};
+        for (const r of rows) if (!("readError" in r) && r.status !== null) sessionStates[r.uri] = { status: r.status, activeTurnId: r.activeTurnId };
+        return { sessions: rows.length, waiting, presence, sessionStates, ...(derived ? { host: { label: derived.label, source: derived.source } } : {}) };
       }, afterPick);
     };
     const summary = await runAttendLoop({
