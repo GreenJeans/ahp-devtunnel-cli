@@ -98,7 +98,7 @@ exited. Every failure denies.
 | `gate-read record --from-domain --from-agent --to-domain --to-agent --class` | `{"record": gate record or null}` (re-checked by the core for the exact pair and class) |
 | `gate-read exited` | `{"exited": boolean}` |
 | `gate-read pin --domain D` | `{"registrar_key": {"publicKey", "fpr"} or null}` |
-| `book-handle` / `book-after-batch` / `book-create` / `book-legs` / `book-list` | the rule-of-two book (JSON on stdin) |
+| `book-handle` / `book-after-batch` / `book-create` / `book-legs` / `book-list` | the rule-of-two book (JSON on stdin). Since core 0.2.0 the book writes a settlement or refused-expired record on the own lane only while that lane's charter gate is open for every class it declares, and the Registrar must give the book that gate |
 
 The rule-of-two book runs inside the Registrar because its settlement records are Registrar-signed when they are written.
 
