@@ -144,11 +144,17 @@ test("CL-3 verification is file by file: exact match passes (metadata ignored); 
     mismatch(() => verifyCore(c.dir, c.pin), "unexpected", "lib/extra.js");
     c = fresh(); rmSync(join(c.dir, "lib", "sub", "b.js")); symlinkSync(join(t, "elsewhere.js"), join(c.dir, "lib", "sub", "b.js"));
     mismatch(() => verifyCore(c.dir, c.pin), "irregular", "lib/sub/b.js");
-    c = fresh(); chmodSync(join(c.dir, "lib", "entry.js"), 0o000);
-    mismatch(() => verifyCore(c.dir, c.pin), "irregular", "lib/entry.js (unreadable)");
-    chmodSync(join(c.dir, "lib", "entry.js"), 0o600);
-    c = fresh(); chmodSync(join(c.dir, "lib", "sub"), 0o000);
-    try { mismatch(() => verifyCore(c.dir, c.pin), "irregular", "(unreadable)"); } finally { chmodSync(join(c.dir, "lib", "sub"), 0o700); }
+    // The two unreadable cases below bind only where permission bits
+    // bind: root reads through mode 000, so as root they cannot refuse.
+    // Gate them on non-root (CI runners exercise them in full).
+    const asRoot = typeof process.getuid === "function" && process.getuid() === 0;
+    if (!asRoot) {
+      c = fresh(); chmodSync(join(c.dir, "lib", "entry.js"), 0o000);
+      mismatch(() => verifyCore(c.dir, c.pin), "irregular", "lib/entry.js (unreadable)");
+      chmodSync(join(c.dir, "lib", "entry.js"), 0o600);
+      c = fresh(); chmodSync(join(c.dir, "lib", "sub"), 0o000);
+      try { mismatch(() => verifyCore(c.dir, c.pin), "irregular", "(unreadable)"); } finally { chmodSync(join(c.dir, "lib", "sub"), 0o700); }
+    }
     c = fresh(); writeFileSync(join(c.dir, CORE_META_FILE), "anything at all");
     assert.equal(verifyCore(c.dir, c.pin).size, 3, "the install's own metadata file is never read for trust");
   } finally { rmSync(t, { recursive: true, force: true }); }
