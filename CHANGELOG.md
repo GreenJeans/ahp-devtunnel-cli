@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Attend: gate lifecycle events (event-driven gate watching)
+
+- **Attend now records each gate it sees as events.** It writes them as
+  JSONL to `gate-events.jsonl` in the state dir (path override: policy
+  key `gateEventFile`), using schema `gate-event/1`. Each gate gets one
+  `gate_opened` when attend first sees it, a `gate_escalated` at the same
+  moment when attend's decision is escalate, and a `gate_resolved` when
+  it clears. The resolve event's `how`/`answerer` are taken only from
+  attend's own reads, and are `unknown` when attend cannot tell. This
+  lets a subscriber route escalations the moment they happen, instead of
+  waiting for a person to notice.
+- Answering is unchanged: same policy, same ticketed `answer` path, same
+  payload. Emission is append-only and failure-isolated. A failed append
+  is logged to the action log and never blocks an answer. The 20 s poll
+  stays.
+
 ### Build registration: host class is declared, never guessed from a name
 
 - **A build's host class now comes from a declaration, not from the

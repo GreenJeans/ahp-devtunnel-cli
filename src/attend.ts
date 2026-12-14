@@ -31,9 +31,11 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, existsSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync, appendFileSync } from "node:fs";
+import { appendFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { CliError } from "./json-output.js";
+import { scrubSecrets } from "./scrub.js";
 import { STATE_FILE_MODE } from "./state-dir.js";
 
 // ---- policy --------------------------------------------------------------
@@ -42,6 +44,8 @@ export const ATTEND_POLICY_FILE = "attend-policy.json";
 export const ATTEND_POLICY_ENV = "AHP_ATTEND_POLICY";
 export const ATTEND_ACTIONS_FILE = "attend-actions.jsonl";
 export const DEFAULT_HEARTBEAT_FILE = "attend-heartbeat.json";
+/** Gate lifecycle events, JSONL in the state dir by default. */
+export const DEFAULT_GATE_EVENT_FILE = "gate-events.jsonl";
 export const DEFAULT_CADENCE_S = 20;
 /** F-d: a reader treats the driver as dead past this many cadences. */
 export const DEAD_AFTER_CADENCES = 3;
@@ -76,9 +80,11 @@ export interface AttendPolicy {
   cadenceS: number;
   /** Absolute heartbeat path (policy `heartbeat`, relative to the state dir). */
   heartbeat: string;
+  /** Absolute gate-event JSONL path (policy `gateEventFile`, relative to the state dir). */
+  gateEventFile: string;
 }
 
-const POLICY_KEYS = new Set(["sessions", "escalateDefault", "cadenceS", "heartbeat"]);
+const POLICY_KEYS = new Set(["sessions", "escalateDefault", "cadenceS", "heartbeat", "gateEventFile"]);
 const ENTRY_KEYS = new Set(["answer", "humanTicketed"]);
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -112,8 +118,13 @@ export function parseAttendPolicy(text: string, path: string, stateDirPath: stri
   }
   if (raw.cadenceS !== undefined && !(typeof raw.cadenceS === "number" && Number.isInteger(raw.cadenceS) && raw.cadenceS >= 1)) throw bad(`"cadenceS" must be a positive integer (seconds)`);
   if (raw.heartbeat !== undefined && !(typeof raw.heartbeat === "string" && raw.heartbeat.trim())) throw bad(`"heartbeat" must be a non-empty path`);
+  if (raw.gateEventFile !== undefined && !(typeof raw.gateEventFile === "string" && raw.gateEventFile.trim())) throw bad(`"gateEventFile" must be a non-empty path`);
   const hb = (raw.heartbeat as string | undefined) ?? DEFAULT_HEARTBEAT_FILE;
-  return { path, sessions, escalateDefault: true, cadenceS: (raw.cadenceS as number | undefined) ?? DEFAULT_CADENCE_S, heartbeat: isAbsolute(hb) ? hb : join(stateDirPath, hb) };
+  const ge = (raw.gateEventFile as string | undefined) ?? DEFAULT_GATE_EVENT_FILE;
+  return {
+    path, sessions, escalateDefault: true, cadenceS: (raw.cadenceS as number | undefined) ?? DEFAULT_CADENCE_S,
+    heartbeat: isAbsolute(hb) ? hb : join(stateDirPath, hb), gateEventFile: isAbsolute(ge) ? ge : join(stateDirPath, ge),
+  };
 }
 
 /** Load the policy for `attend`: absent is a loud refusal (no policy = no
@@ -343,11 +354,126 @@ export function subprocessAnswerRunner(cliEntry: string, targetArgs: string[], t
   };
 }
 
+// ---- gate events (emitted by attend itself, at decision time) ---------------
+//
+// Every gate attend observes gets lifecycle events appended to the gate
+// event file (schema `gate-event/1`, one JSON object per line):
+// `gate_opened` once per gate identity G (target|sessionUri|turnId|gateId)
+// when attend first observes it, `gate_escalated` at the same moment when
+// attend's decision is escalate (and later, when an in-envelope answer
+// fails and attend escalates it, classification `escalated:answer-failed`),
+// and `gate_resolved` when the gate is no longer open on a read. Emission
+// is append-only and failure-isolated: appends are queued off the answer
+// path (never awaited by it) and an append failure is logged, never thrown.
+// Events change nothing about what attend answers or how.
+
+export const GATE_EVENT_VERSION = 1;
+export const COMMAND_SHAPE_MAX = 500;
+export type GateEventType = "gate_opened" | "gate_escalated" | "gate_resolved";
+/** How a gate cleared, best-known from attend's own reads; `unknown` when
+ *  attend cannot tell (never guessed). */
+export type GateResolvedHow = "answered-by-attend" | "escalated" | "session-surface" | "session-gone" | "unknown";
+export type GateEventAnswerer = "attend" | "session-surface" | "unknown" | null;
+export interface GateEvent {
+  v: typeof GATE_EVENT_VERSION;
+  ts: string;
+  type: GateEventType;
+  gate: { target: string; sessionUri: string; turnId: string; gateId: string; kind: string };
+  /** Tool-confirmation gates: the command string (secret-scrubbed, first
+   *  COMMAND_SHAPE_MAX chars); null for every other kind. */
+  command_shape: string | null;
+  /** in-envelope | escalated:<basis> | kind-excluded | human-ticketed. */
+  classification: string;
+  answerer: GateEventAnswerer;
+  /** opened→resolved delta on gate_resolved; null otherwise. */
+  wait_ms: number | null;
+  /** gate_resolved only; null on the other types. */
+  how: GateResolvedHow | null;
+}
+
+/** Gate identity G (the dedupe key for gate_opened). */
+export function gateIdentity(target: string, sessionUri: string, turnId: string, gateId: string): string {
+  return `${target}|${sessionUri}|${turnId}|${gateId}`;
+}
+
+/** Attend's decision in the event vocabulary (reuses DecisionBasis). */
+export function classificationOf(dec: Pick<Decision, "answer" | "basis">): string {
+  if (dec.answer) return "in-envelope";
+  if (dec.basis === "kind-excluded" || dec.basis === "human-ticketed") return dec.basis;
+  return `escalated:${dec.basis}`;
+}
+
+/** The command string of a tool-confirmation gate (its `toolInput`: the
+ *  string itself, or an object's `command` string, else its JSON), scrubbed
+ *  of secret shapes and truncated; null for other kinds or no input. */
+export function commandShapeOf(g: { kind: string; toolInput?: unknown }): string | null {
+  if (g.kind !== ANSWERABLE_KIND || g.toolInput === undefined || g.toolInput === null) return null;
+  // Total: this runs inside the composed read, where a throw would turn a
+  // readable session into a read error — an unrenderable input is null.
+  try {
+    const ti = g.toolInput;
+    const raw = typeof ti === "string" ? ti : isObj(ti) && typeof ti.command === "string" ? ti.command : JSON.stringify(ti);
+    return typeof raw === "string" ? scrubSecrets(raw).slice(0, COMMAND_SHAPE_MAX) : null;
+  } catch { return null; }
+}
+
+/** What attend knows about one open gate, for its resolve attribution. */
+export interface OpenGateFacts {
+  /** The answer verb's result for attend's answer (null = attend sent none). */
+  answered: AnswerOutcome["result"] | null;
+  /** Attend escalated (or, in dry-run, would have escalated) this gate. */
+  escalated: boolean;
+}
+
+/** `how` + `answerer` for a gate no longer open. `sessionPresent`: true =
+ *  the session was read this cycle and the gate is gone from it; false =
+ *  the session is absent from a complete listing; null = unknown. */
+export function resolutionOf(f: OpenGateFacts, sessionPresent: boolean | null): { how: GateResolvedHow; answerer: Exclude<GateEventAnswerer, null> } {
+  if (f.answered === "ok") return { how: "answered-by-attend", answerer: "attend" };
+  if (sessionPresent === false) return { how: "session-gone", answerer: "unknown" };
+  // Dispatched with an unverified or errored outcome: attend's own answer
+  // may be what cleared it — cannot tell.
+  if (f.answered === "unknown" || f.answered === "error") return { how: "unknown", answerer: "unknown" };
+  if (sessionPresent === null) return { how: "unknown", answerer: "unknown" };
+  // The session is live, attend did not answer, the gate is gone.
+  return f.escalated ? { how: "escalated", answerer: "session-surface" } : { how: "session-surface", answerer: "session-surface" };
+}
+
+export interface GateEventSink { emit: (ev: GateEvent) => void; flush: () => Promise<void> }
+
+/** Append-only JSONL sink (0600). `emit` never throws and never blocks:
+ *  lines are queued in order on a promise chain; a failed append calls
+ *  `onError` (itself guarded) and the chain continues. */
+export function fileGateEventSink(path: string, onError: (err: Error, ev: GateEvent) => void): GateEventSink {
+  let chain: Promise<void> = Promise.resolve();
+  return {
+    emit: (ev) => {
+      let line: string;
+      try { line = JSON.stringify(ev) + "\n"; } catch (e) { try { onError(e as Error, ev); } catch { /* isolated */ } return; }
+      chain = chain.then(() => appendFile(path, line, { mode: STATE_FILE_MODE })).catch((e: unknown) => { try { onError(e as Error, ev); } catch { /* isolated */ } });
+    },
+    flush: () => chain,
+  };
+}
+
 // ---- the watch loop --------------------------------------------------------
 
-export interface ObservedGate { kind: string; id: string; turnId: string }
+export interface ObservedGate {
+  kind: string; id: string; turnId: string;
+  /** Gate-event command_shape (commandShapeOf); absent = null. */
+  commandShape?: string | null;
+}
 export interface ObservedSession { uri: string; gates: ObservedGate[] }
-export interface CycleRead { sessions: number; waiting: ObservedSession[]; host?: { label: string; source: string } }
+export interface CycleRead {
+  sessions: number; waiting: ObservedSession[]; host?: { label: string; source: string };
+  /** Session presence this cycle, for gate_resolved attribution only:
+   *  `readable` = read OK, `unreadable` = enumerated but the read failed
+   *  (its gates are left open, not resolved), `complete` = the host
+   *  listing succeeded (so absence means the session is gone). Absent =
+   *  presence unknown (a cleared gate resolves with how `unknown`, unless
+   *  attend answered it). */
+  presence?: { readable: string[]; unreadable: string[]; complete: boolean };
+}
 
 export interface AttendDeps {
   policy: AttendPolicy;
@@ -369,6 +495,8 @@ export interface AttendDeps {
   now?: () => Date;
   log?: (line: string) => void;
   signal?: AbortSignal;
+  /** Gate-event sink override (tests); default appends to policy.gateEventFile. */
+  gateEvents?: GateEventSink;
 }
 export interface AttendSummary { cycles: number; decisions: Record<DecisionName, number>; failedCycles: number; actionLog: string; heartbeat: string }
 
@@ -409,6 +537,21 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
     pid: process.pid, startedAt, state, dryRun: d.dryRun, policy: d.policy.path, actionLog, cycles,
     version: d.version ?? "unknown", alert: shaMismatchStreak >= STALE_REGIME_STREAK ? STALE_TICKET_REGIME : null, lastCycle,
   });
+  // Gate events: failure-isolated — an emission error goes to the action
+  // log (and the log stream), never up into the loop.
+  const onEmitError = (err: Error, ev: GateEvent) => {
+    log(`gate-event: ${ev.type} emit failed for session=${ev.gate.sessionUri} gate=${ev.gate.gateId}: ${err.message}`);
+    try {
+      appendFileSync(actionLog, JSON.stringify({ at: now().toISOString(), target: d.target, gateEventError: { type: ev.type, sessionUri: ev.gate.sessionUri, turnId: ev.gate.turnId, gateId: ev.gate.gateId, file: d.policy.gateEventFile, message: err.message } }) + "\n", { mode: STATE_FILE_MODE });
+    } catch { /* the log line above stands */ }
+  };
+  const sink = d.gateEvents ?? fileGateEventSink(d.policy.gateEventFile, onEmitError);
+  interface OpenGate extends OpenGateFacts { openedMs: number; gate: GateEvent["gate"]; commandShape: string | null; classification: string }
+  const open = new Map<string, OpenGate>();
+  const emit = (type: GateEventType, o: OpenGate, extra: Partial<Pick<GateEvent, "answerer" | "wait_ms" | "how">> = {}) => {
+    const ev: GateEvent = { v: GATE_EVENT_VERSION, ts: now().toISOString(), type, gate: o.gate, command_shape: o.commandShape, classification: o.classification, answerer: null, wait_ms: null, how: null, ...extra };
+    try { sink.emit(ev); } catch (e) { onEmitError(e as Error, ev); }
+  };
   const record = (a: Omit<AttendAction, "at" | "target">) => {
     appendAttendAction(d.stateDir, { at: now().toISOString(), target: d.target, ...a });
     decisions[a.decision]++;
@@ -436,6 +579,9 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
         continue;
       }
       let made = 0;
+      // Every gate open on this read (complete before any answer runs, so
+      // an aborted cycle cannot mistake an unvisited gate for a cleared one).
+      const openNow = new Set(read.waiting.flatMap((s) => s.gates.map((g) => gateIdentity(d.target, s.uri, g.turnId, g.id))));
       for (const s of read.waiting) {
         for (const g of s.gates) {
           if (signal.aborted) break;
@@ -445,6 +591,19 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
           made++;
           const dec = decideGate(d.policy, s.uri, g.kind);
           const base = { sessionUri: s.uri, gateId: g.id, turnId: g.turnId, kind: g.kind, policyEntry: dec.policyEntry };
+          // gate_opened once per G (a deferred gate re-decided on a later
+          // cycle is already open), before attend acts on the decision.
+          const gid = gateIdentity(d.target, s.uri, g.turnId, g.id);
+          let og = open.get(gid);
+          if (!og) {
+            og = {
+              openedMs: now().getTime(), gate: { target: d.target, sessionUri: s.uri, turnId: g.turnId, gateId: g.id, kind: g.kind },
+              commandShape: g.commandShape ?? null, classification: classificationOf(dec), answered: null, escalated: !dec.answer,
+            };
+            open.set(gid, og);
+            emit("gate_opened", og, { answerer: dec.answer ? "attend" : null });
+            if (!dec.answer) emit("gate_escalated", og);
+          }
           if (!dec.answer) { record({ ...base, decision: d.dryRun ? "would-escalate" : "escalated", basis: dec.basis, answerOutcome: null }); beat(); continue; }
           if (d.dryRun) { record({ ...base, decision: "would-answer", basis: dec.basis, answerOutcome: null }); beat(); continue; }
           const ticketSha256 = d.ticketFor(s.uri, g.id, ATTEND_ANSWER_PAYLOAD);
@@ -477,8 +636,27 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
           }
           record({ ...base, decision: "answered", basis: dec.basis, answerOutcome: outcome });
           if (outcome.result !== "ok") record({ ...base, decision: "escalated", basis: "answer-failed", answerOutcome: outcome });
+          og.answered = outcome.result;
+          if (outcome.result !== "ok") {
+            og.escalated = true;
+            og.classification = classificationOf({ answer: false, basis: "answer-failed" });
+            emit("gate_escalated", og);
+          }
           beat();
         }
+      }
+      // gate_resolved for every open gate this read no longer shows.
+      const pres = read.presence;
+      const readable = pres ? new Set(pres.readable) : null;
+      const unreadable = pres ? new Set(pres.unreadable) : null;
+      for (const [gid, og] of open) {
+        if (openNow.has(gid)) continue;
+        const uri = og.gate.sessionUri;
+        if (unreadable?.has(uri)) continue; // unread this cycle: still open as far as attend knows
+        const present = readable?.has(uri) ? true : pres?.complete ? false : null;
+        const r = resolutionOf(og, present);
+        open.delete(gid);
+        emit("gate_resolved", og, { answerer: r.answerer, how: r.how, wait_ms: Math.max(0, now().getTime() - og.openedMs) });
       }
       lastCycle = { at: now().toISOString(), ok: true, sessions: read.sessions, waiting: read.waiting.length, decisions: made };
       beat();
@@ -486,6 +664,7 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
       await sleep(d.policy.cadenceS * 1000, signal);
     }
   } finally {
+    try { await sink.flush(); } catch { /* emission is failure-isolated */ }
     try { beat("stopped"); } catch { /* best effort on the way out */ }
   }
   return { cycles, decisions, failedCycles, actionLog, heartbeat: d.policy.heartbeat };

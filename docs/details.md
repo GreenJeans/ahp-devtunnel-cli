@@ -950,7 +950,8 @@ the first cycle).
   },
   "escalateDefault": true,
   "cadenceS": 20,
-  "heartbeat": "attend-heartbeat.json"
+  "heartbeat": "attend-heartbeat.json",
+  "gateEventFile": "gate-events.jsonl"
 }
 ```
 
@@ -964,6 +965,9 @@ the first cycle).
 - `cadenceS`: poll interval in seconds (positive integer, default 20).
 - `heartbeat`: heartbeat path (default `attend-heartbeat.json`; a
   relative path is relative to the state dir).
+- `gateEventFile`: gate event path (default `gate-events.jsonl`; a
+  relative path is relative to the state dir). See the gate event
+  contract below.
 - Unknown keys, a wrong type, or `escalateDefault: false` refuse the start
   (usage error) — a typo never silently drops a claim. The policy is read
   once at start; restart attend to apply an edit.
@@ -1019,6 +1023,56 @@ logged, escalations included (silence is not a decision):
 A failed answer writes two lines for the gate: `answered` (with the
 outcome), then `escalated` with `basis: "answer-failed"`. If the log line
 cannot be written, attend stops (it never runs unlogged).
+
+**Gate event contract** (`gate-event/1`) — the policy's `gateEventFile`
+(default `gate-events.jsonl` in the state dir), append-only, 0600, one
+JSON object per line. It records each gate's lifecycle as attend sees it
+at decision time, for a subscriber that routes escalations; it changes
+nothing about what attend answers or how.
+
+```json
+{ "v": 1, "ts": "<ISO>", "type": "gate_opened|gate_escalated|gate_resolved",
+  "gate": { "target": "<hostScope>", "sessionUri": "ahp-session:/…", "turnId": "<id>", "gateId": "<id>", "kind": "tool-confirmation|input|…" },
+  "command_shape": "<tool input, ≤500 chars, secrets redacted>|null",
+  "classification": "in-envelope|escalated:<basis>|kind-excluded|human-ticketed",
+  "answerer": "attend|session-surface|unknown|null",
+  "wait_ms": 1234 | null,
+  "how": "answered-by-attend|escalated|session-surface|session-gone|unknown|null" }
+```
+
+- `gate_opened`: once per gate identity (target | session | turn | gate
+  id), when attend first sees the gate and before it acts on its decision.
+  The same gate seen across many polls gets one `gate_opened`.
+  `answerer` is `attend` for an in-envelope gate and `null` otherwise.
+- `gate_escalated`: written right after `gate_opened` (same `ts`) when the
+  decision is escalate. The pair is the contract a router consumes. An
+  in-envelope gate whose answer fails also gets a `gate_escalated`, at
+  that moment, with classification `escalated:answer-failed`.
+- `gate_resolved`: the first successful read on which the gate is gone.
+  `wait_ms` is the time from open to resolve, accurate to one poll. `how`
+  and `answerer` come only from attend's own reads, and attend never
+  guesses:
+  `answered-by-attend`/`attend` when attend's answer verified;
+  `session-gone`/`unknown` when the session is missing from a complete
+  host listing; `escalated`/`session-surface` when attend escalated the
+  gate and the session is still live; `session-surface`/`session-surface`
+  when attend did not act (dry-run, or a deferral) and the session is
+  still live; `unknown`/`unknown` when attend cannot tell (its answer's
+  outcome was unverified or an error, or the host listing failed). A
+  session whose read fails keeps its gates open, and a failed read cycle
+  resolves nothing.
+- `classification` uses attend's own decision `basis` (the table above):
+  `policy-covered` → `in-envelope`; `kind-excluded` and `human-ticketed`
+  as-is; any other basis → `escalated:<basis>`.
+- `command_shape`: for tool confirmations, the tool input (a string, or
+  an object's `command` string, else its JSON), passed through the
+  secret scrubber and cut to 500 characters. `null` for every other kind.
+- Failure-isolated: appends are queued away from the answer path, so
+  they never delay an answer. A failed append prints a `gate-event:` log
+  line and adds a `{ "at", "target", "gateEventError": {…} }` line to
+  `attend-actions.jsonl`. Attend keeps running.
+- Events are written in dry-run mode too. Gates still open when attend
+  stops get no `gate_resolved`.
 
 **Heartbeat contract** — the driver surface a census reads. Path: the
 policy's `heartbeat` (default `attend-heartbeat.json` in the state dir),
