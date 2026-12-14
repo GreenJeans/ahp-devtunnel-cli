@@ -19,11 +19,11 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os"; import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { IncomingMessage } from "node:http";
-import { main } from "../src/cli.js";
+import { attemptDirFor, main } from "../src/cli.js";
 import { isLoopbackLiteral, parseDirectUrl, writeTokenBinding, TOKEN_ENV } from "../src/direct.js";
 import { openDirectTransport } from "../src/direct-transport.js";
 import { TARGET_POLICY_FILE, READ_ONLY_FILE } from "../src/envelope.js";
-import { ACTION_LOG_FILE, type ActionLogEntry } from "../src/action-log.js";
+import { ACTION_LOG_FILE, ActionAttempt, type ActionLogEntry } from "../src/action-log.js";
 import { disconnectedSource, DISCONNECTED_MESSAGE } from "../src/connection.js";
 import { readActionLogWindow, resolveRigs, INVALID_RIG, LOG_WINDOW_BYTES } from "../src/health.js";
 import { DevTunnelsClient } from "../src/devtunnels-client.js";
@@ -311,7 +311,7 @@ test("configured-but-invalid token = pre-IO usage error (never a fall back to un
     [["--token-file", tmpFile("empty", "\n")], {}, /token is empty/],
     [["--token-file", join(ROOT_TMP, "no-such-token")], {}, /--token-file .*no-such-token/],
     [["--token-file", dirFile], {}, /--token-file/],
-    [["--token-file", TOKEN_FILE], {}, /--token-file .* unreadable \(EACCES\)/, { readFileErrno: "EACCES" }],
+    [["--token-file", TOKEN_FILE], {}, /--token-file .*EACCES/, { readFileErrno: "EACCES" }],
   ];
   for (const [argv, env, re, o] of cases) {
     // A loopback rig that would accept an unauthenticated probe: the run must not degrade to it.
@@ -471,7 +471,7 @@ test("no policy: a bad rig URL is an <invalid-url> line (raw never echoed); the 
 });
 
 test("resolveRigs (unit): normalization, dedupe, policy subset", () => {
-  const pol = { tunnels: new Set<string>(), urls: new Set([norm("wss://h.example")]), path: "/p" };
+  const pol = { tunnels: new Set<string>(), urls: new Set([norm("wss://h.example")]), hosts: new Map(), tunnelHosts: new Map(), urlHosts: new Map(), path: "/p" };
   assert.deepEqual(resolveRigs(pol, undefined).map((r) => r.kind === "rig" && r.target.url), ["wss://h.example:443/"]);
   assert.deepEqual(resolveRigs(pol, "wss://H.example:443, wss://h.example").map((r) => r.kind === "rig" && r.target.url), ["wss://h.example:443/"]);
   assert.deepEqual(resolveRigs(null, "").length, 0);
@@ -517,6 +517,35 @@ test("malformed policy: roll-up (state malformed) + not-allowlisted; exit 1 both
   assert.equal(last.command, "health"); assert.equal(last.result, "refused");
 });
 
+test("attempt dir: health resolves without creating — a refusal on a missing dir warns loudly and creates nothing", () => {
+  const missing = join(ROOT_TMP, "no-such-state-dir");
+  const created = join(ROOT_TMP, "mutation-state-dir");
+  const prior = process.env.AHP_DEVTUNNEL_HOME;
+  process.env.AHP_DEVTUNNEL_HOME = missing;
+  try {
+    // health's getter is the pure resolution: same path, no mkdir.
+    assert.equal(attemptDirFor("health"), missing);
+    assert.equal(existsSync(missing), false);
+    // A refusal finish against the missing dir: the append fails
+    // ENOENT, the loud refusal warning names it, and the directory is
+    // still not created just to hold the log line.
+    const warnings: string[] = [];
+    const a = new ActionAttempt("health", () => attemptDirFor("health"), (s) => { warnings.push(s); });
+    a.finish("refused");
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /ACTION LOG WRITE FAILED for a REFUSAL of health/);
+    assert.match(warnings[0], /ENOENT/);
+    assert.equal(existsSync(missing), false);
+    // A mutating command's getter keeps the creating behaviour.
+    process.env.AHP_DEVTUNNEL_HOME = created;
+    assert.equal(attemptDirFor("send"), created);
+    assert.equal(existsSync(created), true);
+  } finally {
+    if (prior === undefined) delete process.env.AHP_DEVTUNNEL_HOME; else process.env.AHP_DEVTUNNEL_HOME = prior;
+    rmSync(created, { recursive: true, force: true });
+  }
+});
+
 test("--json success shape: exactly one value with the roll-up; human text on stderr", async () => {
   const r = await run(home(), ["health", "--rigs-only", "--json"], { AHP_HEALTH_RIGS: OPEN_RIG() });
   const v = jsonOf(r); // throws on two values
@@ -529,7 +558,8 @@ test("help: health documents --rigs-only, --token-file, and that one token goes 
   assert.match(r.out, /^Usage: ahp-devtunnel-cli health \[--rigs-only\] \[--token-file <path>\] \[--allow-host-mismatch\] \[--json\]/);
   assert.match(r.out, /checked against its host binding \(bind-token\) per rig/);
   assert.match(r.out, /Authorization: Bearer to EVERY rig probed — with\nno policy in force that is every AHP_HEALTH_RIGS host/);
-  assert.match(r.out, /a ws:\/\/ rig naming a host name is rejected/);
+  assert.match(r.out, /a ws:\/\/ rig naming a host name is reported as an error on that rig's own line/);
+  assert.match(r.out, /the run's exit status is unchanged/);
 });
 
 // ---- (6) rig token host binding (the token-binding check on health's own path) ----

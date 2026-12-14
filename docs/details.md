@@ -358,7 +358,10 @@ AHP_DEVTUNNEL_TOKEN=… ahp-devtunnel-cli read --url wss://agents.example.net --
 ## Health
 
 `health [--rigs-only] [--token-file <path>] [--json]` is a read: it opens
-no write gate and creates nothing (not even a missing state directory).
+no write gate and creates no state directory — in an existing state
+directory an envelope refusal may append to `.action-log.jsonl`, and the
+tunnel sweep's token refresh may persist to an existing `.tokens.json`;
+on a machine with no state directory it creates nothing.
 
 1. **State-directory roll-up, first, always** — a local read: the
    resolved directory and where it came from; the target policy (none /
@@ -925,7 +928,13 @@ attend --url <ws(s)://host:port> [--token-file <path>] [--policy <path>] [--dry-
 It runs until SIGINT / SIGTERM (finishes the current step, writes a final
 `state: "stopped"` heartbeat, releases its lock, exits 0) or until
 `--max-cycles` cycles have run. Run it under a supervisor (systemd /
-launchd) for a standing lane. In tunnel mode `--tunnel` must be the tunnel
+launchd) for a standing lane. **Restart it when the CLI is upgraded:**
+attend holds the installed version's code in memory, so after an upgrade
+that changes the ticket format (for example 0.5.0's keyed tickets) a
+still-running attend keeps minting old-format tickets and every answer
+is refused — the heartbeat's `version` field names the version the
+running process actually holds, and three consecutive `sha-mismatch`
+refusals raise a `STALE-TICKET-REGIME` alert there. In tunnel mode `--tunnel` must be the tunnel
 **id**, as `answer` requires (a name stops attend with a usage error on
 the first cycle).
 

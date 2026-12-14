@@ -18,7 +18,7 @@ import { mintArchiveTicket } from "../src/archive.js";
 import { mintAnswerTicket } from "../src/gates.js";
 import { consumeTicket, mintTicket, verifyTicket } from "../src/tickets.js";
 import { TOKEN_ENV } from "../src/direct.js";
-import { assertExplicitTarget, buildSendTicketEnvelope, canonicalJson, hostBoundPreimage, latchedDir, loadTargetPolicy, MUTATING_COMMANDS, READ_ONLY_FILE, sendTicketPreimage, TARGET_POLICY_FILE, EnvelopeRefusal, type HostBound } from "../src/envelope.js";
+import { assertExplicitTarget, buildSendTicketEnvelope, canonicalJson, declaredHostFor, hostBoundPreimage, latchedDir, loadTargetPolicy, MUTATING_COMMANDS, READ_ONLY_FILE, sendTicketPreimage, TARGET_POLICY_FILE, EnvelopeRefusal, type HostBound } from "../src/envelope.js";
 import { ACTION_LOG_FILE, ActionAttempt, type ActionLogEntry } from "../src/action-log.js";
 import { loadWriteGate } from "../src/capability.js";
 import { GateFilesError, withWriteFlag, withWriteGateFiles } from "../src/gate-files.js";
@@ -215,6 +215,32 @@ test("loadTargetPolicy: absent = null; entries normalized; malformed shapes fail
   for (const bad of ["{not json", "[]", "{}", JSON.stringify({ targets: {} }), JSON.stringify({ targets: ["x"] }), JSON.stringify({ targets: [{ tunnel: "a", url: OTHER_URL }] }),
     JSON.stringify({ targets: [{ host: "a" }] }), JSON.stringify({ targets: [{ tunnel: "" }] }), JSON.stringify({ targets: [{ url: "http://x" }] }), JSON.stringify({ targets: [{ url: "ws://example.com" }] })]) {
     assert.throws(() => loadTargetPolicy(home({ policy: bad })), (e: unknown) => e instanceof EnvelopeRefusal && e.code === "not-allowlisted" && /malformed/.test(e.message), bad);
+  }
+});
+
+test("loadTargetPolicy: host declarations parse into the declared map; malformed declarations fail closed", () => {
+  const p = loadTargetPolicy(home({ policy: { targets: [
+    { tunnel: "box-a", host: { label: "mac-spike", class: "mac" } },
+    { url: "wss://h.example", host: { label: "h-box", class: "linux" } },
+    { tunnel: "bare" },
+  ] } }))!;
+  assert.deepEqual([...p.hosts], [["mac-spike", "mac"], ["h-box", "linux"]]);
+  assert.deepEqual(declaredHostFor(p, { kind: "tunnel", sel: "box-a" }), { label: "mac-spike", class: "mac" });
+  assert.deepEqual(declaredHostFor(p, { kind: "direct", url: "wss://h.example:443/" }), { label: "h-box", class: "linux" });
+  assert.equal(declaredHostFor(p, { kind: "tunnel", sel: "bare" }), undefined, "a bare entry declares no host");
+  assert.equal(declaredHostFor(p, { kind: "tunnel", sel: undefined }), undefined);
+  assert.equal(declaredHostFor(null, { kind: "tunnel", sel: "box-a" }), undefined, "no policy, no declaration");
+  // The same label declared twice with one class is fine; conflicting classes are malformed.
+  assert.doesNotThrow(() => loadTargetPolicy(home({ policy: { targets: [{ tunnel: "a", host: { label: "x", class: "mac" } }, { tunnel: "b", host: { label: "X", class: "mac" } }] } })));
+  for (const bad of [
+    { targets: [{ tunnel: "a", host: "mac" }] },
+    { targets: [{ tunnel: "a", host: { label: "x" } }] },
+    { targets: [{ tunnel: "a", host: { label: "x", class: "windows" } }] },
+    { targets: [{ tunnel: "a", host: { label: " ", class: "mac" } }] },
+    { targets: [{ tunnel: "a", host: { label: "x", class: "mac", extra: 1 } }] },
+    { targets: [{ tunnel: "a", host: { label: "x", class: "mac" } }, { url: "wss://h.example", host: { label: "X", class: "linux" } }] },
+  ]) {
+    assert.throws(() => loadTargetPolicy(home({ policy: bad })), (e: unknown) => e instanceof EnvelopeRefusal && e.code === "not-allowlisted" && /malformed/.test(e.message), JSON.stringify(bad));
   }
 });
 
@@ -430,6 +456,15 @@ test("tickets under a policy: send without --confirm-sha256 or with a wrong-scop
   const ok = await run(dir, [...base, "--confirm-sha256", good, "--json"]);
   assert.equal(ok.exitCode, undefined, ok.err); assert.equal(ok.writes, 1);
   assert.equal(outcome(dir)?.ticket, good);
+});
+
+test("tickets under a policy: host declarations on entries do not disturb other commands (send passes unchanged)", async () => {
+  const f = tmpFiles({ "text.md": BODY });
+  const dir = home({ policy: { targets: [{ tunnel: TUNNEL, host: { label: "mac-spike", class: "mac" } }, { url: URL_(), host: { label: "loop-box", class: "linux" } }] } });
+  const base = ["send", ...D(), "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", await dryMintSend(dir, D(), f["text.md"])];
+  const good = mintHostBound(dir, NURL(), { command: "send", sessionUri: S1, text: BODY });
+  const ok = await run(dir, [...base, "--confirm-sha256", good, "--json"]);
+  assert.equal(ok.exitCode, undefined, ok.err); assert.equal(ok.writes, 1);
 });
 
 test("tickets under a policy: spawn and spawn-send need the host-bound ticket; dry-run prints it before connecting", async () => {
@@ -726,6 +761,29 @@ test("preflight: a spent primary ticket refuses spawn before the host-bound conf
   // half-burned by a primary that refused.
   assert.doesNotThrow(() => verifyTicket(dir, confirm, "host-bound", hostBoundPreimage(NURL(), { command: "spawn", spec: SPEC_OBJ })));
   assert.doesNotThrow(() => consumeTicket(dir, confirm));
+});
+
+test("preflight: a spent host-bound confirm refuses spawn before the primary ticket is consumed", async () => {
+  const f = tmpFiles({ "spec.json": SPEC });
+  const dir = home();
+  const primary = mintTicket(dir, "spawn", SPEC);
+  const confirm = mintHostBound(dir, NURL(), { command: "spawn", spec: SPEC_OBJ });
+  consumeTicket(dir, confirm); // the confirm was spent after its verification (the pair replayed by another run)
+  const r = await run(dir, ["spawn", ...D(), "--spec-file", f["spec.json"], "--ticket-sha256", primary, "--confirm-sha256", confirm, "--json"]);
+  refusedNoIo(r, "sha-mismatch", /host-bound ticket: ticket already used/);
+  // The primary was NOT burned for the dead pair: it still consumes.
+  assert.doesNotThrow(() => consumeTicket(dir, primary));
+});
+
+test("preflight: a spent host-bound confirm refuses spawn-send before the primary ticket is consumed", async () => {
+  const f = tmpFiles({ "spec.json": SPEC, "text.md": BODY });
+  const dir = home();
+  const primary = mintTicket(dir, "spawn-send", `${SPEC}\n${BODY}`);
+  const confirm = mintHostBound(dir, NURL(), { command: "spawn-send", spec: SPEC_OBJ, text: BODY });
+  consumeTicket(dir, confirm);
+  const r = await run(dir, ["spawn-send", ...D(), "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", primary, "--confirm-sha256", confirm, "--json"]);
+  refusedNoIo(r, "sha-mismatch", /host-bound ticket: ticket already used/);
+  assert.doesNotThrow(() => consumeTicket(dir, primary));
 });
 
 test("latch: intent()'s re-check is resolution-aware (the legacy latch counts when unpinned)", () => {

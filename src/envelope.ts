@@ -7,6 +7,13 @@
  *    may point at. When present, any host-connecting command whose target
  *    is not listed (or that names no target) is refused before any token
  *    load, socket, or Dev Tunnels API call. Malformed = fail closed.
+ *    An entry may also declare its host (`"host": {"label", "class"}`) —
+ *    the one declared label → class mapping build registration checks
+ *    artifact families against (src/build-registry.ts). Bare entries
+ *    without a host stay valid for every command; the declaration is
+ *    required only of build-carrying spawn/spawn-send runs, which fail
+ *    loud without one (a tunnel or non-loopback target whose class was
+ *    guessed from its label's spelling is the failure this prevents).
  *  - `.read-only` — latch. While present, every live mutating command is
  *    refused before any write gate opens (presence only; contents ignored).
  *    Like the kill switch, an unpinned run also honours a latch in the
@@ -29,6 +36,7 @@ import { join } from "node:path";
 import { LEGACY_DIR, resolveStateDir, type StateDirEnv } from "./state-dir.js";
 import { CliError, type ErrorCode } from "./json-output.js";
 import { parseDirectUrl } from "./direct.js";
+import type { HostClass } from "./build-registry.js";
 import type { ModelSelection, SendMode } from "./prompt.js";
 import { READ_ONLY_FILE } from "./capability.js";
 
@@ -48,11 +56,25 @@ export class EnvelopeRefusal extends CliError {
   }
 }
 
+/** A target's declared host: the label build registration stamps, and
+ *  the class artifact families are checked against. Declared per target
+ *  in the policy; never derived from the label's spelling. */
+export interface DeclaredHost {
+  label: string;
+  class: HostClass;
+}
+
 export interface TargetPolicy {
   /** Tunnel selectors (name or id), matched exactly against `--tunnel`. */
   tunnels: ReadonlySet<string>;
   /** Normalized direct URLs (parseDirectUrl().url: scheme://host:port/path). */
   urls: ReadonlySet<string>;
+  /** Every declared host label (lowercased) → its declared class. */
+  hosts: ReadonlyMap<string, HostClass>;
+  /** Declared hosts by tunnel selector (as typed in the entry). */
+  tunnelHosts: ReadonlyMap<string, DeclaredHost>;
+  /** Declared hosts by normalized direct URL. */
+  urlHosts: ReadonlyMap<string, DeclaredHost>;
   path: string;
 }
 
@@ -61,7 +83,12 @@ const malformed = (path: string, why: string) =>
 
 /** Load the target policy from the state dir. null = no policy file (the
  *  envelope is off). Any read/parse/shape problem fails closed. Shape:
- *  `{"targets": [{"tunnel": "<name or id>"}, {"url": "wss://host[:port]"}]}`. */
+ *  `{"targets": [{"tunnel": "<name or id>"}, {"url": "wss://host[:port]"}]}`;
+ *  an entry may add `"host": {"label": "<host label>", "class": "mac"|"linux"}`
+ *  declaring that target's host. The host block is validated when present
+ *  (a malformed declaration is a malformed policy), but never required:
+ *  bare entries stay valid for every command, and only build-carrying
+ *  spawn/spawn-send runs demand a declaration (see declaredHostFor). */
 export function loadTargetPolicy(dir: string): TargetPolicy | null {
   const path = join(dir, TARGET_POLICY_FILE);
   if (!existsSync(path)) return null;
@@ -72,19 +99,41 @@ export function loadTargetPolicy(dir: string): TargetPolicy | null {
   const targets = (raw as { targets?: unknown }).targets;
   if (!Array.isArray(targets)) throw malformed(path, `"targets" must be an array`);
   const tunnels = new Set<string>(); const urls = new Set<string>();
+  const hosts = new Map<string, HostClass>();
+  const tunnelHosts = new Map<string, DeclaredHost>();
+  const urlHosts = new Map<string, DeclaredHost>();
   targets.forEach((t, i) => {
     if (typeof t !== "object" || t === null || Array.isArray(t)) throw malformed(path, `targets[${i}] is not an object`);
-    const keys = Object.keys(t);
-    if (keys.length !== 1 || !["tunnel", "url"].includes(keys[0])) throw malformed(path, `targets[${i}] must have exactly one of "tunnel" or "url"`);
-    const v = (t as Record<string, unknown>)[keys[0]];
-    if (typeof v !== "string" || !v.trim()) throw malformed(path, `targets[${i}].${keys[0]} must be a non-empty string`);
-    if (keys[0] === "tunnel") tunnels.add(v.trim());
+    const rec = t as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    const targetKeys = keys.filter((k) => k === "tunnel" || k === "url");
+    if (targetKeys.length !== 1 || keys.some((k) => k !== "tunnel" && k !== "url" && k !== "host")) throw malformed(path, `targets[${i}] must have exactly one of "tunnel" or "url" (and optionally "host")`);
+    const kind = targetKeys[0];
+    const v = rec[kind];
+    if (typeof v !== "string" || !v.trim()) throw malformed(path, `targets[${i}].${kind} must be a non-empty string`);
+    let key: string;
+    if (kind === "tunnel") { key = v.trim(); tunnels.add(key); }
     else {
-      try { urls.add(parseDirectUrl(v).url); }
+      try { key = parseDirectUrl(v).url; }
       catch { throw malformed(path, `targets[${i}].url is not a valid ws(s):// URL`); }
+      urls.add(key);
+    }
+    if (rec.host !== undefined) {
+      const h = rec.host;
+      if (typeof h !== "object" || h === null || Array.isArray(h)) throw malformed(path, `targets[${i}].host must be an object {"label", "class"}`);
+      const hk = Object.keys(h);
+      if (hk.length !== 2 || !hk.includes("label") || !hk.includes("class")) throw malformed(path, `targets[${i}].host must have exactly "label" and "class"`);
+      const { label, class: cls } = h as { label?: unknown; class?: unknown };
+      if (typeof label !== "string" || !label.trim()) throw malformed(path, `targets[${i}].host.label must be a non-empty string`);
+      if (cls !== "mac" && cls !== "linux") throw malformed(path, `targets[${i}].host.class must be "mac" or "linux"`);
+      const declared: DeclaredHost = { label: label.trim(), class: cls };
+      const prev = hosts.get(declared.label.toLowerCase());
+      if (prev !== undefined && prev !== declared.class) throw malformed(path, `host label "${declared.label}" is declared with conflicting classes ("${prev}" and "${declared.class}")`);
+      hosts.set(declared.label.toLowerCase(), declared.class);
+      (kind === "tunnel" ? tunnelHosts : urlHosts).set(key, declared);
     }
   });
-  return { tunnels, urls, path };
+  return { tunnels, urls, hosts, tunnelHosts, urlHosts, path };
 }
 
 /** The target a command line names, before any I/O. */
@@ -96,6 +145,15 @@ export type TargetRef = { kind: "tunnel"; sel: string | undefined } | { kind: "d
 export function hostScopeOf(t: TargetRef): string | null {
   if (t.kind === "direct") return t.url;
   return t.sel === undefined ? null : `tunnel:${t.sel}`;
+}
+
+/** The host declared for a target, if the policy declares one: tunnel
+ *  targets by their selector as typed, direct targets by normalized
+ *  URL. undefined when no policy is in force or the entry is bare. */
+export function declaredHostFor(policy: TargetPolicy | null, t: TargetRef): DeclaredHost | undefined {
+  if (!policy) return undefined;
+  if (t.kind === "direct") return policy.urlHosts.get(t.url);
+  return t.sel === undefined ? undefined : policy.tunnelHosts.get(t.sel);
 }
 
 /** Property 1: refuse an off-policy (or unnamed) target. Pure — runs

@@ -16,8 +16,8 @@ import { main } from "../src/cli.js";
 import { sha256Hex } from "../src/prompt.js";
 import { buildSendTicketEnvelope, sendTicketPreimage } from "../src/envelope.js";
 import {
-  CONSUMED_DIR, CONSUMED_TICKETS_FILE, TICKET_SECRET_FILE, TICKET_TTL_MS,
-  consumeTicket, mintTicket, verifyAndConsumeTicket, verifyTicket,
+  CONSUMED_DIR, CONSUMED_TICKETS_FILE, FUTURE_SKEW_MS, TICKET_SECRET_FILE, TICKET_TTL_MS,
+  consumeTicket, isTicketConsumed, mintTicket, verifyAndConsumeTicket, verifyTicket,
 } from "../src/tickets.js";
 import { CliError } from "../src/json-output.js";
 import { TOKEN_ENV } from "../src/direct.js";
@@ -139,18 +139,40 @@ test("consumed store: `consumed` existing as a regular file fails closed (usage)
   assert.throws(() => consumeTicket(dir, t), isCliError("usage", /not a directory .* delete it to reset/));
 });
 
-test("consumed store: records older than the TTL are pruned by mtime on the next consume", () => {
+test("consumed store: records are pruned by mtime only past the TTL plus the future-skew margin", () => {
   const dir = tmpDir();
   const a = mintTicket(dir, "send", "payload-a");
   const b = mintTicket(dir, "send", "payload-b");
+  const c = mintTicket(dir, "send", "payload-c");
   consumeTicket(dir, a);
-  const aPath = join(dir, CONSUMED_DIR, sha256Hex(a));
-  assert.ok(existsSync(aPath));
-  const old = new Date(Date.now() - TICKET_TTL_MS - 60_000);
-  utimesSync(aPath, old, old);
   consumeTicket(dir, b);
-  assert.equal(existsSync(aPath), false, "the expired record is pruned");
-  assert.ok(existsSync(join(dir, CONSUMED_DIR, sha256Hex(b))), "the fresh record stays");
+  const aPath = join(dir, CONSUMED_DIR, sha256Hex(a));
+  const bPath = join(dir, CONSUMED_DIR, sha256Hex(b));
+  assert.ok(existsSync(aPath) && existsSync(bPath));
+  // Past TTL + skew: no ticket that old can still verify — dead weight.
+  const old = new Date(Date.now() - TICKET_TTL_MS - FUTURE_SKEW_MS - 60_000);
+  utimesSync(aPath, old, old);
+  // Inside the margin: a ticket minted on a slightly-ahead clock is
+  // still inside its validity window (TTL + skew) — pruning its record
+  // would re-arm it, so the record must survive.
+  const inMargin = new Date(Date.now() - TICKET_TTL_MS - FUTURE_SKEW_MS / 2);
+  utimesSync(bPath, inMargin, inMargin);
+  consumeTicket(dir, c);
+  assert.equal(existsSync(aPath), false, "the record past TTL + skew is pruned");
+  assert.equal(existsSync(bPath), true, "the record inside the skew margin survives");
+  assert.ok(existsSync(join(dir, CONSUMED_DIR, sha256Hex(c))), "the fresh record stays");
+});
+
+test("isTicketConsumed: false before consume, true after; a legacy-store digest counts", () => {
+  const dir = tmpDir();
+  const t = mintTicket(dir, "send", "payload");
+  assert.equal(isTicketConsumed(dir, t), false);
+  consumeTicket(dir, t);
+  assert.equal(isTicketConsumed(dir, t), true);
+  const legacy = mintTicket(dir, "send", "payload-legacy");
+  assert.equal(isTicketConsumed(dir, legacy), false);
+  writeFileSync(join(dir, CONSUMED_TICKETS_FILE), `${JSON.stringify({ [sha256Hex(legacy)]: Date.now() })}\n`, { mode: 0o600 });
+  assert.equal(isTicketConsumed(dir, legacy), true, "a digest recorded in the legacy store counts as consumed");
 });
 
 test("consumed store: two processes racing to consume one ticket — exactly one wins", async () => {

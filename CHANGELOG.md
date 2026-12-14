@@ -19,6 +19,100 @@
   Registrar now hands its book the gate it already serves through
   `gate-read`.
 
+### Build registration: host class is declared, never guessed from a name
+
+- **A build's host class now comes from a declaration, not from the
+  host label's spelling.** Registration used to class a host mac when
+  its label was exactly `mac` or ended in `-mac` and linux otherwise,
+  so a Mac daemon labelled e.g. `mac-spike` classed as linux and its
+  `/Users/…` build artifacts were refused as unobservable. A target
+  policy entry can now declare its host —
+  `"host": {"label": "mac-spike", "class": "mac"}` — and that declared
+  label → class mapping is what the artifact-family check uses.
+- **With a target policy in force, a build-carrying `spawn` /
+  `spawn-send` to a tunnel or non-loopback target with no declared
+  host fails with a `usage` error** naming the remedy, instead of
+  stamping this machine's hostname onto a remote daemon. A spec's
+  `build.ahpdHost` still overrides the label, but under a policy its
+  class must be declared for that label. Bare policy entries (no
+  `host`) stay valid for every other command, and a spawn without a
+  build block is unchanged.
+- **A loopback direct target classes by the local OS** (macOS →
+  mac-class, anything else linux): the daemon is on this machine, so
+  the label's spelling no longer decides. A host declared for the
+  loopback target in the policy still wins.
+- **Registration preflight now runs before any ticket is consumed.**
+  A registry-name or host-class refusal used to burn the run's
+  single-use tickets; it now leaves both the primary and the
+  host-bound confirm ticket unconsumed, in both `spawn` and
+  `spawn-send`, for tunnel and direct targets alike.
+- Smaller fixes in the same round: an empty `build.label` falls back
+  to the build name on the record (instead of stamping an empty
+  label), and a `build.doneCondition` that is a case-variant of the
+  unconditioned literal (`None`, `NONE`, …) is refused at parse time
+  instead of being stored as a condition no watcher can satisfy.
+
+### Health and error-handling fixes
+
+- **An invalid rig URL no longer reads as a usage exit.** The health
+  help and the health section below called a `ws://` rig naming a host
+  name "rejected as a usage-rule error"; with no target policy in
+  force the entry is only reported on its own line and the run's exit
+  status is unchanged. The wording now says so in both places.
+- **The "creates nothing" claim for `health` is qualified** (health
+  section below): health creates no state directory, but in an
+  existing one an envelope refusal may append to `.action-log.jsonl`,
+  and the tunnel sweep's token refresh may persist to an existing
+  `.tokens.json`.
+- **`health`'s refusal logging no longer creates the state
+  directory.** Its action-log attempt now resolves the directory
+  without creating it. On a machine with no state directory a refusal
+  keeps its class and exit; the failed log append surfaces as the
+  loud ACTION LOG WRITE FAILED warning instead of a directory created
+  just to hold the log line.
+- **An unreadable `--token-file` is a `usage` error on every path.**
+  Only health mapped read failures outside the not-there family
+  (permissions, symlink loops, and the like) to `usage`; the direct
+  and bind-token paths let the raw filesystem error escape, where it
+  classified as `host-error`. Every path now refuses with `usage`
+  naming the file.
+- **`enrich` parses `--sessions-file` before resolving the host**, so
+  a malformed sessions file is a usage error ahead of any token load
+  or host work, not discovered after it.
+
+### Attend: transient refusals retry; stale ticket regimes surface
+
+- **A `gate-disabled` answer refusal no longer ends attend's interest
+  in a gate.** Attend decided each gate once per run and treated every
+  non-ok answer as final, including the refusal that means "another
+  process holds the shared `.write-enabled` flag right now" — a manual
+  send or archive-confirm in the same state dir. One such collision
+  left a gate pending for over an hour until it was answered by hand.
+  That refusal class is now a deferral: the attempt is logged as
+  `deferred` (never as an escalation), the gate is un-decided, and a
+  later cycle retries it while it still pends. The gate's own lifetime
+  bounds the retries; every other refusal keeps the decide-once,
+  escalate-on-failure behaviour.
+- **The heartbeat and the start line carry the CLI version**, and the
+  heartbeat gains an `alert` field.
+- **A streak of three consecutive `sha-mismatch` answer refusals is
+  named `STALE-TICKET-REGIME`**: logged once per episode and carried
+  in the heartbeat's `alert` field until an answer lands differently.
+  Consecutive mismatches mean attend's derived tickets no longer
+  verify under the answer verb's regime (the ticket secret rotated,
+  or the state dirs diverged) — a condition no per-gate escalation
+  could distinguish from ordinary failures.
+- Smaller fixes in the same round: consumed-ticket records are pruned
+  only past the ticket TTL plus the future-skew allowance (a record
+  inside the margin can still belong to a verifiable ticket); the
+  write-gate EEXIST refusal now names the `.write-sessions` cleanup a
+  stale flag needs alongside it; spawn / spawn-send (and send) recheck
+  the host-bound confirm's consumed status immediately before burning
+  the primary ticket, so a confirm spent since its verification
+  refuses the run with neither ticket burned; a corrupt token-binding
+  sidecar's refusal now names its remedy (remove the file, then
+  re-bind with `bind-token`).
+
 ### Hardening batch
 
 - **Write-gate flag creation is exclusive, and cleanup is ownership-checked.**
@@ -129,13 +223,13 @@
 - **Direct-WebSocket rigs now follow the `--url` rules and authenticate.**
   Before, each `AHP_HEALTH_RIGS` entry was opened as a bare WebSocket with
   no `Authorization` header and no URL validation. Now:
-  - a `ws://` rig URL that names a host name (not an IP literal) is
-    rejected by the `--url` rules (`usage` class): `wss://` is required
-    for host names, `ws://` only to loopback/private IP literals; userinfo,
-    a query string, or a fragment is refused. With no policy the entry is
-    reported as `<invalid-url>` on its own line (its text is never
-    echoed); under a target policy it refuses the whole run
-    (`not-allowlisted`);
+  - a `ws://` rig URL that names a host name (not an IP literal) fails
+    the `--url` rules: `wss://` is required for host names, `ws://` only
+    to loopback/private IP literals; userinfo, a query string, or a
+    fragment is likewise not accepted. With no policy in force the entry
+    is reported as `<invalid-url>` on its own line (its text is never
+    echoed) and the run's exit status is unchanged; under a target
+    policy it refuses the whole run (`not-allowlisted`);
   - with no token configured, a rig that is not a loopback IP literal
     (`127.0.0.0/8`, `::1`) is reported as an error on its line and no
     socket is opened — only loopback literals are probed unauthenticated.
@@ -172,7 +266,11 @@
   `.read-only` latch, the kill switch and which flag holds it, and a
   bounded action-log summary (last 20 distinct attempts by result and
   certainty, from at most the last 64 KiB; a symlinked log is not
-  followed). `health` creates no files and no state directory.
+  followed). `health` creates no state directory: in an existing state
+  directory an envelope refusal may append to `.action-log.jsonl`, and
+  the tunnel sweep's token refresh may persist to an existing
+  `.tokens.json`; on a machine with no state directory it creates
+  nothing.
 
 **Fixed**
 

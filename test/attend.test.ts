@@ -13,15 +13,15 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os"; import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { IncomingMessage } from "node:http";
-import { main, setAttendAnswerRunner } from "../src/cli.js";
+import { main, packageVersion, setAttendAnswerRunner } from "../src/cli.js";
 import { TOKEN_ENV, parseDirectUrl } from "../src/direct.js";
 import { answerTicketPreimage } from "../src/gates.js";
 import { verifyTicket } from "../src/tickets.js";
 import { ACTION_LOG_FILE } from "../src/action-log.js";
 import {
   ATTEND_ACTIONS_FILE, ATTEND_ANSWER_PAYLOAD, ATTEND_POLICY_ENV, ATTEND_POLICY_FILE, DEFAULT_CADENCE_S, DEFAULT_HEARTBEAT_FILE,
-  acquireLock, answerArgv, decideGate, heartbeatDead, isHumanTicketed, lockFileFor, outcomeFromAnswerJson, parseAttendPolicy,
-  resolvePolicyPath, runAttendLoop, type AnswerRequest, type AttendAction, type Heartbeat,
+  STALE_TICKET_REGIME, acquireLock, answerArgv, decideGate, heartbeatDead, isHumanTicketed, lockFileFor, outcomeFromAnswerJson, parseAttendPolicy,
+  resolvePolicyPath, runAttendLoop, type AnswerOutcome, type AnswerRequest, type AttendAction, type Heartbeat,
 } from "../src/attend.js";
 import { composeStatus, deriveAnswerer } from "../src/session-status.js";
 
@@ -163,7 +163,62 @@ test("runAttendLoop: a gate is decided once per run; a failed answer is logged a
   assert.equal(calls.length, 1);
   const lines = readFileSync(join(dir, ATTEND_ACTIONS_FILE), "utf8").trim().split("\n").map((l) => JSON.parse(l) as AttendAction);
   assert.deepEqual(lines.map((l) => [l.decision, l.basis, l.answerOutcome?.result]), [["answered", "policy-covered", "refused"], ["escalated", "answer-failed", "refused"]]);
-  assert.deepEqual(summary.decisions, { answered: 1, escalated: 1, "would-answer": 0, "would-escalate": 0 });
+  assert.deepEqual(summary.decisions, { answered: 1, escalated: 1, "would-answer": 0, "would-escalate": 0, deferred: 0 });
+});
+
+test("runAttendLoop: a gate-disabled refusal defers (no escalation) and the gate is retried on a later cycle", async () => {
+  const dir = mkdtempSync(join(ROOT_TMP, "loop-defer-"));
+  const policy = parseAttendPolicy(JSON.stringify({ sessions: { "*": { answer: ["tool-confirmation"] } } }), join(dir, "p.json"), dir);
+  const calls: AnswerRequest[] = [];
+  const summary = await runAttendLoop({
+    policy, target: "ws://h:1", stateDir: dir, dryRun: false, maxCycles: 3, sleep: async () => {},
+    read: async () => ({ sessions: 1, waiting: [{ uri: "ahp-session:/s", gates: [{ kind: "tool-confirmation", id: "tc", turnId: "t" }] }] }),
+    ticketFor: (s, g, p) => `ticket:${s}:${g}:${p}`,
+    answer: async (req) => {
+      calls.push(req);
+      // Cycle 1: the shared write gate is held by another process (a
+      // manual send in the same state dir) — the answer verb refuses
+      // gate-disabled before any ticket is evaluated. Cycle 2: free.
+      return calls.length === 1
+        ? { result: "refused", code: "gate-disabled", exitCode: 1, verified: null, resolution: null, message: ".write-enabled already present", ticketSha256: req.ticketSha256 }
+        : { result: "ok", code: null, exitCode: 0, verified: true, resolution: "running", message: null, ticketSha256: req.ticketSha256 };
+    },
+    host: { label: "box", source: "config" },
+  });
+  assert.equal(calls.length, 2, "the deferred gate is retried on the next cycle and answered");
+  const lines = readFileSync(join(dir, ATTEND_ACTIONS_FILE), "utf8").trim().split("\n").map((l) => JSON.parse(l) as AttendAction);
+  assert.deepEqual(lines.map((l) => [l.decision, l.basis, l.answerOutcome?.result, l.answerOutcome?.code]),
+    [["deferred", "answer-deferred", "refused", "gate-disabled"], ["answered", "policy-covered", "ok", null]]);
+  assert.deepEqual(summary.decisions, { answered: 1, escalated: 0, "would-answer": 0, "would-escalate": 0, deferred: 1 });
+});
+
+test("runAttendLoop: consecutive sha-mismatch refusals trip STALE-TICKET-REGIME (log + heartbeat); any other outcome resets the streak", async () => {
+  const mk = async (kinds: ("sha-mismatch" | "ok")[]) => {
+    const dir = mkdtempSync(join(ROOT_TMP, "loop-stale-"));
+    const policy = parseAttendPolicy(JSON.stringify({ sessions: { "*": { answer: ["tool-confirmation"] } } }), join(dir, "p.json"), dir);
+    const logs: string[] = [];
+    let i = 0;
+    const summary = await runAttendLoop({
+      policy, target: "ws://h:1", stateDir: dir, dryRun: false, maxCycles: 1, sleep: async () => {},
+      version: "9.9.9-test",
+      read: async () => ({ sessions: 1, waiting: [{ uri: "ahp-session:/s", gates: kinds.map((_, k) => ({ kind: "tool-confirmation", id: `g${k}`, turnId: "t" })) }] }),
+      ticketFor: (s, g, p) => `ticket:${s}:${g}:${p}`,
+      answer: async (req): Promise<AnswerOutcome> => kinds[i++] === "ok"
+        ? { result: "ok", code: null, exitCode: 0, verified: true, resolution: "running", message: null, ticketSha256: req.ticketSha256 }
+        : { result: "refused", code: "sha-mismatch", exitCode: 1, verified: null, resolution: null, message: "ticket mismatch", ticketSha256: req.ticketSha256 },
+      host: { label: "box", source: "config" }, log: (l) => logs.push(l),
+    });
+    const hb = JSON.parse(readFileSync(policy.heartbeat, "utf8")) as Heartbeat;
+    return { summary, hb, logs };
+  };
+  const tripped = await mk(["sha-mismatch", "sha-mismatch", "sha-mismatch"]);
+  assert.equal(tripped.hb.alert, STALE_TICKET_REGIME);
+  assert.equal(tripped.hb.version, "9.9.9-test", "the heartbeat carries the CLI version the loop was given");
+  assert.equal(tripped.logs.filter((l) => l.includes(STALE_TICKET_REGIME)).length, 1, "the named error is logged once per episode");
+  assert.equal(tripped.summary.decisions.escalated, 3, "per-gate escalation records keep today's shape");
+  const reset = await mk(["sha-mismatch", "ok", "sha-mismatch", "sha-mismatch"]);
+  assert.equal(reset.hb.alert, null, "a landed answer between mismatches resets the streak");
+  assert.equal(reset.logs.some((l) => l.includes(STALE_TICKET_REGIME)), false);
 });
 
 // ---- end to end against a fake host ------------------------------------------
@@ -321,7 +376,7 @@ test("attend: covered tool gate answered via the ticket path; input (even listed
     assert.equal(statSync(join(h, ATTEND_ACTIONS_FILE)).mode & 0o777, 0o600);
     assert.match(r.err, /warning: policy lists input — attend NEVER answers input gates/);
     const j = jsonOf(r);
-    assert.deepEqual(j.decisions, { answered: 1, escalated: 3, "would-answer": 0, "would-escalate": 0 });
+    assert.deepEqual(j.decisions, { answered: 1, escalated: 3, "would-answer": 0, "would-escalate": 0, deferred: 0 });
     // Heartbeat contract.
     const hb = JSON.parse(readFileSync(join(h, DEFAULT_HEARTBEAT_FILE), "utf8")) as Heartbeat;
     assert.deepEqual([hb.kind, hb.host, hb.hostSource, hb.target, hb.cadenceS, hb.state, hb.dryRun, hb.cycles], ["attend", "attend-box", "config", SCOPE(), 1, "stopped", false, 1]);
@@ -362,6 +417,19 @@ test("attend --dry-run: decisions logged as would-answer / would-escalate, nothi
     const live = await run(h, ["attend", ...D(), "--max-cycles", "1", "--json"]);
     assert.equal(jsonOf(live).error, "gate-disabled");
     assert.equal(live.frames.length, 0);
+  } finally { setAttendAnswerRunner(undefined); }
+});
+
+test("attend: the start line and the heartbeat carry the CLI version", async () => {
+  stubRunner();
+  try {
+    const h = home(POLICY());
+    const r = await run(h, ["attend", ...D(), "--max-cycles", "1"]);
+    assert.equal(r.exitCode, undefined, r.err);
+    assert.match(r.out, new RegExp(`^attend: target=\\S+ version=${packageVersion().replaceAll(".", "\\.")} policy=`, "m"));
+    const hb = JSON.parse(readFileSync(join(h, DEFAULT_HEARTBEAT_FILE), "utf8")) as Heartbeat;
+    assert.equal(hb.version, packageVersion());
+    assert.equal(hb.alert, null);
   } finally { setAttendAnswerRunner(undefined); }
 });
 

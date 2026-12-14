@@ -59,7 +59,7 @@ export const CONSUMED_DIR = "consumed";
 export const TICKET_TTL_MS = 15 * 60 * 1000;
 /** A ticket dated slightly in the future (clock skew between the
  *  minting and verifying processes) is tolerated up to this much. */
-const FUTURE_SKEW_MS = 60 * 1000;
+export const FUTURE_SKEW_MS = 60 * 1000;
 
 const TICKET_RE = /^v1\.(\d+)\.([0-9a-f]{16})\.([0-9a-f]{64})$/;
 const LEGACY_RE = /^[0-9a-f]{64}$/;
@@ -166,24 +166,41 @@ const alreadyUsedError = () =>
 
 const DIGEST_FILE_RE = /^[0-9a-f]{64}$/;
 
+/** Read-only: is this ticket's digest already recorded consumed — in
+ *  the per-digest store, or in the legacy single-file store? A caller
+ *  holding a pair of tickets (a primary plus its host-bound confirm)
+ *  checks the confirm with this immediately before consuming the
+ *  primary, so a confirm spent since its verification refuses the run
+ *  before the primary is burned. A corrupt legacy store fails closed,
+ *  exactly as on consume. Note the per-digest check is an existence
+ *  probe, not the claim — consumeTicket's exclusive create remains
+ *  the single-use enforcement under concurrency. */
+export function isTicketConsumed(dir: string, ticket: string): boolean {
+  const digest = createHash("sha256").update(ticket, "utf8").digest("hex");
+  const legacyPath = join(dir, CONSUMED_TICKETS_FILE);
+  if (existsSync(legacyPath) && digest in loadConsumedStore(legacyPath)) return true;
+  return existsSync(join(dir, CONSUMED_DIR, digest));
+}
+
 /** Consume a verified ticket: record its sha256 so it can never verify
  *  again, as a per-digest file under `consumed/` created exclusively —
  *  the O_EXCL create is the claim, so exactly one of any number of
  *  concurrent processes consumes a given ticket and the rest see
  *  EEXIST. (The previous single JSON store was rewritten whole on
  *  every consume: two processes could both read "unused", both write,
- *  and both dispatch.) Files older than the TTL are pruned by mtime
- *  on every consume (an expired ticket can never verify, so its
- *  record is dead weight). A corrupt or partial store state fails
- *  closed. Throws CliError("sha-mismatch") when the ticket was
+ *  and both dispatch.) Files older than the TTL plus the future-skew
+ *  allowance are pruned by mtime on every consume (a record younger
+ *  than that can still belong to a ticket that verifies — one minted
+ *  on a slightly-ahead clock stays valid for TTL + skew — so pruning
+ *  at the bare TTL could re-arm it). A corrupt or partial store state
+ *  fails closed. Throws CliError("sha-mismatch") when the ticket was
  *  already consumed. */
 export function consumeTicket(dir: string, ticket: string, now: number = Date.now()): void {
   const digest = createHash("sha256").update(ticket, "utf8").digest("hex");
   // Legacy store (written by older versions): a digest recorded there
   // stays consumed. Read-only — a corrupt legacy file fails closed,
   // exactly as it did when it was the live store.
-  const legacyPath = join(dir, CONSUMED_TICKETS_FILE);
-  if (existsSync(legacyPath) && digest in loadConsumedStore(legacyPath)) throw alreadyUsedError();
+  if (isTicketConsumed(dir, ticket)) throw alreadyUsedError();
   const cdir = join(dir, CONSUMED_DIR);
   if (existsSync(cdir) && !statSync(cdir).isDirectory()) throw consumedDirError(cdir, "is not a directory");
   try { mkdirSync(cdir, { recursive: true, mode: STATE_DIR_MODE }); }
@@ -195,7 +212,7 @@ export function consumeTicket(dir: string, ticket: string, now: number = Date.no
     if (!DIGEST_FILE_RE.test(name)) continue; // not a digest record — not ours to prune
     const p = join(cdir, name);
     try {
-      if (now - statSync(p).mtimeMs > TICKET_TTL_MS) rmSync(p, { force: true });
+      if (now - statSync(p).mtimeMs > TICKET_TTL_MS + FUTURE_SKEW_MS) rmSync(p, { force: true });
     } catch { /* vanished mid-prune (another process pruned it) — fine */ }
   }
   try {

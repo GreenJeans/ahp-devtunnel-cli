@@ -114,9 +114,13 @@ export async function resolveDirectToken(tokenFile: string | undefined, env: Nod
   if (tokenFile !== undefined) {
     try { value = await readFile(tokenFile, "utf8"); }
     catch (e) {
-      const errno = (e as { code?: unknown } | null)?.code;
-      if (errno === "ENOENT" || errno === "EISDIR" || errno === "ENOTDIR") throw new CliError("usage", `--token-file ${tokenFile}: ${(e as Error).message}`);
-      throw e;
+      // Every read failure is a usage error naming the file — not just
+      // the not-there family (ENOENT/EISDIR/ENOTDIR): a permissions
+      // failure, a symlink loop, or any other errno is the caller's
+      // bad input in exactly the same way, on every path that resolves
+      // a token (direct, bind-token, health's rig token). Letting the
+      // raw errno escape would classify it host-error downstream.
+      throw new CliError("usage", `--token-file ${tokenFile}: ${(e as Error).message}`);
     }
     source = "token-file"; where = `--token-file ${tokenFile}`;
   } else if (env[TOKEN_ENV] !== undefined) {
@@ -151,9 +155,9 @@ export async function readTokenBinding(tokenFile: string): Promise<string | unde
     throw e;
   }
   const text = raw.trim();
-  if (!text) throw new CliError("usage", `${path}: binding file is empty — re-bind with \`bind-token\` or remove the file`);
+  if (!text) throw new CliError("usage", `${path}: binding file is empty — remove the file, then re-bind with \`bind-token\``);
   try { return parseDirectUrl(text).label; }
-  catch { throw new CliError("usage", `${path}: does not hold a valid host origin — re-bind with \`bind-token\` or remove the file`); }
+  catch { throw new CliError("usage", `${path}: does not hold a valid host origin — remove the file, then re-bind with \`bind-token\``); }
 }
 
 /** Write (or replace) a token file's binding with `target`'s origin.

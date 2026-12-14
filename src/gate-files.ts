@@ -73,7 +73,7 @@ function createFlagExclusive(flagPath: string): string {
   } catch (e) {
     if ((e as { code?: unknown } | null)?.code === "EEXIST") {
       throw new GateFilesError(
-        `${WRITE_FLAG_FILE} already present — another send's gate is up (or a crashed send left one). Refusing to stomp it; remove it manually if it's stale.`,
+        `${WRITE_FLAG_FILE} already present — another send's gate is up (or a crashed send left one). Refusing to stomp it; remove it manually if it's stale, and remove the ${WRITE_SESSIONS_FILE} line the dead send appended too — left behind, that line is never restored away and becomes a permanent allowlist entry.`,
       );
     }
     throw e;
