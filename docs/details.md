@@ -358,7 +358,10 @@ AHP_DEVTUNNEL_TOKEN=… ahp-devtunnel-cli read --url wss://agents.example.net --
 ## Health
 
 `health [--rigs-only] [--token-file <path>] [--json]` is a read: it opens
-no write gate and creates nothing (not even a missing state directory).
+no write gate and creates no state directory — in an existing state
+directory an envelope refusal may append to `.action-log.jsonl`, and the
+tunnel sweep's token refresh may persist to an existing `.tokens.json`;
+on a machine with no state directory it creates nothing.
 
 1. **State-directory roll-up, first, always** — a local read: the
    resolved directory and where it came from; the target policy (none /

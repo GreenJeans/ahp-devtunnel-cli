@@ -9,7 +9,7 @@
  *  reached through a stubbed Dev Tunnels REST fetch, for the tunnel-mode
  *  regression check. State lives in a temp AHP_DEVTUNNEL_HOME. */
 import { test, mock, before, after } from "node:test"; import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os"; import { join } from "node:path";
 import { inspect } from "node:util";
 import { WebSocketServer, type WebSocket } from "ws";
@@ -213,6 +213,27 @@ test("token: missing, empty, malformed, or unreadable is a usage error that neve
   await assert.rejects(resolveDirectToken(f.ctrl, {}), usage(/whitespace or control characters/));
   await assert.rejects(resolveDirectToken(undefined, { [TOKEN_ENV]: "" }), usage(/AHP_DEVTUNNEL_TOKEN: token is empty/));
   await assert.rejects(resolveDirectToken(join(tmpdir(), "no-such-token-file-xyz"), { [TOKEN_ENV]: "fallback-not-used" }), usage(/^--token-file /));
+});
+
+test("token: a read failure outside the not-there family (symlink loop, ELOOP) is the same usage error", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ahp-cli-direct-loop-"));
+  const loop = join(dir, "loop-token");
+  symlinkSync(loop, loop); // a symlink to itself: readFile fails ELOOP, not ENOENT/EISDIR/ENOTDIR
+  const usage = (e: unknown) => e instanceof CliError && e.code === "usage" && /^--token-file /.test(e.message) && /ELOOP/.test(e.message);
+  try {
+    // The shared resolver (direct + bind-token paths): never a raw errno throw.
+    await assert.rejects(resolveDirectToken(loop, {}), usage);
+    // A non-health CLI path end to end: bind-token refuses with usage, exit 1.
+    const prior = process.exitCode; process.exitCode = undefined;
+    const errs: string[] = [];
+    mock.method(console, "error", (...a: unknown[]) => { errs.push(a.join(" ")); });
+    mock.method(console, "log", () => {});
+    try {
+      await main(["bind-token", "--url", "wss://rig.example", "--token-file", loop]);
+      assert.equal(process.exitCode, 1);
+      assert.match(errs.join("\n"), /ELOOP/);
+    } finally { process.exitCode = prior; mock.restoreAll(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("token: held in the redacting Secret — String/JSON/inspect never show it", async () => {
