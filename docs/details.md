@@ -197,6 +197,44 @@ now a keyed ticket, not a sha256 hex.
 - `answer` is already host-bound (hostScope + session + gate + answer) and
   is unchanged.
 
+### Ticket workflow for operators (approvals, staged runs, consumers)
+
+Keyed tickets change how approval workflows have to run. The rules that
+matter in practice:
+
+- **Tickets cannot be staged ahead of an approval.** A ticket is
+  single-use, bound to the exact payload envelope, and expires 15
+  minutes after it is minted. A workflow that collects a human approval
+  first and executes later must record the *approval* (the payload, the
+  target, who approved) and **mint at execution time**: run the dry-run
+  and the live run inside one window, after the approval is on record.
+  A ticket minted before the approval will usually be expired — or
+  already consumed — by the time it is presented.
+- **A live `send` needs two tickets, from one dry-run.** Run the exact
+  final command once with `--dry-run` and *no* ticket arguments. The
+  dry-run prints both values: present the payload ticket as
+  `--ticket-sha256` and the host-bound ticket as `--confirm-sha256` on
+  the live run. Any change to the call after the dry-run — text, mode,
+  model, attachments, target — changes the envelope and invalidates
+  both; re-run the dry-run instead of editing flags. The same
+  one-dry-run shape applies to `spawn` and `spawn-send`.
+- **Refusals name their cause.** All are `sha-mismatch` unless noted;
+  the remedy in every case is a fresh dry-run of the exact final call:
+
+  | Message | Cause |
+  |---|---|
+  | `unkeyed legacy ticket refused` | A bare sha256 from before the keyed regime; there is no legacy fallback. |
+  | `ticket expired (older than 15 minutes)` | Minted too early — the staged-ticket case above. |
+  | `ticket mismatch (does not cover this host, session and payload)` | The call differs from the dry-run that minted it, or the ticket belongs to another host/session. |
+  | `ticket mismatch (no ticket secret in …)` | The ticket was minted under a different install's secret (different state dir). |
+  | already used (consumed-store refusal) | Tickets are single-use; a retry needs a fresh mint, never a replay. |
+
+- **Consumers: pin and read the changelog on upgrades.** Ticket
+  semantics are part of the CLI's contract with its consumers. When a
+  release changes them, the release notes say so in the changelog; an
+  automation that mints or presents tickets should treat a ticket-regime
+  change as a breaking change even when the version bump is minor.
+
 ### The legacy `.disconnected` kill switch
 
 The kill switch is the presence of `.disconnected` in the state directory.
