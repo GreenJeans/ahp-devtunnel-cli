@@ -229,6 +229,18 @@ matter in practice:
   | `ticket mismatch (no ticket secret in …)` | The ticket was minted under a different install's secret (different state dir). |
   | already used (consumed-store refusal) | Tickets are single-use; a retry needs a fresh mint, never a replay. |
 
+- **`archive` does not raise its own gate — set up before you mint.**
+  Unlike `send`/`spawn`/`spawn-send`, which raise `.write-enabled`
+  transiently for the run, `archive` expects the operator to have
+  prepared the gate by hand, and both preconditions bite before the
+  ticket is usable: the session must already be listed in
+  `.write-sessions` (even the `--dry-run` refuses `not-allowlisted`
+  without it, before printing the ticket), and `.write-enabled` must
+  be raised manually before the live run (which refuses
+  `gate-disabled` — "WRITE tier disabled: .write-enabled flag absent"
+  — without it). So an archive approval flow is: allowlist the
+  session, raise the flag, dry-run to mint, execute with
+  `--confirm-sha256`, then lower the flag.
 - **Consumers: pin and read the changelog on upgrades.** Ticket
   semantics are part of the CLI's contract with its consumers. When a
   release changes them, the release notes say so in the changelog; an
