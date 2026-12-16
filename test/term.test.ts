@@ -7,7 +7,7 @@ import { tmpdir } from "node:os"; import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { main } from "../src/cli.js";
 import { TOKEN_ENV } from "../src/direct.js";
-import { REDACTED, scrubSecrets } from "../src/scrub.js";
+import { REDACTED, scrubCommandLine, scrubSecrets } from "../src/scrub.js";
 import { boundTail, isTerminalUri, processTerminal, renderTerminal, stripAnsi } from "../src/terminal.js";
 import { READ_METHODS } from "../src/capability.js";
 
@@ -70,6 +70,16 @@ test("scrub: Bearer tokens", () => {
   assert.equal(scrubSecrets("Authorization: Bearer abc.def-ghi_123=="), `Authorization: Bearer ${REDACTED}`);
   assert.equal(scrubSecrets("curl -H 'authorization: bearer Zm9vYmFy'"), `curl -H 'authorization: bearer ${REDACTED}'`);
   assert.equal(scrubSecrets("Basic dXNlcjpwYXNz"), `Basic ${REDACTED}`);
+});
+
+test("scrub: Authorization token scheme fully redacted (D-0057, Reed F-1)", () => {
+  // Before the fix this scrubbed to "Authorization: [REDACTED] abc123":
+  // PAIR_RE ate the scheme word "token" as the pair value and the real
+  // secret survived. The whole credential must go, on both surfaces.
+  assert.equal(scrubSecrets("curl -H 'Authorization: token abc123'"), `curl -H 'Authorization: token ${REDACTED}'`);
+  assert.equal(scrubCommandLine("curl -H 'Authorization: token abc123' https://example.test"), `curl -H 'Authorization: token ${REDACTED}' https://example.test`);
+  assert.equal(scrubSecrets("Authorization: token abc123"), `Authorization: token ${REDACTED}`);
+  assert.equal(scrubSecrets(scrubSecrets("Authorization: token abc123")), `Authorization: token ${REDACTED}`, "idempotent");
 });
 
 test("scrub: sk- keys and GitHub tokens", () => {
