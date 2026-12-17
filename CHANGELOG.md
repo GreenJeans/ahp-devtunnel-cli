@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Security: `token`-scheme Authorization values fully redact
+
+- The secret scrubber now redacts the `token` authorization scheme
+  (`Authorization: token <secret>`) on both scrub surfaces. Before
+  this fix the scheme word was consumed as a key/value pair's value
+  and the real secret survived in scrubbed output — including gate
+  `command_shape` records. Operators on 0.5.4 or earlier who may
+  have captured `Authorization: token` headers in scrubbed output
+  should treat those values as exposed and rotate them.
+
 ### Attend: gate lifecycle events (emission; polling unchanged)
 
 - **Attend now records each gate it sees as events.** It writes them as
