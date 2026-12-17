@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+### Attend: follow mode — the host stream as input, poll as alarmed fallback (B1b)
+
+- **`attend --follow`.** Attend keeps one long-lived root-channel
+  connection (READ tier: initialize + ping; clientId role
+  `attend-follow`) and treats each `root/sessionSummaryChanged` as a
+  wake. Each wake triggers an immediate targeted read of that session,
+  which goes through the unchanged decision path. A gate is decided when
+  it is raised, not on the next poll: the live demonstration on an
+  isolated ahpd 0.17 measured about 0.12 s from gate open to decision.
+  Attend does a full reconcile read at start and on every stream
+  recovery, and does not poll while the stream is up.
+- **Poll only as the alarmed fallback.** When the stream closes, errors,
+  stops answering `ping`, or never connects, attend:
+  - appends `driver_mode_alarm` to the gate event file;
+  - sets the heartbeat's `driverAlarm: "DRIVER-MODE-FALLBACK"`;
+  - polls at once, then every `cadenceS`.
+
+  When the stream is back, attend appends `driver_mode_cleared` (with
+  `alarmRaisedAt` and `fallback_ms`) and reconciles. An outage raises one
+  alarm.
+- **Additive record fields.** In follow runs only, `gate_opened` gains
+  `observed_via` (`stream|reconcile|poll`) and `wake_ts`. The heartbeat
+  gains `driverMode` and `driverAlarm` in every run (poll runs say
+  `"poll"`), and `lastCycle.via` in follow runs.
+- **Unchanged.** Without `--follow`, attend polls exactly as before and
+  its event lines are byte-identical. Policy, classification, the answer
+  verb and the payload are unchanged too: the same gates get the same
+  answers in every mode.
+
 ### Attend: gate lifecycle events (emission; polling unchanged)
 
 - **Attend now records each gate it sees as events.** It writes them as
