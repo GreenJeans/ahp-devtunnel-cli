@@ -971,9 +971,14 @@ only (no host change) and it never widens authority: every answer goes
 through the ticketed `answer` verb, unchanged.
 
 ```
-attend --tunnel <id> [--policy <path>] [--dry-run] [--max-cycles <n>] [--json]
-attend --url <ws(s)://host:port> [--token-file <path>] [--policy <path>] [--dry-run] [--max-cycles <n>] [--json]
+attend --tunnel <id> [--policy <path>] [--follow] [--dry-run] [--max-cycles <n>] [--json]
+attend --url <ws(s)://host:port> [--token-file <path>] [--policy <path>] [--follow] [--dry-run] [--max-cycles <n>] [--json]
 ```
+
+`--follow` makes the host's live stream attend's input (see **Follow
+mode** below): a gate is decided when it is raised, and polling happens
+only while the stream is down — under a named alarm. Without `--follow`,
+attend polls every `cadenceS` as before (heartbeat `driverMode: "poll"`).
 
 It runs until SIGINT / SIGTERM (finishes the current step, writes a final
 `state: "stopped"` heartbeat, releases its lock, exits 0) or until
@@ -1013,6 +1018,8 @@ the first cycle).
 - `escalateDefault`: may be omitted; if present it must be `true`. There
   is no answer-by-default mode.
 - `cadenceS`: poll interval in seconds (positive integer, default 20).
+  With `--follow` it is the fallback poll interval and the heartbeat
+  interval while the stream is quiet; it does not pace decisions.
 - `heartbeat`: heartbeat path (default `attend-heartbeat.json`; a
   relative path is relative to the state dir).
 - `gateEventFile`: gate event path (default `gate-events.jsonl`; a
@@ -1079,11 +1086,13 @@ cannot be written, attend stops (it never runs unlogged).
 (default `gate-events.jsonl` in the state dir), append-only, 0600, one
 JSON object per line. It records each gate's lifecycle as attend sees it
 at decision time, for a subscriber that routes escalations; it changes
-nothing about what attend answers or how. This is the **emission** half
-only: attend still discovers gates by polling (`cadenceS`), so an event
-lands up to one poll after the gate opened. Consuming the host's follow
-stream (and an alarmed fallback when it degrades to polling) is a
-separate follow-on, not delivered here.
+nothing about what attend answers or how. How soon an event lands
+depends on attend's input: with `--follow` (Follow mode, below) a gate's
+events land when the host stream reports the change (well under a
+second on loopback); without it, or while the stream is down, up to one
+poll (`cadenceS`) after the gate opened. With `--follow` the same file
+also carries attend's driver-mode transitions (`driver_mode_alarm` /
+`driver_mode_cleared`, below).
 
 `v: 1` is the `gate-event/1` schema tag; there is no separate `schema`
 field. Additive fields (today: `dry_run`) keep `v` at 1; a reader
@@ -1206,9 +1215,20 @@ and at the end of every cycle:
   "target": "<hostScope>", "lastBeat": "<ISO>", "cadenceS": 20,
   "pid": 12345, "startedAt": "<ISO>", "state": "running|stopped", "dryRun": false,
   "policy": "<policy path>", "actionLog": "<path>", "gateEventFile": "<path>", "cycles": 3,
-  "lastCycle": { "at": "<ISO>", "ok": true, "sessions": 5, "waiting": 2, "decisions": 1 }
+  "version": "<cli version>", "alert": "STALE-TICKET-REGIME|null",
+  "driverMode": "poll|connecting|follow|fallback", "driverAlarm": "DRIVER-MODE-FALLBACK|null",
+  "lastCycle": { "at": "<ISO>", "ok": true, "sessions": 5, "waiting": 2, "decisions": 1, "via": "stream|reconcile|poll" }
               | { "at": "<ISO>", "ok": false, "error": "<message>" } | null }
 ```
+
+- `driverMode` names attend's input: `poll` (started without `--follow`),
+  `connecting` (`--follow`, stream not up yet — bounded by the connect
+  timeout), `follow`, or `fallback` (stream down, polling).
+  `driverAlarm` is `DRIVER-MODE-FALLBACK` for exactly as long as attend
+  is in `fallback`. `lastCycle.via` (follow runs only) says which read
+  the cycle was.
+- In follow mode a quiet stream still beats the heartbeat every
+  `cadenceS` (without reading the host), so the dead rule below holds.
 
 - `host` is the label derivation from "Build registration on spawn": the
   Dev Tunnel name when connected via a tunnel (`pending` until the first
@@ -1236,14 +1256,67 @@ and at the end of every cycle:
   pid is dead is stale and is replaced (noted on stderr). The lock is
   removed on exit.
 
+**Follow mode (`--follow`).** The host's root channel pushes a
+notification whenever a session's summary changes (`root/sessionSummaryChanged`:
+status, title, chats…); a gate opening or clearing changes it. With
+`--follow`, attend keeps **one** long-lived connection open for those
+notifications (initialize + ping only — READ tier; its clientId carries
+the role `attend-follow`), separate from the short connection each read
+opens.
+
+- **Wake → decide.** A summary change wakes attend at once with a
+  **targeted** composed read of just that session (`sessionAdded`: the
+  new session; `sessionRemoved`: a full read). The read feeds the same
+  decision path as a poll — same policy, same `decideGate`, same answer
+  verb, same records — so the same gates get the same answers. A
+  targeted read resolves and ends nothing outside its session.
+- **Reconcile.** Notifications are not replayed, so attend does a full
+  read at start and again every time the stream comes (back) up.
+- **No polling while following.** A quiet stream only beats the
+  heartbeat.
+- **Stream down → alarmed fallback.** The stream is down when its
+  connection closes or errors, or when a protocol `ping` (every 5 s) gets
+  no answer within 5 s (a half-open socket); a first connect that fails
+  or takes over 10 s counts too. Attend then appends `driver_mode_alarm`
+  to the gate event file, sets the heartbeat's `driverAlarm`, logs
+  `error DRIVER-MODE-FALLBACK …`, polls at once, and keeps polling every
+  `cadenceS`. Reconnects back off 1 → 2 → 5 → 10 s. One alarm per outage.
+- **Recovery.** When the stream is back, attend appends
+  `driver_mode_cleared` (naming when the alarm was raised and how long
+  fallback lasted), clears the heartbeat alarm, does a reconcile read,
+  and is in follow mode again.
+- `gate_opened` lines from a follow run carry `observed_via`
+  (`stream` | `reconcile` | `poll`) and, for `stream`, `wake_ts` — when
+  the notification that woke the read arrived. Poll-mode lines carry
+  neither (unchanged).
+
+Driver-mode events use the gate-event/1 envelope with only the target
+set (`sessionUri`, `turnId`, `gateId`, `kind` and the gate-level fields
+are `null`) and add `driver`:
+
+```json
+{ "v": 1, "ts": "<ISO>", "type": "driver_mode_alarm|driver_mode_cleared",
+  "gate": { "target": "<hostScope>", "sessionUri": null, "turnId": null, "gateId": null, "kind": null },
+  "command_shape": null, "classification": null, "answerer": null, "wait_ms": null, "how": null,
+  "driver": { "mode": "fallback|follow", "previous": "connecting|follow|fallback",
+              "alarm": "DRIVER-MODE-FALLBACK|null", "reason": "<why down>|stream up",
+              "alarmRaisedAt": "<ISO> (cleared only)", "fallback_ms": 1234 } }
+```
+
+A subscriber that validates `type` against the gate types (the
+downstream gate router does) skips these lines as unknown; surfacing
+the alarm there is the router's own follow-on.
+
 **Named limits.**
 
-- **Poll-based.** Attend polls the composed status every `cadenceS`
-  seconds. The stall-prevention design's principle is event-driven
-  wherever possible; this verb's cadence is the named exception until the
-  host grows push. The recorded follow-on is integrating
-  `watch --follow` (the host action stream) so a gate is seen when it is
-  raised, not on the next poll. Not built here.
+- **Follow is opt-in.** Without `--follow` attend polls every `cadenceS`
+  seconds, as it always has, and says so (`driverMode: "poll"`; the
+  start line prints `input=poll`). The poll is then the input, not a
+  degradation, so it raises no alarm.
+- **Wake granularity.** Attend wakes on any summary change of a session,
+  not only gate changes, and each wake costs one targeted read of that
+  session; busy hosts mean more small reads (coalesced per session while
+  a read is running).
 - **Decided once per run.** A gate is decided once per attend process.
   A restart re-decides open gates (the `answer` canary refuses a gate that
   has already cleared).

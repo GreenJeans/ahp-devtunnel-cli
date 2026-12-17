@@ -88,8 +88,8 @@ export const COMMANDS: Record<string, CommandFlags> = {
   gates: { values: [...HOST, "--session"], bools: ["--json"], usage: `ahp-devtunnel-cli gates ${TGT} --session <ahp-session:/…> [--json]` },
   sessions: { values: [...HOST, "--session", "--policy"], bools: ["--blocked", "--json"], usage: `ahp-devtunnel-cli sessions ${TGT} [--blocked | --session <ahp-session:/…>] [--policy <attend policy path>] [--json]` },
   attend: {
-    values: [...HOST, "--policy", "--max-cycles"], bools: ["--dry-run", "--json"],
-    usage: "ahp-devtunnel-cli attend (--tunnel <id> | --url <ws(s)://host:port> [--token-file <path>]) [--policy <path>] [--dry-run] [--max-cycles <n>] [--json]",
+    values: [...HOST, "--policy", "--max-cycles"], bools: ["--dry-run", "--follow", "--json"],
+    usage: "ahp-devtunnel-cli attend (--tunnel <id> | --url <ws(s)://host:port> [--token-file <path>]) [--policy <path>] [--follow] [--dry-run] [--max-cycles <n>] [--json]",
   },
   answer: {
     values: [...HOST, "--session", "--gate", "--answer-file", "--ticket-sha256"], bools: ["--dry-run", "--json"],

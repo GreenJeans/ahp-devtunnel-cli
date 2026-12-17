@@ -42,7 +42,8 @@ import { DisconnectedError } from "./connection.js";
 import { CapabilityDeniedError } from "./capability.js";
 import { GateFilesError } from "./gate-files.js";
 import { appendSpawnLedger, assertArtifactFamily, assertNameFree, buildRecord, buildsDir, deriveAhpdHost, hostClassOf, isoLocal, localHostLabel, localOsClass, parseBuildBlock, readSpawnLedger, recordPathOf, writeBuildRecord, type BuildBlock, type DerivedHost, type LedgerEntry } from "./build-registry.js";
-import { acquireLock, assertHeartbeatFree, ATTEND_ACTIONS_FILE, commandShapeOf, EXCLUDED_KINDS, isHumanTicketed, loadAttendPolicy, readPolicyMarker, resolvePolicyPath, runAttendLoop, subprocessAnswerRunner, type AnswerRunner, type CycleRead, type ObservedGate } from "./attend.js";
+import { acquireLock, assertHeartbeatFree, ATTEND_ACTIONS_FILE, commandShapeOf, EXCLUDED_KINDS, FollowInbox, isHumanTicketed, loadAttendPolicy, readPolicyMarker, resolvePolicyPath, runAttendLoop, subprocessAnswerRunner, type AnswerRunner, type CycleRead, type ObservedGate } from "./attend.js";
+import { runRootFollower, type FollowConnection } from "./attend-follow.js";
 import { composeStatus, formatDwell, loadTracking, mapLimit, mergeEnumeration, observeSession, saveTracking, trackingKey, type ComposedStatus, type EnumeratedSession, type TrackedSession } from "./session-status.js";
 
 const auth = new GitHubDeviceAuth(); const tunnels = new DevTunnelsClient();
@@ -63,10 +64,10 @@ const CLIENT_ID_PREFIX = "ahp-devtunnel-cli";
  * request. Without this, hosts fall back to a wrong client label
  * (observed: sessions tagged "Ahp-android-client", 2026-12-06). */
 const CLIENT_INFO = { name: "ahp-devtunnel-cli", version: "0.5.5", title: "AHP DevTunnel CLI" };
-async function initClient(client: AhpClient): Promise<unknown> {
+async function initClient(client: AhpClient, role?: string): Promise<unknown> {
   return client.request("initialize", {
     channel: "ahp-root://",
-    clientId: `${CLIENT_ID_PREFIX}-${randomUUID()}`,
+    clientId: `${CLIENT_ID_PREFIX}-${role ? `${role}-` : ""}${randomUUID()}`,
     protocolVersions: [...VERSIONS],
     clientInfo: CLIENT_INFO,
     initialSubscriptions: ["ahp-root://"],
@@ -276,6 +277,26 @@ async function withHost<T>(host: HostSel, gate: WriteGate | undefined, fn: (clie
     await initClient(client);
     return await fn(client, tunnel);
   } finally { await client.shutdown().catch(() => {}); }
+}
+/** attend --follow (B1b): open ONE long-lived, initialized connection with
+ *  the root channel subscribed (clientId role `attend-follow`), for
+ *  src/attend-follow.ts. READ tier: no write gate. The caller closes it. */
+async function openFollowConnection(host: HostSel): Promise<FollowConnection> {
+  let transport: AhpTransport;
+  if (host.kind === "direct") transport = await openDirectTransport(host.target, { token: host.token });
+  else {
+    const token = await access();
+    const tunnel = pick(await tunnels.listAgentHostTunnels(token), host.sel);
+    if (!isOnline(tunnel)) throw new CliError("host-error", `tunnel offline: ${tunnel.name}`);
+    transport = (await openTunnelTransport(await tunnels.resolveConnectTarget(token, tunnel), {})).transport;
+  }
+  const client = new AhpClient(transport);
+  const close = async () => { await client.shutdown().catch(() => {}); };
+  try {
+    client.connect();
+    await initClient(client, "attend-follow");
+    return { client, close };
+  } catch (e) { await close(); throw e; }
 }
 async function fetchSessions(host: HostSel): Promise<{ tunnel: HostLabel; sessions: MappedSession[]; protocolVersion: string | undefined }> {
   if (host.kind === "direct") {
@@ -1465,6 +1486,7 @@ async function cmdAttend(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
   const arg = argOf(rest);
   const dryRun = rest.includes("--dry-run");
+  const follow = rest.includes("--follow");
   const maxArg = arg("--max-cycles");
   const maxCycles = maxArg !== undefined ? Number(maxArg) : undefined;
   if (!hasTarget(rest) || (maxCycles !== undefined && !(Number.isInteger(maxCycles) && maxCycles >= 1))) {
@@ -1485,10 +1507,12 @@ async function cmdAttend(rest: string[], out: Output): Promise<void> {
     const listedExcluded = [...new Set(Object.values(policy.sessions).flatMap((e) => e.answer).filter((k) => EXCLUDED_KINDS.has(k)))];
     if (listedExcluded.length) out.err(`warning: policy lists ${listedExcluded.join(", ")} — attend NEVER answers input gates; they are escalated (compile ruling: kind:input excluded)`);
     if (lock.replacedStale !== null) out.err(`attend: replaced a stale lock (pid ${lock.replacedStale} not running)`);
-    out.line(`attend: target=${target} version=${packageVersion()} policy=${policy.path} cadenceS=${policy.cadenceS} heartbeat=${policy.heartbeat} gateEvents=${policy.gateEventFile} actionLog=${join(dir, ATTEND_ACTIONS_FILE)} lock=${lock.path}${dryRun ? " DRY-RUN (no answers sent)" : ""}`);
+    out.line(`attend: target=${target} version=${packageVersion()} policy=${policy.path} cadenceS=${policy.cadenceS} heartbeat=${policy.heartbeat} gateEvents=${policy.gateEventFile} actionLog=${join(dir, ATTEND_ACTIONS_FILE)} lock=${lock.path} input=${follow ? "follow (host stream; poll only as alarmed fallback)" : "poll"}${dryRun ? " DRY-RUN (no answers sent)" : ""}`);
     const typedTunnelId = host.kind === "tunnel" ? host.sel : undefined;
     const initialHost = host.kind === "direct" ? deriveAhpdHost({ stateDir: dir }) : undefined;
-    const read = async (): Promise<CycleRead> => {
+    /** One composed read: every session (full), or exactly `only` (B1b
+     *  targeted read on a stream wake — scoped, presence never complete). */
+    const readWith = async (only?: string[]): Promise<CycleRead> => {
       assertConnected();
       let derived: DerivedHost | undefined = initialHost;
       const afterPick = typedTunnelId !== undefined ? (t: TunnelInfo) => { assertTunnelIdMatch(t, typedTunnelId); derived = deriveAhpdHost({ tunnelName: t.name, stateDir: dir }); } : undefined;
@@ -1496,24 +1520,37 @@ async function cmdAttend(rest: string[], out: Output): Promise<void> {
         const tracking = loadTracking(dir); const updates: Record<string, TrackedSession> = {};
         const gatesOut = new Map<string, ObservedGate[]>();
         const compose = rowComposer(client, label, tracking, updates, (uri) => ({ humanTicketed: isHumanTicketed(policy, uri) }), gatesOut);
-        const { rows, enumeration } = await enumerateComposed(client, host, label, dir, compose);
+        const { rows, complete } = only
+          ? { rows: await mapLimit(only.map((uri) => ({ uri, title: null, sources: [] as EnumeratedSession["sources"], ledger: null })), SESSIONS_READ_CONCURRENCY, compose), complete: false }
+          : await enumerateComposed(client, host, label, dir, compose).then(({ rows, enumeration }) => ({ rows, complete: enumeration.mode === "listed+ledger" }));
         if (Object.keys(updates).length) saveTracking(dir, updates);
         const waiting = rows.filter((r) => r.waiting !== null).map((r) => ({ uri: r.uri, gates: gatesOut.get(r.uri) ?? [] }));
         // Presence for gate_resolved attribution (gate events only).
-        const presence = { readable: rows.filter((r) => !("readError" in r)).map((r) => r.uri), unreadable: rows.filter((r) => "readError" in r).map((r) => r.uri), complete: enumeration.mode === "listed+ledger" };
+        const presence = { readable: rows.filter((r) => !("readError" in r)).map((r) => r.uri), unreadable: rows.filter((r) => "readError" in r).map((r) => r.uri), complete };
         // Settle facts for gate_died / turn_ended (gate events only).
         const sessionStates: Record<string, { status: string; activeTurnId: string | null }> = {};
         for (const r of rows) if (!("readError" in r) && r.status !== null) sessionStates[r.uri] = { status: r.status, activeTurnId: r.activeTurnId };
-        return { sessions: rows.length, waiting, presence, sessionStates, ...(derived ? { host: { label: derived.label, source: derived.source } } : {}) };
+        return { sessions: rows.length, waiting, presence, sessionStates, ...(only ? { scope: only } : {}), ...(derived ? { host: { label: derived.label, source: derived.source } } : {}) };
       }, afterPick);
     };
-    const summary = await runAttendLoop({
-      policy, target, stateDir: dir, dryRun, read, maxCycles, signal: ac.signal, version: packageVersion(),
-      ticketFor: (sessionUri, gateId, payloadText) => mintAnswerTicket(dir, target, sessionUri, gateId, payloadText),
-      answer: (attendRunnerFactory ?? ((a: string[]) => subprocessAnswerRunner(fileURLToPath(import.meta.url), a)))(targetArgsOf(rest)),
-      host: initialHost ? { label: initialHost.label, source: initialHost.source } : { label: null, source: "pending" },
-      log: (l) => out.line(l),
-    });
+    // B1b follow input: one long-lived root-channel connection, separate
+    // from the per-cycle read connections (READ tier: initialize + ping).
+    const inbox = new FollowInbox();
+    const followerDone = follow ? runRootFollower(inbox, { connect: () => openFollowConnection(host), log: (l) => out.line(l) }, ac.signal) : Promise.resolve();
+    let summary: Awaited<ReturnType<typeof runAttendLoop>>;
+    try {
+      summary = await runAttendLoop({
+        policy, target, stateDir: dir, dryRun, read: () => readWith(), maxCycles, signal: ac.signal, version: packageVersion(),
+        ticketFor: (sessionUri, gateId, payloadText) => mintAnswerTicket(dir, target, sessionUri, gateId, payloadText),
+        answer: (attendRunnerFactory ?? ((a: string[]) => subprocessAnswerRunner(fileURLToPath(import.meta.url), a)))(targetArgsOf(rest)),
+        host: initialHost ? { label: initialHost.label, source: initialHost.source } : { label: null, source: "pending" },
+        log: (l) => out.line(l),
+        ...(follow ? { follow: { inbox, readSessions: (uris: string[]) => readWith(uris) } } : {}),
+      });
+    } finally {
+      ac.abort(); // stops the follower when the loop ends on its own (--max-cycles)
+      await followerDone.catch(() => {});
+    }
     out.line(`attend: stopped after ${summary.cycles} cycle(s) — answered=${summary.decisions.answered} escalated=${summary.decisions.escalated}${dryRun ? ` would-answer=${summary.decisions["would-answer"]} would-escalate=${summary.decisions["would-escalate"]}` : ""} failedCycles=${summary.failedCycles}`);
     out.result({ target, policy: policy.path, dryRun, ...summary });
   } finally {
