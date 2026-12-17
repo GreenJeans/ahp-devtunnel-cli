@@ -24,10 +24,17 @@
  *  verify, `.action-log.jsonl` intent/outcome) applies to every answer
  *  attend sends.
  *
- *  Named limit: poll-based (policy `cadenceS`, default 20). The design's
- *  principle is event-driven wherever possible; this verb's cadence is the
- *  named exception until `watch --follow` integration (recorded follow-on,
- *  not built here). */
+ *  Input path (B1b, D-0052): with `--follow`, attend's primary input is the
+ *  host's root action stream (one long-lived subscription, src/attend-follow.ts).
+ *  A session summary change on the stream wakes the decision path at once
+ *  with a targeted read of that session, so a gate is decided when it is
+ *  raised, not on the next poll. Polling (policy `cadenceS`, default 20)
+ *  remains only as the degraded fallback while the stream is down, and
+ *  entering it raises a named driver-mode alarm on the gate-event record
+ *  (`driver_mode_alarm`); stream recovery clears it with its own event
+ *  (`driver_mode_cleared`). Without `--follow`, attend polls as before and
+ *  says so (heartbeat `driverMode: "poll"`). The decision path is the same
+ *  code in every mode. */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, constants as fsConstants, existsSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync, appendFileSync } from "node:fs";
@@ -240,7 +247,15 @@ export interface Heartbeat {
    *  alert today is "STALE-TICKET-REGIME": a streak of consecutive
    *  sha-mismatch answer refusals (see STALE_REGIME_STREAK). */
   alert: string | null;
-  lastCycle: { at: string; ok: boolean; sessions?: number; waiting?: number; decisions?: number; error?: string } | null;
+  /** The input path in force (B1b): `poll` = started without `--follow`
+   *  (the named poll mode); `connecting` = `--follow`, the stream not yet
+   *  up (bounded by the follower's connect timeout); `follow` = the host
+   *  stream is the input; `fallback` = the stream is down and attend is
+   *  polling — `driverAlarm` is set for exactly as long as this lasts. */
+  driverMode: DriverMode;
+  /** DRIVER_MODE_ALARM while in fallback, else null. */
+  driverAlarm: string | null;
+  lastCycle: { at: string; ok: boolean; sessions?: number; waiting?: number; decisions?: number; error?: string; via?: ObservedVia } | null;
 }
 
 /** Atomic rewrite (tmp + rename, 0600). */
@@ -419,6 +434,115 @@ export interface GateEvent {
    *  where no answer will ever be sent; absent otherwise. Additive within
    *  gate-event/1. */
   dry_run?: true;
+  /** gate_opened only, and only when attend runs with `--follow` (absent
+   *  in poll mode, so poll-mode lines are unchanged): which read first
+   *  showed the gate — `stream` (a targeted read woken by the host
+   *  stream), `reconcile` (the full read on start or on stream recovery)
+   *  or `poll` (a fallback poll while the stream was down). Additive. */
+  observed_via?: ObservedVia;
+  /** gate_opened with observed_via `stream` only: when the stream
+   *  notification that woke the read arrived (the earliest wake for the
+   *  session since its last read). `ts` − `wake_ts` is attend's own
+   *  wake-to-observe time. Additive. */
+  wake_ts?: string;
+}
+
+export type ObservedVia = "stream" | "reconcile" | "poll";
+
+// ---- driver mode (B1b) -------------------------------------------------------
+
+/** The input path in force; see Heartbeat.driverMode. */
+export type DriverMode = "poll" | "connecting" | "follow" | "fallback";
+/** The named driver-mode alarm, carried on the heartbeat while attend is
+ *  in fallback and on the `driver_mode_alarm` event that raises it. */
+export const DRIVER_MODE_ALARM = "DRIVER-MODE-FALLBACK";
+export type DriverModeEventType = "driver_mode_alarm" | "driver_mode_cleared";
+/** Driver-mode transition, in the gate-event/1 envelope (so it lands on the
+ *  same record every subscriber already tails). `gate` carries only the
+ *  target; the session/turn/gate fields and the gate-level fields are null.
+ *  - `driver_mode_alarm`: attend entered fallback (the stream is down, or
+ *    never came up within the connect timeout) — it is polling now.
+ *  - `driver_mode_cleared`: the stream is back; attend is in follow mode
+ *    again and the alarm it raised is cleared. */
+export interface DriverModeEvent {
+  v: typeof GATE_EVENT_VERSION;
+  ts: string;
+  type: DriverModeEventType;
+  gate: { target: string; sessionUri: null; turnId: null; gateId: null; kind: null };
+  command_shape: null;
+  classification: null;
+  answerer: null;
+  wait_ms: null;
+  how: null;
+  driver: {
+    /** The mode entered. */
+    mode: "fallback" | "follow";
+    /** The mode left. */
+    previous: DriverMode;
+    /** DRIVER_MODE_ALARM on the alarm; null on the clear. */
+    alarm: string | null;
+    /** Why the stream went down (alarm), or "stream up" (clear). */
+    reason: string;
+    /** driver_mode_cleared only: when the alarm it clears was raised, and
+     *  how long attend ran in fallback. */
+    alarmRaisedAt?: string;
+    fallback_ms?: number;
+  };
+  /** As GateEvent.dry_run. */
+  dry_run?: true;
+}
+
+/** One stream signal, as the loop consumes it (FollowInbox.next). */
+export type FollowSignal =
+  | { kind: "wake"; sessions: Map<string, number> | "all" }
+  | { kind: "down"; reason: string }
+  | { kind: "up" };
+
+/** The hand-off between the stream follower (src/attend-follow.ts, or a
+ *  test) and the loop. The follower pushes; the loop pulls with next().
+ *  Transitions (down/up) are kept in order and always delivered before
+ *  wakes, so an outage between two loop iterations is never collapsed
+ *  away: a down followed by an up is two signals, and both land on the
+ *  record. Wakes coalesce per session (the earliest wake time is kept). */
+export class FollowInbox {
+  private wakes = new Map<string, number>();
+  private wakeAll = false;
+  private transitions: ({ kind: "down"; reason: string } | { kind: "up" })[] = [];
+  private notify: (() => void) | null = null;
+  /** A session summary changed (uri), or the whole catalog may have (null). */
+  wake(uri: string | null, atMs: number = Date.now()): void {
+    if (uri === null) this.wakeAll = true;
+    else if (!this.wakes.has(uri)) this.wakes.set(uri, atMs);
+    this.kick();
+  }
+  down(reason: string): void { this.transitions.push({ kind: "down", reason }); this.kick(); }
+  up(): void { this.transitions.push({ kind: "up" }); this.kick(); }
+  /** Drop pending wakes (a full read is about to cover them). */
+  clearWakes(): void { this.wakes.clear(); this.wakeAll = false; }
+  private kick(): void { const n = this.notify; this.notify = null; n?.(); }
+  private take(): FollowSignal | null {
+    const t = this.transitions.shift();
+    if (t) return t;
+    if (this.wakeAll) { this.clearWakes(); return { kind: "wake", sessions: "all" }; }
+    if (this.wakes.size) { const s = this.wakes; this.wakes = new Map(); return { kind: "wake", sessions: s }; }
+    return null;
+  }
+  /** The next signal; null when `timeoutMs` elapses first (null timeout =
+   *  wait indefinitely) or the signal aborts. */
+  async next(timeoutMs: number | null, signal: AbortSignal): Promise<FollowSignal | null> {
+    for (;;) {
+      const got = this.take();
+      if (got || signal.aborted) return got;
+      const woke = await new Promise<boolean>((r) => {
+        let t: NodeJS.Timeout | undefined;
+        const onAbort = () => { clearTimeout(t); this.notify = null; r(false); };
+        this.notify = () => { clearTimeout(t); signal.removeEventListener("abort", onAbort); r(true); };
+        if (timeoutMs !== null) t = setTimeout(() => { this.notify = null; signal.removeEventListener("abort", onAbort); r(false); }, timeoutMs);
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+      if (!woke) return this.take();
+    }
+  }
 }
 
 /** One gate's line in a turn_ended history. */
@@ -471,7 +595,7 @@ export interface TurnEndedEvent {
   /** As GateEvent.dry_run. */
   dry_run?: true;
 }
-export type GateStreamEvent = GateEvent | TurnEndedEvent;
+export type GateStreamEvent = GateEvent | TurnEndedEvent | DriverModeEvent;
 
 /** A session is settled when it has no active turn and its status is idle
  *  or error. `unknown` (and any other status) is never read as settled. */
@@ -616,6 +740,20 @@ export interface CycleRead {
    *  turn_ended only (sessionSettled). A session absent here has no settle
    *  facts this cycle: none of its gates die and none of its turns end. */
   sessionStates?: Record<string, { status: string; activeTurnId: string | null }>;
+  /** A targeted read (follow mode): only these sessions were read, so
+   *  open gates and tracked turns of every OTHER session are left exactly
+   *  as they are this cycle (not resolved, not ended). Absent = a full
+   *  read of the target. */
+  scope?: string[];
+}
+
+/** Follow-mode inputs (B1b). Absent = poll mode, unchanged. */
+export interface AttendFollow {
+  /** Fed by the stream follower; the loop pulls from it. */
+  inbox: FollowInbox;
+  /** A composed read of exactly these sessions (the decision path's
+   *  input on a stream wake); the result carries `scope`. */
+  readSessions: (uris: string[]) => Promise<CycleRead>;
 }
 
 export interface AttendDeps {
@@ -640,6 +778,8 @@ export interface AttendDeps {
   signal?: AbortSignal;
   /** Gate-event sink override (tests); default appends to policy.gateEventFile. */
   gateEvents?: GateEventSink;
+  /** Follow mode (`--follow`); absent = poll mode. */
+  follow?: AttendFollow;
 }
 export interface AttendSummary { cycles: number; decisions: Record<DecisionName, number>; failedCycles: number; actionLog: string; heartbeat: string; gateEventFile: string }
 
@@ -675,10 +815,15 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
   let lastCycle: Heartbeat["lastCycle"] = null;
   let shaMismatchStreak = 0;
   const host = { ...d.host };
+  // B1b: the input path in force. Without d.follow this stays "poll" and
+  // the loop below behaves exactly as before (sleep(cadence) between reads).
+  let mode: DriverMode = d.follow ? "connecting" : "poll";
+  let alarmRaisedMs: number | null = null;
   const beat = (state: Heartbeat["state"] = "running") => writeHeartbeat(d.policy.heartbeat, {
     kind: "attend", host: host.label, hostSource: host.source, target: d.target, lastBeat: now().toISOString(), cadenceS: d.policy.cadenceS,
     pid: process.pid, startedAt, state, dryRun: d.dryRun, policy: d.policy.path, actionLog, gateEventFile: d.policy.gateEventFile, cycles,
-    version: d.version ?? "unknown", alert: shaMismatchStreak >= STALE_REGIME_STREAK ? STALE_TICKET_REGIME : null, lastCycle,
+    version: d.version ?? "unknown", alert: shaMismatchStreak >= STALE_REGIME_STREAK ? STALE_TICKET_REGIME : null,
+    driverMode: mode, driverAlarm: mode === "fallback" ? DRIVER_MODE_ALARM : null, lastCycle,
   });
   // Gate events: failure-isolated — an emission error goes to the action
   // log (and the log stream), never up into the loop.
@@ -693,7 +838,7 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
   const open = new Map<string, OpenGate>();
   // W3: events from a dry run carry `dry_run: true` (absent otherwise).
   const dryMark: { dry_run?: true } = d.dryRun ? { dry_run: true } : {};
-  const emit = (type: GateEventType, o: OpenGate, extra: Partial<Pick<GateEvent, "answerer" | "wait_ms" | "how">> = {}) => {
+  const emit = (type: GateEventType, o: OpenGate, extra: Partial<Pick<GateEvent, "answerer" | "wait_ms" | "how" | "observed_via" | "wake_ts">> = {}) => {
     const ev: GateEvent = { v: GATE_EVENT_VERSION, ts: now().toISOString(), type, gate: o.gate, command_shape: o.commandShape, classification: o.classification, answerer: null, wait_ms: null, how: null, ...extra, ...dryMark };
     try { sink.emit(ev); } catch (e) { onEmitError(e as Error, ev); }
     return ev;
@@ -713,6 +858,82 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
     // P-4: only activity after the turn's LAST gate counts.
     t.activeReads = 0; t.activeTurnIds = [];
   };
+  // ---- B1b: driver mode transitions and the wait between cycles ----------
+  const cadenceMs = d.policy.cadenceS * 1000;
+  const emitDriver = (type: DriverModeEventType, driver: DriverModeEvent["driver"]) => {
+    const ev: DriverModeEvent = {
+      v: GATE_EVENT_VERSION, ts: now().toISOString(), type,
+      gate: { target: d.target, sessionUri: null, turnId: null, gateId: null, kind: null },
+      command_shape: null, classification: null, answerer: null, wait_ms: null, how: null, driver, ...dryMark,
+    };
+    try { sink.emit(ev); } catch (e) { onEmitError(e as Error, ev); }
+  };
+  /** Enter fallback: the stream is down. Raises the alarm (event +
+   *  heartbeat) once per outage. */
+  const enterFallback = (reason: string) => {
+    if (mode === "fallback") return;
+    const previous = mode;
+    mode = "fallback"; alarmRaisedMs = now().getTime();
+    emitDriver("driver_mode_alarm", { mode: "fallback", previous, alarm: DRIVER_MODE_ALARM, reason });
+    log(`error ${DRIVER_MODE_ALARM}: attend's input stream is down (${reason}) — degraded to polling every ${d.policy.cadenceS}s until it recovers`);
+    beat();
+  };
+  /** Enter follow: the stream is up. Clears the alarm (with its own event)
+   *  when coming back from fallback. */
+  const enterFollow = () => {
+    if (mode === "follow") return;
+    const previous = mode;
+    mode = "follow";
+    if (previous === "fallback") {
+      const raised = alarmRaisedMs ?? now().getTime();
+      emitDriver("driver_mode_cleared", { mode: "follow", previous, alarm: null, reason: "stream up", alarmRaisedAt: new Date(raised).toISOString(), fallback_ms: Math.max(0, now().getTime() - raised) });
+      log(`${DRIVER_MODE_ALARM} cleared: attend's input stream is back — follow mode`);
+    } else {
+      log(`attend: follow mode — the host stream is the input; polling only if it goes down`);
+    }
+    alarmRaisedMs = null;
+    beat();
+  };
+  /** What the next cycle reads: everything, or the sessions the stream
+   *  woke (with when each wake arrived). */
+  type Plan = { kind: "full"; via: ObservedVia } | { kind: "targeted"; wakes: Map<string, number> };
+  let plan = { kind: "full", via: d.follow ? "reconcile" : "poll" } as Plan;
+  /** Wait for the next cycle and set `plan`. Poll mode: sleep(cadence),
+   *  exactly as before. Follow mode: wait on the stream — a wake reads the
+   *  woken sessions at once; a quiet cadence only beats the heartbeat (it
+   *  is not a poll). Connecting/fallback: poll at cadence, and a
+   *  transition (down/up) ends the wait at once. `failed` (the last read
+   *  failed): the next read is a full one. */
+  const waitNext = async (failed: boolean): Promise<void> => {
+    if (!d.follow) { await sleep(cadenceMs, signal); plan = { kind: "full", via: "poll" }; return; }
+    const inbox = d.follow.inbox;
+    for (;;) {
+      if (signal.aborted) return;
+      const sig = await inbox.next(cadenceMs, signal);
+      if (signal.aborted) return;
+      if (sig === null) {
+        if (mode === "follow" && !failed) { beat(); continue; } // heartbeat only — follow mode never polls
+        plan = { kind: "full", via: mode === "follow" ? "reconcile" : "poll" };
+        return;
+      }
+      if (sig.kind === "down") {
+        enterFallback(sig.reason);
+        // Poll at once: whatever the dying stream did not deliver is read now.
+        plan = { kind: "full", via: "poll" };
+        return;
+      }
+      if (sig.kind === "up") {
+        enterFollow();
+        // Stream notifications are not replayed: reconcile with a full read.
+        inbox.clearWakes();
+        plan = { kind: "full", via: "reconcile" };
+        return;
+      }
+      plan = failed || sig.sessions === "all" ? { kind: "full", via: mode === "follow" ? "reconcile" : "poll" } : { kind: "targeted", wakes: sig.sessions };
+      if (plan.kind === "full") inbox.clearWakes();
+      return;
+    }
+  };
   const record = (a: Omit<AttendAction, "at" | "target">) => {
     appendAttendAction(d.stateDir, { at: now().toISOString(), target: d.target, ...a });
     decisions[a.decision]++;
@@ -723,22 +944,32 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
   try {
     while (!signal.aborted && (d.maxCycles === undefined || cycles < d.maxCycles)) {
       cycles++;
+      const cyclePlan: Plan = plan;
+      const via: ObservedVia = cyclePlan.kind === "targeted" ? "stream" : cyclePlan.via;
       let read: CycleRead;
       try {
-        read = await d.read();
+        read = cyclePlan.kind === "targeted" ? await d.follow!.readSessions([...cyclePlan.wakes.keys()]) : await d.read();
         if (read.host) { host.label = read.host.label; host.source = read.host.source; }
       } catch (e) {
         // A usage error (e.g. --tunnel given as a name, not the id the answer
         // verb requires) will fail every cycle: stop loudly instead.
         if (e instanceof CliError && e.code === "usage") throw e;
         failedCycles++;
-        lastCycle = { at: now().toISOString(), ok: false, error: (e as Error).message };
+        lastCycle = { at: now().toISOString(), ok: false, error: (e as Error).message, ...(d.follow ? { via } : {}) };
         log(`cycle ${cycles}: read failed: ${(e as Error).message}`);
         beat();
         if (signal.aborted || (d.maxCycles !== undefined && cycles >= d.maxCycles)) break;
-        await sleep(d.policy.cadenceS * 1000, signal);
+        await waitNext(true);
         continue;
       }
+      // A targeted read covers only its sessions: nothing else resolves or ends this cycle.
+      const scope = read.scope ? new Set(read.scope) : null;
+      // gate_opened provenance (follow mode only; poll-mode lines unchanged).
+      const provenance = (uri: string): Pick<GateEvent, "observed_via" | "wake_ts"> => {
+        if (!d.follow) return {};
+        const w = cyclePlan.kind === "targeted" ? cyclePlan.wakes.get(uri) : undefined;
+        return { observed_via: via, ...(w !== undefined ? { wake_ts: new Date(w).toISOString() } : {}) };
+      };
       let made = 0;
       // Every gate open on this read (complete before any answer runs, so
       // an aborted cycle cannot mistake an unvisited gate for a cleared one).
@@ -770,7 +1001,7 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
               // P-4: a new gate on the turn restarts the after-last-gate count.
               t.activeReads = 0; t.activeTurnIds = [];
             }
-            emit("gate_opened", og, { answerer: dec.answer ? "attend" : null });
+            emit("gate_opened", og, { answerer: dec.answer ? "attend" : null, ...provenance(s.uri) });
             if (!dec.answer) emit("gate_escalated", og);
           }
           if (!dec.answer) { record({ ...base, decision: d.dryRun ? "would-escalate" : "escalated", basis: dec.basis, answerOutcome: null }); beat(); continue; }
@@ -822,6 +1053,7 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
       for (const [gid, og] of open) {
         if (openNow.has(gid)) continue;
         const uri = og.gate.sessionUri;
+        if (scope && !scope.has(uri)) continue; // not read this cycle (targeted read)
         if (unreadable?.has(uri)) continue; // unread this cycle: still open as far as attend knows
         const present = readable?.has(uri) ? true : pres?.complete ? false : null;
         open.delete(gid);
@@ -842,6 +1074,7 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
       for (const [tk, t] of turns) {
         if ([...t.gates.values()].some((h) => h === null)) continue;
         const uri = t.sessionUri;
+        if (scope && !scope.has(uri)) continue; // not read this cycle (targeted read)
         if (unreadable?.has(uri)) continue;
         if (!readable?.has(uri) && pres?.complete) { turns.delete(tk); continue; } // session gone: its gates said so
         const st = states[uri];
@@ -865,10 +1098,10 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
         };
         try { sink.emit(ev); } catch (e) { onEmitError(e as Error, ev); }
       }
-      lastCycle = { at: now().toISOString(), ok: true, sessions: read.sessions, waiting: read.waiting.length, decisions: made };
+      lastCycle = { at: now().toISOString(), ok: true, sessions: read.sessions, waiting: read.waiting.length, decisions: made, ...(d.follow ? { via } : {}) };
       beat();
       if (signal.aborted || (d.maxCycles !== undefined && cycles >= d.maxCycles)) break;
-      await sleep(d.policy.cadenceS * 1000, signal);
+      await waitNext(false);
     }
   } finally {
     try { await sink.flush(); } catch { /* emission is failure-isolated */ }
