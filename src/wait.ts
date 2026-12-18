@@ -13,6 +13,7 @@ import type { AhpClient } from "@microsoft/agent-host-protocol/client";
 import { decodeStatus, type AhpStatus } from "./map-session.js";
 import { collectPendingGates, type PendingGate } from "./gates.js";
 import { resolveChatUri, subscribeTracker } from "./prompt.js";
+import { chatUrisOf } from "./session-chats.js";
 
 export type WaitTarget = "idle" | "input-needed" | "gate" | "any";
 export const WAIT_TARGETS: readonly WaitTarget[] = ["idle", "input-needed", "gate", "any"];
@@ -70,14 +71,18 @@ export async function waitForSessionStatus(
 }
 
 export interface GateWaitResult extends WaitResult {
+  /** The default chat (earlier field). */
   chatUri: string | null;
+  /** Open gates across ALL of the session's chats; each carries `chat`. */
   gates: PendingGate[];
 }
 
-/** Block until the session's chat has at least one open gate on its active
- *  turn. Reads chat state (activeTurn.responseParts) via the reducer; the
- *  session status is reported for information only and never decides the
- *  outcome. A session with no chat yet is watched until one appears. */
+/** Block until ANY of the session's chats has at least one open gate on its
+ *  active turn (subagent / tool chats included — chats are
+ *  discovered as the session catalog grows). Reads chat state
+ *  (activeTurn.responseParts) via the reducer; the session status is
+ *  reported for information only and never decides the outcome. A session
+ *  with no chat yet is watched until one appears. */
 export async function waitForGate(
   client: AhpClient,
   sessionUri: string,
@@ -87,24 +92,25 @@ export async function waitForGate(
   const pollMs = opts.pollMs ?? 250;
   const session = await subscribeTracker<SessionState>(client, sessionUri, (s, a) => sessionReducer(s, a as never));
   if (!session) throw new Error(`no session snapshot for ${sessionUri}`);
-  let chat: Awaited<ReturnType<typeof subscribeTracker<ChatState>>> = null;
-  let chatUri: string | null = null;
+  const chats = new Map<string, NonNullable<Awaited<ReturnType<typeof subscribeTracker<ChatState>>>>>();
+  const failed = new Set<string>();
   const t0 = Date.now();
   try {
     for (;;) {
-      if (!chat) {
-        chatUri = resolveChatUri(session.state) ?? null;
-        if (chatUri) chat = await subscribeTracker<ChatState>(client, chatUri, (s, a) => chatReducer(s, a as never));
+      for (const uri of chatUrisOf(session.state)) {
+        if (chats.has(uri) || failed.has(uri)) continue;
+        try { const t = await subscribeTracker<ChatState>(client, uri, (s, a) => chatReducer(s, a as never)); if (t) chats.set(uri, t); else failed.add(uri); } catch { failed.add(uri); }
       }
-      const gates = chat ? collectPendingGates(chat.state) : [];
+      const gates = [...chats].flatMap(([uri, t]) => collectPendingGates(t.state, uri));
       const status = decodeStatus(session.state.status as unknown as number).ahpStatus;
+      const chatUri = resolveChatUri(session.state) ?? null;
       const base = { status, title: session.state.title ?? "", waitedMs: Date.now() - t0, chatUri, gates };
       if (gates.length > 0) return { reached: true, ...base };
       if (Date.now() - t0 >= timeoutMs) return { reached: false, ...base };
       await new Promise((r) => setTimeout(r, pollMs));
     }
   } finally {
-    await chat?.close().catch(() => {});
+    for (const t of chats.values()) await t.close().catch(() => {});
     await session.close().catch(() => {});
   }
 }

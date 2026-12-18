@@ -7,7 +7,8 @@ import type { ChatState, SessionState } from "@microsoft/agent-host-protocol";
 import type { AhpClient } from "@microsoft/agent-host-protocol/client";
 import { subscribeTracker, type ChannelTracker } from "./tracker.js";
 import { collectTurnTexts, type TurnText } from "./enrich.js";
-import { collectPendingGates, type PendingGate } from "./gates.js";
+import type { PendingGate } from "./gates.js";
+import { gatesOf, openSessionChats } from "./session-chats.js";
 import { projectSessionContext, type ContextEntry } from "./projections.js";
 
 export interface SessionRead {
@@ -57,37 +58,36 @@ export async function fetchSessionTurns(client: AhpClient, sessionUri: string): 
 export interface GatesRead {
   sessionUri: string;
   title: string | null;
+  /** The default chat (kept for the earlier output shape). */
   chatUri: string | null;
-  /** The active turn's id, or null when no turn is in flight. */
+  /** The default chat's active turn id, or null when none is in flight. */
   activeTurnId: string | null;
+  /** Every open gate across ALL of the session's chats; each carries `chat`. */
   gates: PendingGate[];
+  /** Per-chat summary of what was read (default chat first). */
+  chats: { chat: string; isDefault: boolean; origin: string | null; activeTurnId: string | null; gates: number }[];
+  /** Chats the host named but returned no snapshot for. */
+  unreadableChats: string[];
 }
 
-/** Read a session's open gates (READ tier): the active turn's
- *  `responseParts` that block it — unanswered input requests and tool calls
- *  pending confirmation. Same subscribe pattern as fetchSessionTurns, but
- *  reads `activeTurn` instead of the retained `turns`. Throws on no session
- *  snapshot. */
+/** Read a session's open gates (READ tier) across ALL of its chats
+ *  : the active turn's `responseParts` that block it — unanswered
+ *  input requests and tool calls pending confirmation — on the default chat
+ *  and on every subagent / tool / side chat. Each gate carries its chat
+ *  URI. Throws on no session snapshot. */
 export async function fetchPendingGates(client: AhpClient, sessionUri: string): Promise<GatesRead> {
-  const sessionTracker = await subscribeTracker<SessionState>(client, sessionUri, (s, a) => sessionReducer(s, a as never));
-  if (!sessionTracker) throw new Error(`no session snapshot for ${sessionUri}`);
-  let chatTracker: ChannelTracker<ChatState> | null = null;
+  const sc = await openSessionChats(client, sessionUri);
   try {
-    const sessionState = sessionTracker.state;
-    const chatUri = sessionState.defaultChat ?? sessionState.chats?.[0]?.resource ?? null;
-    let gates: PendingGate[] = []; let activeTurnId: string | null = null;
-    if (chatUri) {
-      chatTracker = await subscribeTracker<ChatState>(client, chatUri, (s, a) => chatReducer(s, a as never));
-      if (chatTracker) {
-        activeTurnId = chatTracker.state.activeTurn?.id ?? null;
-        gates = collectPendingGates(chatTracker.state);
-      }
-    }
-    return { sessionUri, title: sessionState.title ?? null, chatUri, activeTurnId, gates };
-  } finally {
-    await chatTracker?.close().catch(() => {});
-    await sessionTracker.close().catch(() => {});
-  }
+    const def = sc.chats.find((c) => c.isDefault);
+    return {
+      sessionUri, title: sc.session.title ?? null,
+      chatUri: def?.uri ?? sc.session.defaultChat ?? sc.session.chats?.[0]?.resource ?? null,
+      activeTurnId: def?.activeTurnId ?? null,
+      gates: gatesOf(sc.chats),
+      chats: sc.chats.map((c) => ({ chat: c.uri, isDefault: c.isDefault, origin: c.origin, activeTurnId: c.activeTurnId, gates: c.gates.length })),
+      unreadableChats: sc.unreadable,
+    };
+  } finally { await sc.close(); }
 }
 
 /** Render turns as plain text: one block per turn, user then agent. */

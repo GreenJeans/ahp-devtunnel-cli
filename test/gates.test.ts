@@ -417,7 +417,7 @@ test("cli gates --json: the active turn's open gates as structured output (direc
     assert.equal(r.dispatches, 0);
     const v = jsonOf(r) as { session: string; chat: string; activeTurn: string; gates: PendingGate[] };
     assert.equal(v.session, S1); assert.equal(v.chat, C1); assert.equal(v.activeTurn, TURN);
-    assert.deepEqual(v.gates, collectPendingGates({ activeTurn: ACTIVE_TURN } as unknown as ChatState));
+    assert.deepEqual(v.gates, collectPendingGates({ activeTurn: ACTIVE_TURN } as unknown as ChatState, C1));
     assert.match(r.err, /gate kind=tool-confirmation id=tc-1/);
   }
   const idle = await run(["gates", ...D(), "--session", S2, "--json"]);

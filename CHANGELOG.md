@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+### Session event surface: `events`, `state`, all-chats gates, `registry-advance`
+
+Session truth comes from the host's own events and state, first-hand. All
+of it is READ tier on the host; none of it reads a registry, ledger, board
+or run log for liveness.
+
+- **`events`.** A stream of one JSON line per session event on stdout:
+  `{ts, session, kind, via, ...}`. Kinds: `snapshot` (already in motion
+  at start), `created`, `turn-started`, `turn-completed` (with `outcome`
+  and `terminal`, true when no turn is left in flight in any chat of the
+  session), `input-needed` / `input-cleared` (aggregated across all chats
+  from the host's own `inputNeeded`, naming the chat URI and gate id to
+  answer on), `title-changed`, `archived`, `unarchived`, `closed`,
+  `error`. Control lines (`session: null`): `stream-up`, `heartbeat`,
+  `stream-down`, `gap`. `ts` is when the CLI learned of the change;
+  `via` says how (`push` = root notification, `sweep` = the periodic
+  catalog re-read, `catch-up` = reconciled after a drop).
+- **A dropped stream is loud.** A closed socket or unanswered pings
+  (two in a row) print a stderr warning and a `stream-down` line, then
+  reconnect with backoff; on return a `gap` line states the window and
+  every difference is re-read from the host and emitted as `catch-up`
+  events. `heartbeat` lines (default every 30 s) tell a quiet stream from
+  a dead consumer. Exit 1 after `--max-down` (default 300 s).
+- **Inconclusive reads are not evidence.** A session whose chat will not
+  subscribe, or that is missing from one listing page, is never reported
+  as turn-completed or closed; the prior state stands and the stream
+  warns. `closed` comes from the host's `sessionRemoved` notification.
+- **`state`.** A host-only state read: per session, `turnInFlight` /
+  `turnsInFlight`, `activity`, `waiting` (host `inputNeeded`, all chats),
+  `lastEvent {kind, at, atSource}`, `terminal {archived, closed,
+  archivedSource, catalogArchived, disagree}`, plus `counts` computed
+  from that read. `--now` keeps only sessions with a turn in flight or
+  waiting. A catalog that disagrees with the session channel about
+  archived is flagged, not hidden.
+- **Gates on every chat.** `gates`, `wait --until gate`, `sessions
+  --blocked` and attend now read all of a session's chats (default,
+  subagent, tool, side), not only the default chat. Each gate carries its
+  `chat` URI; `answer` finds the gate on its own chat and dispatches
+  there (`--chat` restricts the lookup if two chats share a gate id).
+  `gates --json` gains `chats` and `unreadableChats`; each gate gains
+  `chat`.
+- **`registry-advance`.** A reference consumer: tails `events` and
+  advances build-registry entries by the session URI they carry. Each
+  event stamps `motion{}`; a terminal event (`turn-completed` with
+  `terminal`, `archived`, `closed`) moves `state` off `running` and sets
+  `finished_at` and `closed_by: "event-stream"`. At start and after every
+  gap it reconciles still-running entries against the host's state.
+
 ### Attend: follow mode — the host stream as input, poll as alarmed fallback (B1b)
 
 - **`attend --follow`.** Attend keeps one long-lived root-channel
