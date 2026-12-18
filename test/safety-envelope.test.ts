@@ -350,6 +350,7 @@ test("mutations without --tunnel/--url are refused even when discovery would res
     ["prompt", "--session", S1, "--text-file", f["text.md"], "--confirm-sha256", sha256Hex(BODY)],
     ["archive", "--session", S1, "--confirm-sha256", "0".repeat(64)],
     ["answer", "--session", S1, "--gate", "g1", "--answer-file", f["a.json"], "--ticket-sha256", "0".repeat(64)],
+    ["steer", "--session", S1, "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(BODY)],
     ["spawn", "--spec-file", f["spec.json"], "--ticket-sha256", sha256Hex(SPEC)],
     ["spawn-send", "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(`${SPEC}\n${BODY}`)],
   ];

@@ -185,7 +185,7 @@ const ACCEPT = JSON.stringify({ response: "accept", answers: { "q-single": "opt-
 // ---- capability ----
 
 test("capability: exactly the two gate-answer actions were added to the WRITE tier", () => {
-  const prior = ["chat/pendingMessageSet", "chat/turnCancelled", "chat/turnStarted", "session/isArchivedChanged"];
+  const prior = ["chat/pendingMessageSet", "chat/turnCancelled", "chat/turnStarted", "session/isArchivedChanged", "session/titleChanged"];
   const added = [...WRITE_ACTION_TYPES].filter((t) => !prior.includes(t)).sort();
   assert.deepEqual(added, ["chat/inputCompleted", "chat/toolCallConfirmed"]);
   assert.equal(WRITE_ACTION_TYPES.size, prior.length + 2);

@@ -114,6 +114,26 @@ export interface StateRead {
   listError: string | null;
 }
 
+
+/** Resolve a label to live sessions, trusting the session's own channel
+ *  title over the host listing: a listing summary can lag a client-set
+ *  title. Candidates are the listing's exact-title hits plus the most
+ *  recently modified non-archived sessions (`recent`, default 40); each is
+ *  confirmed by a read before it counts. */
+export async function resolveLabel(client: AhpClient, label: string, opts: { recent?: number; listed?: SessionSummary[] } = {}): Promise<{ uris: string[]; listed: number; checked: number }> {
+  const listed = opts.listed ?? await listAll(client);
+  const live = listed.filter((s) => !decodeStatus(s.status as unknown as number).isArchived);
+  const byTitle = live.filter((s) => (s.title ?? "") === label);
+  const recent = [...live].sort((a, b) => String(b.modifiedAt ?? "").localeCompare(String(a.modifiedAt ?? ""))).slice(0, opts.recent ?? 40);
+  const cand = [...new Map([...byTitle, ...recent].map((s) => [s.resource, s])).values()];
+  const hits: string[] = [];
+  await mapLimit(cand, 4, async (s) => {
+    try { if ((await readSessionFacts(client, s.resource)).title === label) hits.push(s.resource); }
+    catch { /* unreadable candidate is not evidence either way */ }
+  });
+  return { uris: hits.sort(), listed: listed.length, checked: cand.length };
+}
+
 async function listAll(client: AhpClient): Promise<SessionSummary[]> {
   const items: SessionSummary[] = []; let cursor: string | undefined;
   do {
@@ -125,6 +145,8 @@ async function listAll(client: AhpClient): Promise<SessionSummary[]> {
 
 export interface StateReadOptions {
   session?: string;
+  /** Only sessions whose host title equals this label (exact). */
+  label?: string;
   /** Read archived sessions' channels too (default: catalog bits only). */
   verifyArchived?: boolean;
   /** Only sessions with a turn in flight or waiting (the `now` view). */
@@ -159,6 +181,11 @@ export async function readState(client: AhpClient, opts: StateReadOptions = {}):
   }
   let listed: SessionSummary[] = []; let listError: string | null = null;
   try { listed = await listAll(client); } catch (e) { listError = (e as Error).message; }
+  const totalListed = listed.length;
+  if (opts.label !== undefined) {
+    const hit = new Set((await resolveLabel(client, opts.label, { listed })).uris);
+    listed = listed.filter((s) => hit.has(s.resource));
+  }
   const rows = await mapLimit(listed, opts.concurrency ?? 4, async (s): Promise<StateRow> => {
     const d = decodeStatus(s.status as unknown as number);
     const catalog = { archived: d.isArchived, modifiedAt: s.modifiedAt ?? null };
@@ -168,7 +195,7 @@ export async function readState(client: AhpClient, opts: StateReadOptions = {}):
       return { ...stateRowOf(factsFromCatalog(s), catalog, now, "catalog"), readError: (e as Error).message };
     }
   });
-  const counts = countOf(rows, listed.length);
+  const counts = countOf(rows, opts.label !== undefined ? totalListed : listed.length);
   let shown = opts.includeArchived || opts.session ? rows : rows.filter((r) => !r.terminal.archived);
   if (opts.nowOnly) shown = shown.filter((r) => r.turnInFlight || r.waiting.count > 0);
   return { rows: shown, counts, listError };
@@ -202,4 +229,23 @@ export function formatStateRow(r: StateRow): string {
     r.readError ? `readError=${JSON.stringify(r.readError)}` : "",
   ].filter(Boolean).join(" ");
   return `${flags} ${r.session} title=${JSON.stringify(r.title ?? "")}`;
+}
+
+/** The `now` view (state --now): everything moving or blocked, host-sourced,
+ *  each with its last-event age. No registry, ledger or file field appears;
+ *  a field the host cannot supply is absent (there is no "seat" concept on
+ *  the host surface, so no seats list exists here). */
+export interface NowView {
+  turnsInFlight: { session: string; title: string | null; turns: StateRow["turnsInFlight"]; lastEvent: StateRow["lastEvent"]; lastEventAgeSec: number | null }[];
+  gates: { session: string; title: string | null; chat: string; gate: string | null; kind: string; lastEventAgeSec: number | null; lastEventAtSource: string }[];
+}
+export function nowViewOf(rows: StateRow[]): NowView {
+  const turnsInFlight = rows.filter((r) => r.turnInFlight).map((r) => ({ session: r.session, title: r.title, turns: r.turnsInFlight, lastEvent: r.lastEvent, lastEventAgeSec: r.lastEventAgeSec }));
+  const gates: NowView["gates"] = [];
+  for (const r of rows) {
+    const seen = new Set<string>();
+    for (const g of r.waiting.gatesOpenOnChats) { seen.add(`${g.chat}\n${g.gate}`); gates.push({ session: r.session, title: r.title, chat: g.chat, gate: g.gate, kind: g.kind, lastEventAgeSec: r.lastEventAgeSec, lastEventAtSource: r.lastEvent.atSource }); }
+    for (const i of r.waiting.inputs) if (!seen.has(`${i.chat}\n${i.gate}`)) gates.push({ session: r.session, title: r.title, chat: i.chat, gate: i.gate, kind: i.inputKind, lastEventAgeSec: r.lastEventAgeSec, lastEventAtSource: r.lastEvent.atSource });
+  }
+  return { turnsInFlight, gates };
 }

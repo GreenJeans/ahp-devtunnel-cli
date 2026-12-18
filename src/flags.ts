@@ -106,8 +106,8 @@ export const COMMANDS: Record<string, CommandFlags> = {
     ].join("\n"),
   },
   "registry-advance": {
-    values: [...HOST, "--builds-dir", "--sweep", "--max-down", "--duration"], bools: ["--reconcile-only"],
-    usage: `ahp-devtunnel-cli registry-advance ${TGT} [--builds-dir <dir>] [--reconcile-only] [--sweep <secs>] [--max-down <secs>] [--duration <secs>]`,
+    values: [...HOST, "--builds-dir", "--sweep", "--max-down", "--duration", "--landing-grace", "--exceptions-file"], bools: ["--reconcile-only", "--no-landing"],
+    usage: `ahp-devtunnel-cli registry-advance ${TGT} [--builds-dir <dir>] [--reconcile-only] [--no-landing] [--landing-grace <secs>] [--exceptions-file <path>] [--sweep <secs>] [--max-down <secs>] [--duration <secs>]`,
     notes: [
       "Reference consumer of the event stream: tails the host's session events and advances build-registry entries keyed by the",
       "ahpd_session URI each entry carries. Every event stamps motion{} (live_state, last_event_kind/at/via, turns_in_flight, waiting) plus",
@@ -115,12 +115,13 @@ export const COMMANDS: Record<string, CommandFlags> = {
       "(done, or failed when the last turn errored/was cancelled) and stamps finished_at and closed_by=event-stream. A later turn-started on an",
       "entry this consumer closed returns it to running. At start and after every gap, still-`running` entries are reconciled against the",
       "host's state read (sessions that finished before the stream began). --reconcile-only does that one pass and exits.",
+      "Landing harvest (on unless --no-landing): each row's landing (record.landing {type,path}, else its artifact file path; non-empty and not older than the row's start) is checked. A landing that appears closes its row done (closed_by landing-harvest). A session that ended with no landing leaves running as failed (landing_state absent) and, after --landing-grace (default 120 s), appends a terminal-without-landing exception; a landing found while the row is still running past the grace appends landing-without-close; a landing arriving after a failure appends landing-appeared-late. Exceptions go to --exceptions-file (default <builds-dir>/.landing-exceptions.jsonl): {ts, kind, session, dispatch_row, expected_landing, terminal_event_ts, evidence, detail}, once per row and kind.",
       "Builds dir: --builds-dir, else $AHP_BUILDS_DIR, else ~/workspace/builds. Writes only registry JSON entries (atomic); host access is READ tier.",
     ].join("\n"),
   },
   state: {
-    values: [...HOST, "--session"], bools: ["--now", "--include-archived", "--verify-archived", "--json"],
-    usage: `ahp-devtunnel-cli state ${TGT} [--session <ahp-session:/…> | --now] [--include-archived] [--verify-archived] [--json]`,
+    values: [...HOST, "--session", "--label"], bools: ["--now", "--include-archived", "--verify-archived", "--json"],
+    usage: `ahp-devtunnel-cli state ${TGT} [--session <ahp-session:/…> | --label <title>] [--now] [--include-archived] [--verify-archived] [--json]`,
     notes: [
       "Motion-true session state, host-sourced only (catalog + session/chat channels; no registry, ledger, board or run-log file is read).",
       "Per session: turnInFlight/turnsInFlight, activity, waiting (host inputNeeded across ALL chats), lastEvent{kind,at,atSource},",
@@ -150,7 +151,18 @@ export const COMMANDS: Record<string, CommandFlags> = {
     values: [...HOST, "--session", "--confirm-sha256", "--expect-title"], bools: ["--dry-run", "--unarchive", "--json"],
     usage: `ahp-devtunnel-cli archive ${TGT} --session <ahp-session:/…> [--unarchive] (--dry-run | --confirm-sha256 <ticket>) [--expect-title <title>] [--json]`,
   },
-  spawn: { values: [...HOST, "--spec-file", "--ticket-sha256", "--confirm-sha256"], bools: ["--dry-run", "--json"], usage: `ahp-devtunnel-cli spawn ${TGT} --spec-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--dry-run] [--json]` },
+  steer: {
+    values: [...HOST, "--session", "--label", "--text-file", "--ticket-sha256", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run", "--json"],
+    usage: `ahp-devtunnel-cli steer ${TGT} (--session <ahp-session:/…> | --label <title>) --text-file <path> (--dry-run | --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>]) [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--json]`,
+    notes: [
+      "Send a prompt to an existing session through the keyed-ticket flow, addressed by session URI or by label.",
+      "Same tickets and gates as `send` (a --dry-run mints the ticket and host-bound confirm; the live run takes them; the session must be in .write-sessions).",
+      "--label is the session's title as the host reports it, matched exactly among non-archived sessions; none or several matches abort before anything is sent (use --session).",
+      "The label is resolved to a URI first and the URI is what the tickets cover. Default --mode is queue (runs at once on an idle chat, after the current turn otherwise).",
+      "The result carries the verified receipt: dispatched, verified, the turn id.",
+    ].join("\n"),
+  },
+  spawn: { values: [...HOST, "--spec-file", "--ticket-sha256", "--confirm-sha256"], bools: ["--dry-run", "--json"], usage: `ahp-devtunnel-cli spawn ${TGT} --spec-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--dry-run] [--json]`, notes: "Spec \"title\" (else build.label, else build.name) is the session's label: it is applied as the session's native title (session/titleChanged) in the same act as creation, so the session is findable by it (state --label, steer --label) from birth. With a build block the registration is written in the same act too. Returns the session URI and `labelled`." },
   "spawn-send": {
     // No --agent: spawn-send takes the agent from the spec JSON so the ticket covers it.
     values: [...HOST, "--spec-file", "--text-file", "--ticket-sha256", "--confirm-sha256", "--timeout-ms", ...ATTACH, ...MODEL], bools: ["--dry-run", "--json"],

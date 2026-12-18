@@ -49,6 +49,17 @@ or run log for liveness.
   `terminal`, `archived`, `closed`) moves `state` off `running` and sets
   `finished_at` and `closed_by: "event-stream"`. At start and after every
   gap it reconciles still-running entries against the host's state.
+- **`state --now` / `--label`.** `--now --json` adds `now {turnsInFlight,
+  gates}` (all chats, host-sourced, with last-event age; no seats, since
+  the host has none). `--label` finds sessions by their own channel
+  title, confirmed by a read.
+- **Landing harvest.** `registry-advance` pairs terminal events with the
+  entry's expected landing, closes a row on its landing, and raises
+  `terminal-without-landing` and `landing-without-close` exceptions to a
+  JSONL feed (`--exceptions-file`, `--landing-grace`, `--no-landing`).
+- **`spawn` label, `steer`.** `title` in a spawn spec is applied as the
+  native session title at spawn. `steer` is a keyed-ticket send addressed
+  by session URI or label with a verified receipt.
 
 ### Attend: follow mode — the host stream as input, poll as alarmed fallback (B1b)
 

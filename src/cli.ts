@@ -19,9 +19,11 @@ import { loadTokens, saveTokens, freshAccessToken } from "./token-store.js";
 import { assertConnected, isDisconnected, setConnected, setDisconnected } from "./connection.js";
 import { loadWriteGate, type WriteGate } from "./capability.js";
 import { buildSimpleAttachment, CanaryError, dispatchPrompt, isSendMode, listCustomAgents, planPrompt, SEND_MODES, sha256Hex, type ModelSelection, type PromptPlan, type SendMode, type SimpleAttachment } from "./prompt.js";
+import { sessionReducer } from "@microsoft/agent-host-protocol";
+import { subscribeTracker } from "./tracker.js";
 import { runEventStream } from "./session-events.js";
 import { RegistryAdvancer } from "./registry-advance.js";
-import { formatStateRow, readState } from "./state-read.js";
+import { formatStateRow, nowViewOf, readState, resolveLabel } from "./state-read.js";
 import { fetchPendingGates, fetchSessionTurns, formatTurns } from "./read.js";
 import { withSendGate, withSpawnGate, withWriteFlag } from "./gate-files.js";
 import { answerTicketPreimage, assertTunnelIdMatch, buildAnswerAction, dispatchAnswer, formatGates, mintAnswerTicket, parseAnswerPayload, planAnswer, recheckGate, tunnelHostScope } from "./gates.js";
@@ -797,7 +799,7 @@ async function cmdSend(rest: string[], out: Output): Promise<void> {
  *  client-side schema check — the host decides what it accepts. It is
  *  covered by the spec ticket like every other spec field, so a
  *  tampered config aborts on ticket mismatch. */
-export type SpawnSpec = { provider?: string; workingDirectories?: string[]; agent?: string; config?: Record<string, unknown>; build?: BuildBlock };
+export type SpawnSpec = { title?: string; provider?: string; workingDirectories?: string[]; agent?: string; config?: Record<string, unknown>; build?: BuildBlock };
 
 /** Builds the `createSession` params for a spawn spec: channel, provider,
  *  working directories (omitted when empty), and `config` verbatim when
@@ -806,6 +808,20 @@ export function buildCreateSessionParams(sessionUri: string, spec: SpawnSpec): {
   return { channel: sessionUri, ...(spec.provider ? { provider: spec.provider } : {}), ...(spec.workingDirectories?.length ? { workingDirectories: spec.workingDirectories } : {}), ...(spec.config !== undefined ? { config: spec.config } : {}) };
 }
 
+/** The spawn's label: spec.title, else build.label, else build.name. */
+export const labelOfSpec = (spec: SpawnSpec): string | undefined => spec.title ?? spec.build?.label ?? spec.build?.name;
+/** Apply the label as the session's native title in the spawn act, then
+ *  confirm the host shows it (bounded). Needs the session channel in the
+ *  write gate (the spawn gate has it). Returns whether the host reflected it. */
+async function applyLabel(client: AhpClient, sessionUri: string, label: string): Promise<{ label: string; labelled: boolean; hostTitle: string | null }> {
+  const t = await subscribeTracker<SessionState>(client, sessionUri, (s, a) => sessionReducer(s, a as never));
+  if (!t) return { label, labelled: false, hostTitle: null };
+  try {
+    client.dispatch(sessionUri, { type: "session/titleChanged", title: label } as never);
+    const ok = await t.waitFor((s) => s.title === label, 5000);
+    return { label, labelled: ok, hostTitle: t.state.title ?? null };
+  } finally { await t.close().catch(() => {}); }
+}
 const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** Parses and shape-checks a spawn spec file's text. Runs after the ticket
@@ -818,6 +834,7 @@ export function parseSpawnSpec(specText: string, specFile: string): SpawnSpec {
   if (!isPlainObject(raw)) throw bad("spec file must be a JSON object");
   if (raw.config !== undefined && !isPlainObject(raw.config)) throw bad(`spec "config" must be a JSON object`);
   if (raw.workingDirectories !== undefined && !(Array.isArray(raw.workingDirectories) && raw.workingDirectories.every((d) => typeof d === "string"))) throw bad(`spec "workingDirectories" must be an array of strings`);
+  if (raw.title !== undefined && !(typeof raw.title === "string" && raw.title.trim() !== "" && raw.title.length <= 200)) throw bad(`spec "title" must be a non-empty string of at most 200 characters`);
   for (const k of ["provider", "agent"] as const) if (raw[k] !== undefined && typeof raw[k] !== "string") throw bad(`spec "${k}" must be a string`);
   parseBuildBlock(raw.build, bad);
   return raw as SpawnSpec;
@@ -992,11 +1009,14 @@ async function cmdSpawn(rest: string[], out: Output): Promise<void> {
       await client.request("createSession", params as never);
       attempt?.accepted();
       const registered = registerSpawn(out, "spawn", sessionUri, reg);
+      const lbl = labelOfSpec(spec);
+      const labelled = lbl ? await applyLabel(client, sessionUri, lbl) : null;
+      if (labelled) out.line(`label ${JSON.stringify(labelled.label)} applied labelled=${labelled.labelled}`);
       const { result } = await client.subscribe(sessionUri);
       const state = (result as { snapshot: { state: { status?: number; provider?: string } } }).snapshot.state;
       if (state) attempt?.verified();
       out.line(`created session=${sessionUri} provider=${state.provider ?? "?"} status=${state.status ?? "?"}`);
-      return { ...head, created: { session: sessionUri, provider: state.provider ?? null, status: state.status ?? null }, build: registered.build, ledger: registered.ledger };
+      return { ...head, created: { session: sessionUri, provider: state.provider ?? null, status: state.status ?? null }, ...(labelled ? { label: labelled } : {}), build: registered.build, ledger: registered.ledger };
     }, registrationAfterPick(reg))));
   out.result(result);
 }
@@ -1068,6 +1088,12 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
         head.createdChat = chatUri;
       }
       await client.unsubscribe(sessionUri).catch(() => {});
+      const lbl = labelOfSpec(spec);
+      if (lbl) {
+        const labelled = await applyLabel(client, sessionUri, lbl);
+        out.line(`label ${JSON.stringify(labelled.label)} applied labelled=${labelled.labelled}`);
+        head.label = labelled;
+      }
       const planned = await planPrompt(client, { sessionUri, text, ...(loaded ? { attachments: [loaded.attachment] } : {}), model, agent: spec.agent });
       gate.channels.add(planned.plan.chatUri);
       attempt?.dispatchAgain();
@@ -1265,14 +1291,14 @@ async function cmdState(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
   const arg = argOf(rest);
   const one = arg("--session"); const nowOnly = rest.includes("--now");
-  if (!hasTarget(rest) || (one !== undefined && nowOnly)) throw usageError(`Usage: ${COMMANDS["state"].usage}`, "state requires --tunnel or --url; --session and --now are mutually exclusive");
+  if (!hasTarget(rest) || (one !== undefined && (nowOnly || arg("--label") !== undefined))) throw usageError(`Usage: ${COMMANDS["state"].usage}`, "state requires --tunnel or --url; --session cannot be combined with --now or --label");
   const host = await resolveHost(rest);
   await withHost(host, undefined, async (client, label) => {
-    const r = await readState(client, { ...(one ? { session: one } : {}), nowOnly, includeArchived: rest.includes("--include-archived"), verifyArchived: rest.includes("--verify-archived") });
+    const r = await readState(client, { ...(one ? { session: one } : {}), ...(arg("--label") !== undefined ? { label: arg("--label") } : {}), nowOnly, includeArchived: rest.includes("--include-archived"), verifyArchived: rest.includes("--verify-archived") });
     const c = r.counts;
     out.line(`Host: ${label.name} (${label.tunnelId}) listed=${c.listed} archived=${c.archived} live=${c.live} inMotion=${c.inMotion} waiting=${c.waiting} unreadable=${c.unreadable} archivedDisagree=${c.archivedDisagree}${r.listError ? ` listError=${JSON.stringify(r.listError)}` : ""}`);
     for (const row of r.rows) out.line(formatStateRow(row));
-    out.result({ host: label.name, tunnelId: label.tunnelId, readAt: new Date().toISOString(), source: "host", counts: c, listError: r.listError, sessions: r.rows });
+    out.result({ host: label.name, tunnelId: label.tunnelId, readAt: new Date().toISOString(), source: "host", counts: c, listError: r.listError, ...(nowOnly ? { now: nowViewOf(r.rows) } : {}), sessions: r.rows });
   });
 }
 /** Reference consumer: advance build-registry entries from the event stream
@@ -1281,12 +1307,13 @@ async function cmdRegistryAdvance(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
   const arg = argOf(rest);
   const num = (flag: string, dflt: number): number => (arg(flag) === undefined ? dflt : Number(arg(flag)));
-  const sweep = num("--sweep", 15), maxDown = num("--max-down", 300), duration = num("--duration", 0);
-  if (!hasTarget(rest) || !(sweep > 0) || !(maxDown >= 0) || !(duration >= 0)) throw usageError(`Usage: ${COMMANDS["registry-advance"].usage}`, "registry-advance requires --tunnel or --url; --sweep > 0, --max-down >= 0, --duration >= 0");
+  const sweep = num("--sweep", 15), maxDown = num("--max-down", 300), duration = num("--duration", 0), grace = num("--landing-grace", 120);
+  if (!hasTarget(rest) || !(grace > 0) || !(sweep > 0) || !(maxDown >= 0) || !(duration >= 0)) throw usageError(`Usage: ${COMMANDS["registry-advance"].usage}`, "registry-advance requires --tunnel or --url; --sweep > 0, --max-down >= 0, --duration >= 0");
   const dir = arg("--builds-dir") ?? buildsDir();
   const host = await resolveHost(rest);
-  const adv = new RegistryAdvancer(dir, { log: (s) => console.error(s) });
   const line = (o: Record<string, unknown>) => { process.stdout.write(JSON.stringify({ ts: new Date().toISOString(), ...o }) + "\n"); };
+  const exceptionsFile = arg("--exceptions-file") ?? join(dir, ".landing-exceptions.jsonl");
+  const adv = new RegistryAdvancer(dir, { log: (s) => console.error(s), ...(rest.includes("--no-landing") ? {} : { harvest: { graceMs: grace * 1000, exceptionsFile, onException: (x) => line({ kind: "landing-exception", exception: x }) } }) });
   const report = (rs: ReturnType<RegistryAdvancer["onEvent"]>, session: string | null, via: string) => {
     for (const r of rs) if (r.changed) line({ kind: "registry-advanced", via, session, name: r.name, state: r.state, liveState: r.liveState, closed: r.closed, reopened: r.reopened });
   };
@@ -1298,11 +1325,12 @@ async function cmdRegistryAdvance(rest: string[], out: Output): Promise<void> {
     } catch (e) { console.error(`registry-advance: reconcile (${why}) failed — ${(e as Error).message}`); }
   };
   await reconcile("start");
+  adv.harvest();
   if (rest.includes("--reconcile-only")) return;
   const ac = new AbortController(); const stop = () => ac.abort();
   process.on("SIGINT", stop); process.on("SIGTERM", stop);
   const timer = duration > 0 ? setTimeout(stop, duration * 1000) : undefined;
-  const late = setInterval(() => report(adv.sweepLateEntries(), null, "late-entry"), 2000);
+  const late = setInterval(() => { report(adv.sweepLateEntries(), null, "late-entry"); adv.harvest(); }, 2000);
   try {
     const end = await runEventStream({
       connect: () => openFollowConnection(host, "registry-advance"),
@@ -1315,6 +1343,41 @@ async function cmdRegistryAdvance(rest: string[], out: Output): Promise<void> {
     }, ac.signal);
     if (end.reason === "down") throw new CliError("host-error", `event stream down longer than ${maxDown}s — registry-advance stopped; entries stay as last advanced (restart reconciles)`);
   } finally { clearTimeout(timer); clearInterval(late); process.off("SIGINT", stop); process.off("SIGTERM", stop); }
+}
+/** steer: send a prompt to an existing session by URI or label through the
+ *  keyed-ticket `send` flow. The label is resolved to a URI over a READ
+ *  connection first; everything after that is `send` on the URI (same
+ *  tickets, allowlist, canary, single dispatch, verified receipt). */
+async function cmdSteer(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const uri = arg("--session"), label = arg("--label");
+  if (!hasTarget(rest) || (uri === undefined) === (label === undefined) || !arg("--text-file")) {
+    throw usageError(`Usage: ${COMMANDS["steer"].usage}`, "steer requires --tunnel or --url, --text-file, and exactly one of --session or --label");
+  }
+  let sessionUri = uri;
+  if (label !== undefined) {
+    const host = await resolveHost(rest);
+    sessionUri = await withHost(host, undefined, async (client) => {
+      // A paged listing can miss an entry while the host is busy: retry an
+      // empty answer before concluding there is no such session.
+      let hits: string[] = [];
+      for (let attempt = 0; attempt < 4 && hits.length === 0; attempt++) {
+        if (attempt) await new Promise((r) => setTimeout(r, 1500));
+        hits = (await resolveLabel(client, label)).uris;
+      }
+      if (hits.length === 0) throw new CliError("usage", `no live session is titled ${JSON.stringify(label)} — nothing sent`);
+      if (hits.length > 1) throw new CliError("usage", `label ${JSON.stringify(label)} matches ${hits.length} sessions (${hits.join(", ")}) — pass --session; nothing sent`);
+      return hits[0];
+    });
+    out.line(`label ${JSON.stringify(label)} → ${sessionUri}`);
+    if (attempt) attempt.session = sessionUri;
+  }
+  const next: string[] = [];
+  for (let i = 0; i < rest.length; i++) { if (rest[i] === "--label") { i++; continue; } if (rest[i] === "--session") { i++; continue; } next.push(rest[i]); }
+  next.push("--session", sessionUri as string);
+  if (!rest.includes("--mode")) next.push("--mode", "queue");
+  return cmdSend(next, out);
 }
 /** Bounded terminal snapshot (READ tier: subscribe → snapshot →
  *  unsubscribe). ANSI stripped (not with --raw), secrets scrubbed, then
@@ -1957,6 +2020,7 @@ async function runCommand(cmd: string, rest: string[], out: Output): Promise<voi
   if (cmd === "watch") return cmdWatch(rest, out);
   if (cmd === "events") return cmdEvents(rest, out);
   if (cmd === "state") return cmdState(rest, out);
+  if (cmd === "steer") return cmdSteer(rest, out);
   if (cmd === "registry-advance") return cmdRegistryAdvance(rest, out);
   if (cmd === "term") return cmdTerm(rest, out);
   if (cmd === "answer") return cmdAnswer(rest, out);

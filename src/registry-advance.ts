@@ -41,7 +41,7 @@
  *  has had no turn yet is left alone. Events seen for a session before its
  *  entry exists (the spawn writes the record just after creating the
  *  session) are remembered and applied when the entry appears. */
-import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { StreamLine } from "./session-events.js";
 import type { StateRow } from "./state-read.js";
@@ -57,6 +57,8 @@ export interface Motion {
   waiting: number;
   terminal: boolean;
   terminal_kind?: string;
+  /** When the terminal event happened (the event's own ts). */
+  terminal_at?: string;
   outcome?: string;
   updated_at: string;
 }
@@ -131,12 +133,12 @@ const liveStateOf = (m: SessionMemory): LiveState => (m.terminal && m.turns === 
 export interface AdvanceResult { name: string; path: string; changed: boolean; closed: boolean; reopened: boolean; state: unknown; liveState: LiveState }
 
 /** Pure-ish: apply the memory to one record (mutates `record`). */
-export function applyToRecord(record: Rec, m: SessionMemory, nowIso: string): { closed: boolean; reopened: boolean } {
+export function applyToRecord(record: Rec, m: SessionMemory, nowIso: string, landing?: Landing): { closed: boolean; reopened: boolean } {
   const live = liveStateOf(m);
   const motion: Motion = {
     source: "ahp-event-stream", live_state: live, last_event_kind: m.lastKind, last_event_at: m.lastAt, last_event_via: m.via,
     turns_in_flight: m.turns, waiting: m.waiting, terminal: live === "terminal",
-    ...(m.terminal ? { terminal_kind: m.terminal.kind } : {}),
+    ...(m.terminal ? { terminal_kind: m.terminal.kind, terminal_at: m.terminal.at } : {}),
     ...(m.terminal?.outcome ?? m.lastOutcome ? { outcome: m.terminal?.outcome ?? m.lastOutcome } : {}),
     updated_at: nowIso,
   };
@@ -147,11 +149,16 @@ export function applyToRecord(record: Rec, m: SessionMemory, nowIso: string): { 
   if (live === "terminal") {
     if (record.state === "running") {
       const bad = m.terminal?.outcome === "error" || m.terminal?.outcome === "cancelled" || (m.terminal?.kind !== "turn-completed" && m.lastOutcome === "error");
-      record.state = bad ? "failed" : "done";
+      // With landing checks on: a terminal session closes `done` only if its
+      // landing is there; without it the row leaves `running` as `failed`
+      // (landing_state absent) and the harvester raises the exception.
+      const unlanded = landing !== undefined && landing.type === "file" && !landing.present;
+      record.state = bad || unlanded ? "failed" : "done";
       record.finished_at = isoLocal(m.terminal!.at);
       record.closed_by = "event-stream";
+      if (landing) applyLanding(record, landing, nowIso);
       closed = true;
-    }
+    } else if (landing) applyLanding(record, landing, nowIso);
   } else if (m.turns > 0 && record.closed_by === "event-stream" && record.state !== "running") {
     record.state = "running"; record.finished_at = null; record.reopened_at = isoLocal(m.lastAt); delete record.closed_by;
     reopened = true;
@@ -159,11 +166,58 @@ export function applyToRecord(record: Rec, m: SessionMemory, nowIso: string): { 
   return { closed, reopened };
 }
 
+// ---- landing harvest -------------------------------------------------------
+
+/** What the dispatch row declares as its landing, and what is there now. */
+export interface Landing {
+  /** `file` is the only type checked; anything else is reported unverifiable, never guessed. */
+  type: string;
+  path: string | null;
+  present: boolean;
+  evidence: { path: string | null; exists: boolean; size: number | null; mtime: string | null; newerThanStart: boolean | null; note?: string };
+}
+
+/** Declared landing: `record.landing {type, path}` when the row carries one,
+ *  else the row's `artifact` path (a file). A landing counts only if it is
+ *  non-empty and not older than the row's start (a stale file from an earlier
+ *  run is not this build's landing). */
+export function readLanding(record: Rec): Landing {
+  const decl = record.landing && typeof record.landing === "object" ? (record.landing as Rec) : null;
+  const type = decl && typeof decl.type === "string" ? decl.type : "file";
+  const path = decl && typeof decl.path === "string" ? decl.path : typeof record.artifact === "string" ? record.artifact : null;
+  if (type !== "file" || !path) return { type, path, present: false, evidence: { path, exists: false, size: null, mtime: null, newerThanStart: null, note: type !== "file" ? `landing type "${type}" is not verified by this consumer` : "no landing path declared" } };
+  try {
+    const st = statSync(path);
+    const startMs = typeof record.started_at === "string" ? Date.parse(record.started_at) : NaN;
+    const newer = Number.isFinite(startMs) ? st.mtimeMs >= startMs - 1000 : null;
+    return { type, path, present: st.isFile() && st.size > 0 && newer !== false, evidence: { path, exists: true, size: st.size, mtime: new Date(st.mtimeMs).toISOString(), newerThanStart: newer } };
+  } catch { return { type, path, present: false, evidence: { path, exists: false, size: null, mtime: null, newerThanStart: null } }; }
+}
+
+function applyLanding(record: Rec, l: Landing, nowIso: string): void {
+  const prev = record.landing_state;
+  const next = l.type !== "file" || !l.path ? "unverifiable" : l.present ? "present" : "absent";
+  record.landing_state = next;
+  record.landing_evidence = { ...l.evidence, read_at: nowIso };
+  if (next === "present" && prev !== "present") record.landing_seen_at = nowIso;
+}
+
+export interface LandingException {
+  ts: string;
+  kind: "terminal-without-landing" | "landing-without-close" | "landing-appeared-late";
+  session: string;
+  dispatch_row: string;
+  expected_landing: { type: string; path: string | null };
+  terminal_event_ts: string | null;
+  evidence: Landing["evidence"];
+  detail: string;
+}
+
 export class RegistryAdvancer {
   private memory = new Map<string, SessionMemory>();
   private idx = new Map<string, { path: string; record: Rec }[]>();
   private scannedAt = 0;
-  constructor(private dir: string, private opts: { now?: () => number; rescanMs?: number; log?: (s: string) => void } = {}) {}
+  constructor(private dir: string, private opts: { now?: () => number; rescanMs?: number; log?: (s: string) => void; /** Check landings, close rows on them, raise exceptions. */ harvest?: { graceMs: number; exceptionsFile: string; onException?: (e: LandingException) => void } } = {}) {}
   private now() { return (this.opts.now ?? Date.now)(); }
 
   private rescan(force = false): void {
@@ -179,12 +233,77 @@ export class RegistryAdvancer {
       try { record = JSON.parse(readFileSync(e.path, "utf8")) as Rec; } catch { continue; }
       if (record.ahpd_session !== session) continue;
       const before = JSON.stringify(record);
-      const { closed, reopened } = applyToRecord(record, m, new Date(this.now()).toISOString());
+      const wasRunning = record.state === "running";
+      const landing = this.opts.harvest ? readLanding(record) : undefined;
+      const { closed, reopened } = applyToRecord(record, m, new Date(this.now()).toISOString(), landing);
+      // The row closed on a terminal state we were not here to see, and its
+      // landing had already been sitting there past the grace: the landing
+      // closed nothing for that long. Same exception as the harvest pass.
+      if (closed && wasRunning && landing?.present && landing.evidence.mtime && this.opts.harvest && this.now() - Date.parse(landing.evidence.mtime) >= this.opts.harvest.graceMs) {
+        this.raise(record, "landing-without-close", landing, `landing present since ${landing.evidence.mtime} while the row was still running (session terminal ${m.terminal?.kind} at ${m.terminal?.at}); closed now`);
+      }
       // `updated_at` always moves; skip the write only when nothing but it would change.
       const strip = (r: Rec) => { const c = JSON.parse(JSON.stringify(r)) as Rec; if (c.motion) delete (c.motion as Rec).updated_at; return JSON.stringify(c); };
       const changed = strip(JSON.parse(before) as Rec) !== strip(record);
       if (changed) { writeRecord(e.path, record); e.record = record; this.opts.log?.(`registry-advance: ${String(record.name)} ${closed ? `→ ${String(record.state)} (terminal ${m.terminal?.kind})` : reopened ? "→ running (reopened)" : `motion ${liveStateOf(m)} (${m.lastKind})`}`); }
       out.push({ name: String(record.name), path: e.path, changed, closed, reopened, state: record.state, liveState: liveStateOf(m) });
+    }
+    return out;
+  }
+
+  private raise(record: Rec, kind: LandingException["kind"], landing: Landing, detail: string): LandingException | null {
+    const h = this.opts.harvest; if (!h) return null;
+    const raised = Array.isArray(record.landing_exceptions) ? (record.landing_exceptions as string[]) : [];
+    if (raised.includes(kind)) return null;
+    record.landing_exceptions = [...raised, kind];
+    const motion = record.motion as Motion | undefined;
+    const ex: LandingException = {
+      ts: new Date(this.now()).toISOString(), kind, session: String(record.ahpd_session), dispatch_row: String(record.name),
+      expected_landing: { type: landing.type, path: landing.path }, terminal_event_ts: motion?.terminal_at ?? null, evidence: landing.evidence, detail,
+    };
+    appendFileSync(h.exceptionsFile, JSON.stringify(ex) + "\n", { mode: 0o600 });
+    h.onException?.(ex);
+    this.opts.log?.(`registry-advance: EXCEPTION ${kind} ${ex.dispatch_row} (${ex.session})`);
+    return ex;
+  }
+
+  /** Landing pass (call every few seconds). For every row with a session:
+   *  - landing present, row still open (`running`): close it `done` (the
+   *    landing closes its own row). If the landing is older than the grace
+   *    the row sat open unharvested: raise `landing-without-close`.
+   *  - session terminal (consumer-closed, landing absent) and the grace has
+   *    passed since the terminal event: raise `terminal-without-landing`.
+   *  - a landing that appears after a `terminal-without-landing` failure
+   *    upgrades the row to `done` and records `landing-appeared-late`. */
+  harvest(): LandingException[] {
+    const h = this.opts.harvest; if (!h) return [];
+    this.rescan(true);
+    const out: LandingException[] = [];
+    const nowMs = this.now(); const nowIso = new Date(nowMs).toISOString();
+    for (const [session, list] of this.idx) for (const e of list) {
+      let record: Rec;
+      try { record = JSON.parse(readFileSync(e.path, "utf8")) as Rec; } catch { continue; }
+      if (record.ahpd_session !== session) continue;
+      const landing = readLanding(record);
+      if (landing.type !== "file" || !landing.path) continue;
+      const motion = record.motion as Motion | undefined;
+      let dirty = false;
+      if (landing.present && record.state === "running") {
+        const mt = landing.evidence.mtime ? Date.parse(landing.evidence.mtime) : nowMs;
+        record.state = "done"; record.finished_at = isoLocal(landing.evidence.mtime ?? nowIso); record.closed_by = "landing-harvest";
+        applyLanding(record, landing, nowIso); dirty = true;
+        if (nowMs - mt >= h.graceMs) { const x = this.raise(record, "landing-without-close", landing, `landing present since ${landing.evidence.mtime} (${Math.round((nowMs - mt) / 1000)}s ago) while the row was still ${"running"}; harvested now`); if (x) out.push(x); }
+        this.opts.log?.(`registry-advance: ${String(record.name)} → done (landing appeared)`);
+      } else if (record.state === "failed" && record.closed_by === "event-stream" && record.landing_state === "absent") {
+        if (landing.present) {
+          record.state = "done"; applyLanding(record, landing, nowIso); dirty = true;
+          const x = this.raise(record, "landing-appeared-late", landing, "landing appeared after terminal-without-landing was raised/pending; row upgraded to done"); if (x) out.push(x);
+        } else if (motion?.terminal_at && nowMs - Date.parse(motion.terminal_at) >= h.graceMs) {
+          const x = this.raise(record, "terminal-without-landing", landing, `session ended (${motion.terminal_kind}, outcome ${motion.outcome ?? "unknown"}) at ${motion.terminal_at}; no landing at ${landing.path} after ${Math.round((nowMs - Date.parse(motion.terminal_at)) / 1000)}s`);
+          if (x) { out.push(x); dirty = true; }
+        }
+      }
+      if (dirty) { writeRecord(e.path, record); e.record = record; }
     }
     return out;
   }

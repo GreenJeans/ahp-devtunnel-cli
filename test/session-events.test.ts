@@ -125,10 +125,11 @@ const runningTurn = (id: string) => ({ id, startedAt: "2026-12-17T16:00:01.000Z"
 type World = Record<string, any>;
 let world: World = {};
 const listed = new Set<string>();
+const listTitleOverride = new Map<string, string>(); // uri → title shown in listSessions only (a lagging summary)
 const catalogOverride = new Map<string, number>(); // uri → status bits shown in listSessions only
 const dispatched: { channel: string; action: Record<string, any> }[] = [];
 function resetWorld(): void {
-  world = {}; listed.clear(); catalogOverride.clear(); dispatched.length = 0;
+  world = {}; listed.clear(); catalogOverride.clear(); listTitleOverride.clear(); dispatched.length = 0;
   const addSession = (uri: string, chat: string, status: number, chats: { resource: string; title: string; origin?: unknown }[], chatStates: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
     world[uri] = { resource: uri, provider: "p", title: `T ${uri.slice(-1)}`, status, lifecycle: "ready", activeClients: [], chats, defaultChat: chat, customizations: [], ...extra };
     for (const [c, st] of Object.entries(chatStates)) world[c] = { resource: c, title: c, status: IDLE, turns: [], ...(st as object) };
@@ -154,7 +155,7 @@ before(async () => {
       switch (f.method) {
         case "initialize": return reply(f.id, { protocolVersion: "1.0.0", serverSeq: 1, snapshots: [] });
         case "ping": if (answerPing) reply(f.id, {}); return;
-        case "listSessions": return reply(f.id, { items: [...listed].map((u) => ({ resource: u, provider: "p", title: world[u].title, status: catalogOverride.get(u) ?? world[u].status, createdAt: "2026-12-17T15:00:00.000Z", modifiedAt: "2026-12-17T16:00:00.000Z" })) });
+        case "listSessions": return reply(f.id, { items: [...listed].map((u) => ({ resource: u, provider: "p", title: listTitleOverride.get(u) ?? world[u].title, status: catalogOverride.get(u) ?? world[u].status, createdAt: "2026-12-17T15:00:00.000Z", modifiedAt: "2026-12-17T16:00:00.000Z" })) });
         case "subscribe": { const s = world[ch]; return reply(f.id, s ? { snapshot: { state: structuredClone(s), serverSeq: 1 } } : {}); }
         case "dispatchAction": {
           dispatched.push({ channel: ch, action: f.params!.action! });
@@ -443,4 +444,62 @@ test("stream: a session missing from one listing page is NOT reported closed whi
     rootPush("root/sessionRemoved", { session: S_MAIN });
     await until(() => ofKind(s.lines, "closed", S_MAIN).length === 1);
   } finally { await s.stop(); }
+});
+
+test("now view: turns in flight and gates on ALL chats, each with last-event age; no file-sourced field", async () => {
+  const { nowViewOf } = await import("../src/state-read.js");
+  resetWorld(); parkSubagentGate();
+  const { client, close } = await connectClient();
+  try {
+    const r = await readState(client, { nowOnly: true, now: new Date("2026-12-17T16:10:00.000Z") });
+    const v = nowViewOf(r.rows);
+    assert.deepEqual(v.turnsInFlight.map((t) => t.session), [S_MAIN]);
+    assert.deepEqual(v.gates.map((g) => [g.session, g.chat, g.gate, g.kind]), [[S_MAIN, C_SUB, "tc-sub", "tool-confirmation"]]);
+    assert.equal(typeof v.gates[0].lastEventAgeSec, "number");
+    assert.equal("seats" in v, false);
+  } finally { await close(); }
+});
+
+// ---- label: state --label, steer resolution ----
+import { main } from "../src/cli.js";
+import { mkdtempSync, writeFileSync as wf, rmSync as rm } from "node:fs";
+import { tmpdir as td } from "node:os"; import { join as j } from "node:path";
+
+test("state --label: finds a session by its host title (exact), host-sourced", async () => {
+  resetWorld(); world[S_PLAIN].title = "my-label";
+  const { client, close } = await connectClient();
+  try {
+    const r = await readState(client, { label: "my-label" });
+    assert.deepEqual(r.rows.map((x) => [x.session, x.title]), [[S_PLAIN, "my-label"]]);
+    assert.equal(r.counts.listed, 3);
+    assert.deepEqual((await readState(client, { label: "my-lab" })).rows, []);
+  } finally { await close(); }
+});
+
+test("state --label: a lagging listing title does not hide a session whose own channel carries the label (live defect)", async () => {
+  resetWorld(); world[S_PLAIN].title = "my-label"; listTitleOverride.set(S_PLAIN, "Acceptance probe");
+  const { client, close } = await connectClient();
+  try {
+    const r = await readState(client, { label: "my-label" });
+    assert.deepEqual(r.rows.map((x) => x.session), [S_PLAIN]);
+    // and a listing that still carries a title the channel no longer has is not a match
+    world[S_PLAIN].title = "renamed"; listTitleOverride.set(S_PLAIN, "my-label");
+    assert.deepEqual((await readState(client, { label: "my-label" })).rows, []);
+  } finally { await close(); }
+});
+
+test("steer: bad addressing and an unknown or ambiguous label abort before anything is sent", async () => {
+  resetWorld(); world[S_PLAIN].title = "dup"; world[S_MAIN].title = "dup";
+  const dir = mkdtempSync(j(td(), "ahp-steer-")); const prev = process.env.AHP_DEVTUNNEL_HOME; process.env.AHP_DEVTUNNEL_HOME = dir;
+  const tf = j(dir, "tok"); wf(tf, TOKEN + "\n"); const txt = j(dir, "t.md"); wf(txt, "hi\n");
+  const errs: string[] = []; const orig = console.error; console.error = (...a: unknown[]) => { errs.push(a.join(" ")); };
+  const base = ["--url", URL_(), "--token-file", tf, "--text-file", txt, "--dry-run"];
+  try {
+    const run = async (extra: string[]) => { errs.length = 0; process.exitCode = undefined; await main(["steer", ...base, ...extra]); const c = process.exitCode; process.exitCode = undefined; return [c, errs.join("\n")] as const; };
+    let [c, e] = await run([]); assert.equal(c, 1); assert.match(e, /Usage: ahp-devtunnel-cli steer/);
+    [c, e] = await run(["--label", "nope"]); assert.equal(c, 1); assert.match(e, /no live session is titled "nope"/);
+    [c, e] = await run(["--label", "dup"]); assert.equal(c, 1); assert.match(e, /matches 2 sessions/);
+    assert.equal(dispatched.length, 0);
+    [c, e] = await run(["--label", "dup", "--session", S_PLAIN]); assert.equal(c, 1); assert.match(e, /Usage: ahp-devtunnel-cli steer/);
+  } finally { console.error = orig; if (prev === undefined) delete process.env.AHP_DEVTUNNEL_HOME; else process.env.AHP_DEVTUNNEL_HOME = prev; rm(dir, { recursive: true, force: true }); }
 });

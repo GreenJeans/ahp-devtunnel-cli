@@ -138,3 +138,97 @@ test("writes are atomic and the registry directory holds only entries afterwards
     assert.equal((rec.motion as { source: string }).source, "ahp-event-stream");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// ---- landing harvest ----
+import { appendFileSync, existsSync, utimesSync, mkdirSync } from "node:fs";
+const lines = (f: string) => (existsSync(f) ? readFileSync(f, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, any>) : []);
+function harvestRig(artifactName = "DONE.md", over: Record<string, unknown> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "ahp-cli-harvest-"));
+  const work = join(dir, "work"); mkdirSync(work);
+  const artifact = join(work, artifactName);
+  const reg = join(dir, "builds"); mkdirSync(reg);
+  writeFileSync(join(reg, "b1.json"), JSON.stringify(entry("b1", S, { artifact, started_at: "2026-12-17T16:00:00-08:00", ...over })));
+  const exceptionsFile = join(dir, "exceptions.jsonl");
+  let t = Date.parse("2026-12-18T00:00:00Z");
+  const adv = new RegistryAdvancer(reg, { now: () => t, rescanMs: 0, harvest: { graceMs: 120_000, exceptionsFile } });
+  return { dir, reg, artifact, exceptionsFile, adv, tick: (ms: number) => { t += ms; }, clock: () => t };
+}
+const terminal = (adv: RegistryAdvancer) => adv.onEvent(ev("turn-completed", "2026-12-18T00:00:00.000Z", { defaultChat: true, outcome: "complete", turnsInFlight: 0, terminal: true }));
+
+test("harvest: terminal + landing present → row closes done with landing evidence; no exception", () => {
+  const r = harvestRig();
+  try {
+    writeFileSync(r.artifact, "COMPLETE\n"); utimesSync(r.artifact, new Date("2026-12-18T00:00:00Z"), new Date("2026-12-18T00:00:00Z"));
+    terminal(r.adv);
+    const b = read(r.reg, "b1");
+    assert.deepEqual([b.state, b.landing_state, b.landing_evidence.exists, b.landing_evidence.size], ["done", "present", true, 9]);
+    r.tick(600_000); assert.deepEqual(r.adv.harvest(), []); assert.deepEqual(lines(r.exceptionsFile), []);
+  } finally { rmSync(r.dir, { recursive: true, force: true }); }
+});
+
+test("harvest (a): terminal without landing → leaves running as failed, then raises terminal-without-landing after the grace, once, with the full evidence", () => {
+  const r = harvestRig();
+  try {
+    terminal(r.adv);
+    let b = read(r.reg, "b1");
+    assert.deepEqual([b.state, b.landing_state], ["failed", "absent"]);
+    r.tick(60_000); assert.deepEqual(r.adv.harvest(), [], "inside the grace");
+    r.tick(61_000);
+    const ex = r.adv.harvest();
+    assert.equal(ex.length, 1);
+    assert.deepEqual(r.adv.harvest(), [], "raised once");
+    const x = lines(r.exceptionsFile)[0];
+    assert.deepEqual([x.kind, x.session, x.dispatch_row, x.expected_landing.path, x.terminal_event_ts, x.evidence.exists], ["terminal-without-landing", S, "b1", r.artifact, "2026-12-18T00:00:00.000Z", false]);
+    assert.ok(x.ts && x.detail);
+    // The landing arrives late: row upgrades, late-landing noted.
+    writeFileSync(r.artifact, "COMPLETE\n");
+    r.tick(5_000); const late = r.adv.harvest();
+    b = read(r.reg, "b1");
+    assert.deepEqual([b.state, late[0]?.kind], ["done", "landing-appeared-late"]);
+  } finally { rmSync(r.dir, { recursive: true, force: true }); }
+});
+
+test("harvest (b): landing present while the row sat open past the grace → closed and landing-without-close raised; a fresh landing closes with no exception", () => {
+  const r = harvestRig("DONE.md", { started_at: "2026-12-17T10:00:00-08:00" });
+  try {
+    // No events at all (the consumer was not running): the landing is 10 minutes old.
+    writeFileSync(r.artifact, "COMPLETE\n"); const old = new Date(r.clock() - 600_000); utimesSync(r.artifact, old, old);
+    const ex = r.adv.harvest();
+    assert.deepEqual(ex.map((e) => e.kind), ["landing-without-close"]);
+    const b = read(r.reg, "b1");
+    assert.deepEqual([b.state, b.closed_by], ["done", "landing-harvest"]);
+    assert.equal(lines(r.exceptionsFile).length, 1);
+  } finally { rmSync(r.dir, { recursive: true, force: true }); }
+  const r2 = harvestRig("DONE.md", { started_at: "2026-12-17T10:00:00-08:00" });
+  try {
+    writeFileSync(r2.artifact, "COMPLETE\n"); utimesSync(r2.artifact, new Date(r2.clock() - 5_000), new Date(r2.clock() - 5_000));
+    assert.deepEqual(r2.adv.harvest(), []); assert.equal(read(r2.reg, "b1").state, "done");
+  } finally { rmSync(r2.dir, { recursive: true, force: true }); }
+});
+
+test("harvest: a landing older than the row's start is not this build's landing; non-file landing types are reported unverifiable, never guessed", () => {
+  const r = harvestRig();
+  try {
+    writeFileSync(r.artifact, "stale\n"); const ancient = new Date("2026-12-01T00:00:00Z"); utimesSync(r.artifact, ancient, ancient);
+    terminal(r.adv);
+    assert.equal(read(r.reg, "b1").landing_state, "absent");
+  } finally { rmSync(r.dir, { recursive: true, force: true }); }
+  const r2 = harvestRig("x", { landing: { type: "pr", path: "https://example/pull/1" } });
+  try {
+    terminal(r2.adv);
+    const b = read(r2.reg, "b1");
+    assert.equal(b.landing_state, "unverifiable"); assert.equal(b.state, "done");
+    r2.tick(900_000); assert.deepEqual(r2.adv.harvest(), []);
+  } finally { rmSync(r2.dir, { recursive: true, force: true }); }
+});
+
+test("harvest (b) via a terminal reconcile: a row found running with an old landing and a finished session raises landing-without-close", () => {
+  const r = harvestRig("DONE.md", { started_at: "2026-12-17T10:00:00-08:00" });
+  try {
+    writeFileSync(r.artifact, "COMPLETE\n"); const old = new Date(r.clock() - 600_000); utimesSync(r.artifact, old, old);
+    terminal(r.adv);
+    assert.equal(read(r.reg, "b1").state, "done");
+    assert.deepEqual(lines(r.exceptionsFile).map((x) => x.kind), ["landing-without-close"]);
+    assert.equal(lines(r.exceptionsFile)[0].dispatch_row, "b1");
+  } finally { rmSync(r.dir, { recursive: true, force: true }); }
+});
