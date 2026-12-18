@@ -45,7 +45,7 @@ export { READ_ONLY_FILE };
 
 /** Commands that can change host state. Each requires an explicit target,
  *  is refused (live) under the `.read-only` latch, and is logged. */
-export const MUTATING_COMMANDS: ReadonlySet<string> = new Set(["prompt", "send", "archive", "answer", "spawn", "spawn-send"]);
+export const MUTATING_COMMANDS: ReadonlySet<string> = new Set(["prompt", "send", "archive", "answer", "spawn", "spawn-send", "steer"]);
 
 /** A refusal made by the safety envelope. A CliError (so it renders like
  *  every other controlled failure); the class marks it for the action log. */

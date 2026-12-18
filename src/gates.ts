@@ -19,7 +19,8 @@ import { createHash } from "node:crypto";
 import { chatReducer, sessionReducer } from "@microsoft/agent-host-protocol";
 import type { ChatState, SessionState } from "@microsoft/agent-host-protocol";
 import type { AhpClient } from "@microsoft/agent-host-protocol/client";
-import { CanaryError, resolveChatUri, subscribeTracker } from "./prompt.js";
+import { CanaryError, subscribeTracker } from "./prompt.js";
+import { chatUrisOf } from "./session-chats.js";
 import { mintTicket } from "./tickets.js";
 import { CliError } from "./json-output.js";
 
@@ -49,6 +50,9 @@ export interface InputGate {
   questions: InputQuestionInfo[];
   /** sha256 of the part as read; any change between reads changes it. */
   fingerprint: string;
+  /** The chat channel this gate lives on (set by per-chat collection; the
+   *  answer is dispatched to exactly this chat). */
+  chat?: string;
 }
 
 export interface ToolGate {
@@ -65,6 +69,8 @@ export interface ToolGate {
   edits?: unknown;
   options?: { id: string; label: string; kind: string; group?: number }[];
   fingerprint: string;
+  /** The chat channel this gate lives on (see InputGate.chat). */
+  chat?: string;
 }
 
 export type PendingGate = InputGate | ToolGate;
@@ -108,7 +114,7 @@ function questionInfo(q: unknown): InputQuestionInfo | undefined {
 /** Parse one response part into a gate, or undefined when it is not an
  *  open gate (answered input request, tool call in any other status,
  *  markdown/reasoning/etc.). */
-export function gateFromPart(part: unknown, turnId: string): PendingGate | undefined {
+export function gateFromPart(part: unknown, turnId: string, chat?: string): PendingGate | undefined {
   if (!isObj(part)) return undefined;
   if (part.kind === "inputRequest") {
     if (part.response !== undefined) return undefined;
@@ -120,6 +126,7 @@ export function gateFromPart(part: unknown, turnId: string): PendingGate | undef
       ...(typeof req.message === "string" ? { message: req.message } : {}),
       ...(typeof req.url === "string" ? { url: req.url } : {}),
       questions, fingerprint: partFingerprint(part),
+      ...(chat ? { chat } : {}),
     };
   }
   if (part.kind === "toolCall") {
@@ -141,6 +148,7 @@ export function gateFromPart(part: unknown, turnId: string): PendingGate | undef
       ...(tc.edits !== undefined ? { edits: tc.edits } : {}),
       ...(options ? { options } : {}),
       fingerprint: partFingerprint(part),
+      ...(chat ? { chat } : {}),
     };
   }
   return undefined;
@@ -149,15 +157,15 @@ export function gateFromPart(part: unknown, turnId: string): PendingGate | undef
 /** Every open gate on the chat's active turn, in stream order. Completed
  *  turns never carry open gates (an unanswered input request left in a
  *  finished turn cannot be answered), so only `activeTurn` is read. */
-export function collectPendingGates(chat: Pick<ChatState, "activeTurn"> | undefined): PendingGate[] {
+export function collectPendingGates(chat: Pick<ChatState, "activeTurn"> | undefined, chatUri?: string): PendingGate[] {
   const turn = chat?.activeTurn as { id?: unknown; responseParts?: unknown } | undefined;
   if (!turn || typeof turn.id !== "string" || !Array.isArray(turn.responseParts)) return [];
   const turnId = turn.id;
-  return turn.responseParts.map((p) => gateFromPart(p, turnId)).filter((g): g is PendingGate => !!g);
+  return turn.responseParts.map((p) => gateFromPart(p, turnId, chatUri)).filter((g): g is PendingGate => !!g);
 }
 
-export function findGate(chat: Pick<ChatState, "activeTurn"> | undefined, id: string, kind: GateKind): PendingGate | undefined {
-  return collectPendingGates(chat).find((g) => g.id === id && g.kind === kind);
+export function findGate(chat: Pick<ChatState, "activeTurn"> | undefined, id: string, kind: GateKind, chatUri?: string): PendingGate | undefined {
+  return collectPendingGates(chat, chatUri).find((g) => g.id === id && g.kind === kind);
 }
 
 /** Text for a StringOrMarkdown value (`string | {markdown}`). */
@@ -385,23 +393,37 @@ async function closeAll(...ts: (Tracker<unknown> | undefined)[]): Promise<void> 
 /** Live canary (reads only): resolve the session's chat, find the gate by
  *  id on the active turn, require it still open, and check the payload
  *  fits it. Throws CanaryError when the gate is gone or does not fit. */
-export async function planAnswer(client: AhpClient, args: { sessionUri: string; gateId: string; payload: AnswerPayload }): Promise<PlannedAnswer> {
+export async function planAnswer(client: AhpClient, args: { sessionUri: string; gateId: string; payload: AnswerPayload; /** Optional disambiguator when two chats carry the same gate id. */ chat?: string }): Promise<PlannedAnswer> {
   const sessionTracker = await subscribeTracker<SessionState>(client, args.sessionUri, (s, a) => sessionReducer(s, a as never));
   if (!sessionTracker) throw new CanaryError(`no session snapshot for ${args.sessionUri}`);
-  const chatUri = resolveChatUri(sessionTracker.state);
-  if (!chatUri) { await closeAll(sessionTracker); throw new CanaryError(`session ${args.sessionUri} has no chat`); }
-  const chatTracker = await subscribeTracker<ChatState>(client, chatUri, (s, a) => chatReducer(s, a as never));
-  if (!chatTracker) { await closeAll(sessionTracker); throw new CanaryError(`no chat snapshot for ${chatUri}`); }
+  // the gate may live on ANY chat of the session; find it there and
+  // dispatch to ITS chat, never assume the default chat.
+  const uris = chatUrisOf(sessionTracker.state);
+  if (!uris.length) { await closeAll(sessionTracker); throw new CanaryError(`session ${args.sessionUri} has no chat`); }
+  const trackers = new Map<string, Tracker<ChatState>>();
+  const closeChats = async (except?: string) => { for (const [u, t] of trackers) if (u !== except) await t.close().catch(() => {}); };
+  const unreadable: string[] = [];
+  for (const uri of uris) {
+    if (args.chat !== undefined && uri !== args.chat) continue;
+    try {
+      const t = await subscribeTracker<ChatState>(client, uri, (s, a) => chatReducer(s, a as never));
+      if (t) trackers.set(uri, t); else unreadable.push(uri);
+    } catch { unreadable.push(uri); }
+  }
   try {
-    const gate = findGate(chatTracker.state, args.gateId, args.payload.kind);
-    if (!gate) {
-      const open = collectPendingGates(chatTracker.state);
-      throw new CanaryError(`no open ${args.payload.kind} gate ${args.gateId} on the active turn of ${chatUri} (${open.length} open gate(s)${open.length ? `: ${open.map((g) => `${g.kind}:${g.id}`).join(", ")}` : ""})`);
+    const hits = [...trackers].map(([uri, t]) => ({ uri, t, gate: findGate(t.state, args.gateId, args.payload.kind, uri) })).filter((h) => h.gate);
+    if (hits.length > 1) throw new CanaryError(`gate ${args.gateId} is open on ${hits.length} chats (${hits.map((h) => h.uri).join(", ")}) — pass --chat <chat URI> to choose`);
+    if (hits.length === 0) {
+      const open = [...trackers].flatMap(([uri, t]) => collectPendingGates(t.state, uri));
+      throw new CanaryError(`no open ${args.payload.kind} gate ${args.gateId} on the active turn of any of ${trackers.size} chat(s) of ${args.sessionUri}${args.chat ? ` (restricted to ${args.chat})` : ""} (${open.length} open gate(s)${open.length ? `: ${open.map((g) => `${g.kind}:${g.id}@${g.chat}`).join(", ")}` : ""}${unreadable.length ? `; unreadable chats: ${unreadable.join(", ")}` : ""})`);
     }
+    const { uri: chatUri, t: chatTracker, gate } = hits[0] as { uri: string; t: Tracker<ChatState>; gate: PendingGate };
     checkPayloadAgainstGate(args.payload, gate);
+    await closeChats(chatUri);
     return { plan: { sessionUri: args.sessionUri, chatUri, gate, action: buildAnswerAction(args.payload, gate.id, gate.turnId) }, chatTracker, sessionTracker };
   } catch (e) {
-    await closeAll(chatTracker, sessionTracker);
+    await closeChats();
+    await closeAll(sessionTracker);
     throw e;
   }
 }
@@ -410,7 +432,7 @@ export async function planAnswer(client: AhpClient, args: { sessionUri: string; 
  *  byte-for-byte (fingerprint) what the canary saw. Throws CanaryError. */
 export function recheckGate(planned: PlannedAnswer): void {
   const { gate } = planned.plan;
-  const now = findGate(planned.chatTracker.state, gate.id, gate.kind);
+  const now = findGate(planned.chatTracker.state, gate.id, gate.kind, planned.plan.chatUri);
   if (!now) throw new CanaryError(`gate ${gate.id} is no longer open — nothing sent`);
   if (now.fingerprint !== gate.fingerprint || now.turnId !== gate.turnId) throw new CanaryError(`gate ${gate.id} changed since the canary read — nothing sent`);
 }
@@ -425,7 +447,7 @@ export interface AnswerDispatchResult {
 
 /** How the gate stands now: null while still open. */
 function resolutionOf(chat: ChatState, gate: PendingGate): string | null {
-  if (findGate(chat, gate.id, gate.kind)) return null;
+  if (findGate(chat, gate.id, gate.kind, gate.chat)) return null;
   const turn = chat.activeTurn as { id?: string; responseParts?: unknown[] } | undefined;
   if (!turn || turn.id !== gate.turnId) return "turn-ended";
   for (const p of turn.responseParts ?? []) {

@@ -19,6 +19,11 @@ import { loadTokens, saveTokens, freshAccessToken } from "./token-store.js";
 import { assertConnected, isDisconnected, setConnected, setDisconnected } from "./connection.js";
 import { loadWriteGate, type WriteGate } from "./capability.js";
 import { buildSimpleAttachment, CanaryError, dispatchPrompt, isSendMode, listCustomAgents, planPrompt, SEND_MODES, sha256Hex, type ModelSelection, type PromptPlan, type SendMode, type SimpleAttachment } from "./prompt.js";
+import { sessionReducer } from "@microsoft/agent-host-protocol";
+import { subscribeTracker } from "./tracker.js";
+import { runEventStream } from "./session-events.js";
+import { RegistryAdvancer } from "./registry-advance.js";
+import { formatStateRow, nowViewOf, readState, resolveLabel } from "./state-read.js";
 import { fetchPendingGates, fetchSessionTurns, formatTurns } from "./read.js";
 import { withSendGate, withSpawnGate, withWriteFlag } from "./gate-files.js";
 import { answerTicketPreimage, assertTunnelIdMatch, buildAnswerAction, dispatchAnswer, formatGates, mintAnswerTicket, parseAnswerPayload, planAnswer, recheckGate, tunnelHostScope } from "./gates.js";
@@ -281,7 +286,7 @@ async function withHost<T>(host: HostSel, gate: WriteGate | undefined, fn: (clie
 /** attend --follow (B1b): open ONE long-lived, initialized connection with
  *  the root channel subscribed (clientId role `attend-follow`), for
  *  src/attend-follow.ts. READ tier: no write gate. The caller closes it. */
-async function openFollowConnection(host: HostSel): Promise<FollowConnection> {
+async function openFollowConnection(host: HostSel, role = "attend-follow"): Promise<FollowConnection> {
   let transport: AhpTransport;
   if (host.kind === "direct") transport = await openDirectTransport(host.target, { token: host.token });
   else {
@@ -294,7 +299,7 @@ async function openFollowConnection(host: HostSel): Promise<FollowConnection> {
   const close = async () => { await client.shutdown().catch(() => {}); };
   try {
     client.connect();
-    await initClient(client, "attend-follow");
+    await initClient(client, role);
     return { client, close };
   } catch (e) { await close(); throw e; }
 }
@@ -794,7 +799,7 @@ async function cmdSend(rest: string[], out: Output): Promise<void> {
  *  client-side schema check — the host decides what it accepts. It is
  *  covered by the spec ticket like every other spec field, so a
  *  tampered config aborts on ticket mismatch. */
-export type SpawnSpec = { provider?: string; workingDirectories?: string[]; agent?: string; config?: Record<string, unknown>; build?: BuildBlock };
+export type SpawnSpec = { title?: string; provider?: string; workingDirectories?: string[]; agent?: string; config?: Record<string, unknown>; build?: BuildBlock };
 
 /** Builds the `createSession` params for a spawn spec: channel, provider,
  *  working directories (omitted when empty), and `config` verbatim when
@@ -803,6 +808,20 @@ export function buildCreateSessionParams(sessionUri: string, spec: SpawnSpec): {
   return { channel: sessionUri, ...(spec.provider ? { provider: spec.provider } : {}), ...(spec.workingDirectories?.length ? { workingDirectories: spec.workingDirectories } : {}), ...(spec.config !== undefined ? { config: spec.config } : {}) };
 }
 
+/** The spawn's label: spec.title, else build.label, else build.name. */
+export const labelOfSpec = (spec: SpawnSpec): string | undefined => spec.title ?? spec.build?.label ?? spec.build?.name;
+/** Apply the label as the session's native title in the spawn act, then
+ *  confirm the host shows it (bounded). Needs the session channel in the
+ *  write gate (the spawn gate has it). Returns whether the host reflected it. */
+async function applyLabel(client: AhpClient, sessionUri: string, label: string): Promise<{ label: string; labelled: boolean; hostTitle: string | null }> {
+  const t = await subscribeTracker<SessionState>(client, sessionUri, (s, a) => sessionReducer(s, a as never));
+  if (!t) return { label, labelled: false, hostTitle: null };
+  try {
+    client.dispatch(sessionUri, { type: "session/titleChanged", title: label } as never);
+    const ok = await t.waitFor((s) => s.title === label, 5000);
+    return { label, labelled: ok, hostTitle: t.state.title ?? null };
+  } finally { await t.close().catch(() => {}); }
+}
 const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** Parses and shape-checks a spawn spec file's text. Runs after the ticket
@@ -815,6 +834,7 @@ export function parseSpawnSpec(specText: string, specFile: string): SpawnSpec {
   if (!isPlainObject(raw)) throw bad("spec file must be a JSON object");
   if (raw.config !== undefined && !isPlainObject(raw.config)) throw bad(`spec "config" must be a JSON object`);
   if (raw.workingDirectories !== undefined && !(Array.isArray(raw.workingDirectories) && raw.workingDirectories.every((d) => typeof d === "string"))) throw bad(`spec "workingDirectories" must be an array of strings`);
+  if (raw.title !== undefined && !(typeof raw.title === "string" && raw.title.trim() !== "" && raw.title.length <= 200)) throw bad(`spec "title" must be a non-empty string of at most 200 characters`);
   for (const k of ["provider", "agent"] as const) if (raw[k] !== undefined && typeof raw[k] !== "string") throw bad(`spec "${k}" must be a string`);
   parseBuildBlock(raw.build, bad);
   return raw as SpawnSpec;
@@ -989,11 +1009,14 @@ async function cmdSpawn(rest: string[], out: Output): Promise<void> {
       await client.request("createSession", params as never);
       attempt?.accepted();
       const registered = registerSpawn(out, "spawn", sessionUri, reg);
+      const lbl = labelOfSpec(spec);
+      const labelled = lbl ? await applyLabel(client, sessionUri, lbl) : null;
+      if (labelled) out.line(`label ${JSON.stringify(labelled.label)} applied labelled=${labelled.labelled}`);
       const { result } = await client.subscribe(sessionUri);
       const state = (result as { snapshot: { state: { status?: number; provider?: string } } }).snapshot.state;
       if (state) attempt?.verified();
       out.line(`created session=${sessionUri} provider=${state.provider ?? "?"} status=${state.status ?? "?"}`);
-      return { ...head, created: { session: sessionUri, provider: state.provider ?? null, status: state.status ?? null }, build: registered.build, ledger: registered.ledger };
+      return { ...head, created: { session: sessionUri, provider: state.provider ?? null, status: state.status ?? null }, ...(labelled ? { label: labelled } : {}), build: registered.build, ledger: registered.ledger };
     }, registrationAfterPick(reg))));
   out.result(result);
 }
@@ -1065,6 +1088,12 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
         head.createdChat = chatUri;
       }
       await client.unsubscribe(sessionUri).catch(() => {});
+      const lbl = labelOfSpec(spec);
+      if (lbl) {
+        const labelled = await applyLabel(client, sessionUri, lbl);
+        out.line(`label ${JSON.stringify(labelled.label)} applied labelled=${labelled.labelled}`);
+        head.label = labelled;
+      }
       const planned = await planPrompt(client, { sessionUri, text, ...(loaded ? { attachments: [loaded.attachment] } : {}), model, agent: spec.agent });
       gate.channels.add(planned.plan.chatUri);
       attempt?.dispatchAgain();
@@ -1225,6 +1254,131 @@ async function cmdWatch(rest: string[], out: Output): Promise<void> {
     process.stdout.off("error", swallowEpipe);
   });
 }
+/** Session event stream (READ tier, session events): JSON lines on stdout, one
+ *  per event; see src/session-events.ts and `events --help`. */
+async function cmdEvents(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const num = (flag: string, dflt: number): number => (arg(flag) === undefined ? dflt : Number(arg(flag)));
+  const heartbeat = num("--heartbeat", 30), sweep = num("--sweep", 15), maxDown = num("--max-down", 300), maxEvents = num("--max-events", 0), duration = num("--duration", 0);
+  const bad = !hasTarget(rest) || !(heartbeat >= 0) || !(sweep > 0) || !(maxDown >= 0) || !(Number.isInteger(maxEvents) && maxEvents >= 0) || !(duration >= 0);
+  if (bad) throw usageError(`Usage: ${COMMANDS["events"].usage}`, "events requires --tunnel or --url; --heartbeat >= 0, --sweep > 0, --max-down >= 0, --max-events a non-negative integer, --duration >= 0");
+  const sessionFilter = arg("--session");
+  const host = await resolveHost(rest);
+  const ac = new AbortController();
+  const stop = () => ac.abort();
+  process.on("SIGINT", stop); process.on("SIGTERM", stop);
+  const onEpipe = (e: NodeJS.ErrnoException) => { if (e?.code === "EPIPE") stop(); };
+  process.stdout.on("error", onEpipe);
+  const timer = duration > 0 ? setTimeout(stop, duration * 1000) : undefined;
+  try {
+    const end = await runEventStream({
+      connect: () => openFollowConnection(host, "events"),
+      emit: (line) => { process.stdout.write(JSON.stringify(line) + "\n"); },
+      warn: (t) => console.error(t),
+      ...(sessionFilter ? { sessions: [sessionFilter] } : {}),
+      snapshot: rest.includes("--no-snapshot") ? "none" : "live",
+      heartbeatMs: heartbeat * 1000 || 2 ** 31 - 1, sweepMs: sweep * 1000, maxDownMs: maxDown * 1000, maxEvents,
+    }, ac.signal);
+    if (end.reason === "down") throw new CliError("host-error", `event stream down longer than ${maxDown}s — giving up (events since the drop are unobserved; restart and the first lines will reconcile)`, { extra: { events: end.events } });
+  } finally {
+    clearTimeout(timer);
+    process.off("SIGINT", stop); process.off("SIGTERM", stop); process.stdout.off("error", onEpipe);
+  }
+}
+/** Motion-true state read (READ tier, session events); see src/state-read.ts. */
+async function cmdState(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const one = arg("--session"); const nowOnly = rest.includes("--now");
+  if (!hasTarget(rest) || (one !== undefined && (nowOnly || arg("--label") !== undefined))) throw usageError(`Usage: ${COMMANDS["state"].usage}`, "state requires --tunnel or --url; --session cannot be combined with --now or --label");
+  const host = await resolveHost(rest);
+  await withHost(host, undefined, async (client, label) => {
+    const r = await readState(client, { ...(one ? { session: one } : {}), ...(arg("--label") !== undefined ? { label: arg("--label") } : {}), nowOnly, includeArchived: rest.includes("--include-archived"), verifyArchived: rest.includes("--verify-archived") });
+    const c = r.counts;
+    out.line(`Host: ${label.name} (${label.tunnelId}) listed=${c.listed} archived=${c.archived} live=${c.live} inMotion=${c.inMotion} waiting=${c.waiting} unreadable=${c.unreadable} archivedDisagree=${c.archivedDisagree}${r.listError ? ` listError=${JSON.stringify(r.listError)}` : ""}`);
+    for (const row of r.rows) out.line(formatStateRow(row));
+    out.result({ host: label.name, tunnelId: label.tunnelId, readAt: new Date().toISOString(), source: "host", counts: c, listError: r.listError, ...(nowOnly ? { now: nowViewOf(r.rows) } : {}), sessions: r.rows });
+  });
+}
+/** Reference consumer: advance build-registry entries from the event stream
+ *  (READ tier on the host; atomic writes to registry JSON only). */
+async function cmdRegistryAdvance(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const num = (flag: string, dflt: number): number => (arg(flag) === undefined ? dflt : Number(arg(flag)));
+  const sweep = num("--sweep", 15), maxDown = num("--max-down", 300), duration = num("--duration", 0), grace = num("--landing-grace", 120);
+  if (!hasTarget(rest) || !(grace > 0) || !(sweep > 0) || !(maxDown >= 0) || !(duration >= 0)) throw usageError(`Usage: ${COMMANDS["registry-advance"].usage}`, "registry-advance requires --tunnel or --url; --sweep > 0, --max-down >= 0, --duration >= 0");
+  const dir = arg("--builds-dir") ?? buildsDir();
+  const host = await resolveHost(rest);
+  const line = (o: Record<string, unknown>) => { process.stdout.write(JSON.stringify({ ts: new Date().toISOString(), ...o }) + "\n"); };
+  const exceptionsFile = arg("--exceptions-file") ?? join(dir, ".landing-exceptions.jsonl");
+  const adv = new RegistryAdvancer(dir, { log: (s) => console.error(s), ...(rest.includes("--no-landing") ? {} : { harvest: { graceMs: grace * 1000, exceptionsFile, onException: (x) => line({ kind: "landing-exception", exception: x }) } }) });
+  const report = (rs: ReturnType<RegistryAdvancer["onEvent"]>, session: string | null, via: string) => {
+    for (const r of rs) if (r.changed) line({ kind: "registry-advanced", via, session, name: r.name, state: r.state, liveState: r.liveState, closed: r.closed, reopened: r.reopened });
+  };
+  const reconcile = async (why: string) => {
+    try {
+      const rows = await withHost(host, undefined, (client) => readState(client, { includeArchived: true }).then((r) => r.rows));
+      report(adv.reconcile(rows), null, `reconcile:${why}`);
+      line({ kind: "reconciled", why, sessions: rows.length });
+    } catch (e) { console.error(`registry-advance: reconcile (${why}) failed — ${(e as Error).message}`); }
+  };
+  await reconcile("start");
+  adv.harvest();
+  if (rest.includes("--reconcile-only")) return;
+  const ac = new AbortController(); const stop = () => ac.abort();
+  process.on("SIGINT", stop); process.on("SIGTERM", stop);
+  const timer = duration > 0 ? setTimeout(stop, duration * 1000) : undefined;
+  const late = setInterval(() => { report(adv.sweepLateEntries(), null, "late-entry"); adv.harvest(); }, 2000);
+  try {
+    const end = await runEventStream({
+      connect: () => openFollowConnection(host, "registry-advance"),
+      emit: (l) => {
+        if (l.kind === "gap") void reconcile("gap");
+        report(adv.onEvent(l), l.session, String(l.via ?? ""));
+        if (l.kind === "stream-up" || l.kind === "stream-down" || l.kind === "gap") line({ kind: `stream:${l.kind}` });
+      },
+      warn: (t) => console.error(t), snapshot: "live", sweepMs: sweep * 1000, maxDownMs: maxDown * 1000, heartbeatMs: 2 ** 31 - 1,
+    }, ac.signal);
+    if (end.reason === "down") throw new CliError("host-error", `event stream down longer than ${maxDown}s — registry-advance stopped; entries stay as last advanced (restart reconciles)`);
+  } finally { clearTimeout(timer); clearInterval(late); process.off("SIGINT", stop); process.off("SIGTERM", stop); }
+}
+/** steer: send a prompt to an existing session by URI or label through the
+ *  keyed-ticket `send` flow. The label is resolved to a URI over a READ
+ *  connection first; everything after that is `send` on the URI (same
+ *  tickets, allowlist, canary, single dispatch, verified receipt). */
+async function cmdSteer(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const uri = arg("--session"), label = arg("--label");
+  if (!hasTarget(rest) || (uri === undefined) === (label === undefined) || !arg("--text-file")) {
+    throw usageError(`Usage: ${COMMANDS["steer"].usage}`, "steer requires --tunnel or --url, --text-file, and exactly one of --session or --label");
+  }
+  let sessionUri = uri;
+  if (label !== undefined) {
+    const host = await resolveHost(rest);
+    sessionUri = await withHost(host, undefined, async (client) => {
+      // A paged listing can miss an entry while the host is busy: retry an
+      // empty answer before concluding there is no such session.
+      let hits: string[] = [];
+      for (let attempt = 0; attempt < 4 && hits.length === 0; attempt++) {
+        if (attempt) await new Promise((r) => setTimeout(r, 1500));
+        hits = (await resolveLabel(client, label)).uris;
+      }
+      if (hits.length === 0) throw new CliError("usage", `no live session is titled ${JSON.stringify(label)} — nothing sent`);
+      if (hits.length > 1) throw new CliError("usage", `label ${JSON.stringify(label)} matches ${hits.length} sessions (${hits.join(", ")}) — pass --session; nothing sent`);
+      return hits[0];
+    });
+    out.line(`label ${JSON.stringify(label)} → ${sessionUri}`);
+    if (attempt) attempt.session = sessionUri;
+  }
+  const next: string[] = [];
+  for (let i = 0; i < rest.length; i++) { if (rest[i] === "--label") { i++; continue; } if (rest[i] === "--session") { i++; continue; } next.push(rest[i]); }
+  next.push("--session", sessionUri as string);
+  if (!rest.includes("--mode")) next.push("--mode", "queue");
+  return cmdSend(next, out);
+}
 /** Bounded terminal snapshot (READ tier: subscribe → snapshot →
  *  unsubscribe). ANSI stripped (not with --raw), secrets scrubbed, then
  *  the last --lines lines (default 200) within --max-bytes (default 64 KiB). */
@@ -1259,9 +1413,10 @@ async function cmdGates(rest: string[], out: Output): Promise<void> {
   const host = await resolveHost(rest);
   await withHost(host, undefined, async (client, tunnel) => {
     const r = await fetchPendingGates(client, sessionUri);
-    out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} chat=${r.chatUri ?? "(none)"} activeTurn=${r.activeTurnId ?? "(none)"} gates=${r.gates.length}`);
+    out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} chat=${r.chatUri ?? "(none)"} activeTurn=${r.activeTurnId ?? "(none)"} chats=${r.chats.length} gates=${r.gates.length}${r.unreadableChats.length ? ` unreadableChats=${r.unreadableChats.length}` : ""}`);
+    for (const c of r.chats) if (c.gates) out.line(`chat ${c.chat}${c.isDefault ? " (default)" : ""}${c.origin ? ` origin=${c.origin}` : ""} gates=${c.gates}`);
     for (const l of formatGates(r.gates)) out.line(l);
-    out.result({ host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, title: r.title, chat: r.chatUri, activeTurn: r.activeTurnId, gates: r.gates });
+    out.result({ host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, title: r.title, chat: r.chatUri, activeTurn: r.activeTurnId, chats: r.chats, unreadableChats: r.unreadableChats, gates: r.gates });
   });
 }
 /** Spawn-ledger lines that belong to the connected daemon: the ledger's
@@ -1402,7 +1557,7 @@ function formatBlockedRow(r: SessionRow, now: Date): string {
 async function cmdAnswer(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
   const arg = argOf(rest);
-  const sessionUri = arg("--session"), gateId = arg("--gate"), answerFile = arg("--answer-file"), ticketSha = arg("--ticket-sha256");
+  const sessionUri = arg("--session"), gateId = arg("--gate"), answerFile = arg("--answer-file"), ticketSha = arg("--ticket-sha256"), onlyChat = arg("--chat");
   const dryRun = rest.includes("--dry-run");
   if (!hasTarget(rest) || !sessionUri || !gateId || !answerFile || (!dryRun && !ticketSha)) {
     throw usageError(`Usage: ${COMMANDS["answer"].usage}`, "answer requires --tunnel <id> or --url, --session, --gate, --answer-file and --ticket-sha256 (live runs; --dry-run mints the ticket)");
@@ -1438,7 +1593,7 @@ async function cmdAnswer(rest: string[], out: Output): Promise<void> {
   const writeGate: WriteGate = { enabled: false, channels: new Set<string>() };
   const afterPick = typedTunnelId !== undefined ? (t: TunnelInfo) => assertTunnelIdMatch(t, typedTunnelId) : undefined;
   const result = await afterGates(out, false, GATES_OFF_SPAWN, () => withHost(host, writeGate, async (client, tunnel) => {
-    const planned = await planAnswer(client, { sessionUri, gateId, payload });
+    const planned = await planAnswer(client, { sessionUri, gateId, payload, ...(onlyChat !== undefined ? { chat: onlyChat } : {}) });
     try {
       const { plan } = planned;
       out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) ${headLine} chat=${plan.chatUri} turn=${plan.gate.turnId}`);
@@ -1753,7 +1908,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   resetJsonWriter();
   activePolicy = null; attempt = undefined;
   const [cmd, ...rest] = argv;
-  const out = new Output(rest.includes("--json"), cmd === "watch" && rest.includes("--jsonl") && !rest.includes("--json"));
+  const out = new Output(rest.includes("--json"), (cmd === "watch" && rest.includes("--jsonl") && !rest.includes("--json")) || cmd === "events");
   try {
     await dispatch(cmd, rest, out);
   } catch (e) {
@@ -1863,6 +2018,10 @@ async function runCommand(cmd: string, rest: string[], out: Output): Promise<voi
   if (cmd === "gates") return cmdGates(rest, out);
   if (cmd === "sessions") return cmdSessions(rest, out);
   if (cmd === "watch") return cmdWatch(rest, out);
+  if (cmd === "events") return cmdEvents(rest, out);
+  if (cmd === "state") return cmdState(rest, out);
+  if (cmd === "steer") return cmdSteer(rest, out);
+  if (cmd === "registry-advance") return cmdRegistryAdvance(rest, out);
   if (cmd === "term") return cmdTerm(rest, out);
   if (cmd === "answer") return cmdAnswer(rest, out);
   if (cmd === "attend") return cmdAttend(rest, out);

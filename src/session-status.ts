@@ -21,14 +21,12 @@
  *  (src/attend.ts): a session it marks `humanTicketed: true` derives
  *  answerer "human" with `answererBasis: "policy"`; every other session
  *  derives from the gate kind (`answererBasis: "kind"`, ANSWERER_BY_KIND). */
-import { chatReducer, sessionReducer } from "@microsoft/agent-host-protocol";
-import type { ChatState, SessionState } from "@microsoft/agent-host-protocol";
 import type { AhpClient } from "@microsoft/agent-host-protocol/client";
 import { existsSync, readFileSync, renameSync, writeFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { decodeStatus, type AhpStatus } from "./map-session.js";
-import { collectPendingGates, type PendingGate } from "./gates.js";
-import { subscribeTracker, type ChannelTracker } from "./tracker.js";
+import type { PendingGate } from "./gates.js";
+import { gatesOf, openSessionChats } from "./session-chats.js";
 import { STATE_FILE_MODE } from "./state-dir.js";
 
 // ---- answerer derivation -------------------------------------------------
@@ -228,30 +226,16 @@ export function formatDwell(sinceIso: string, now: Date = new Date()): string {
  *  the session and its default chat, read the snapshots, unsubscribe).
  *  Throws when the host returns no session snapshot. */
 export async function observeSession(client: AhpClient, sessionUri: string): Promise<Observation> {
-  const sessionTracker = await subscribeTracker<SessionState>(client, sessionUri, (s, a) => sessionReducer(s, a as never));
-  if (!sessionTracker) throw new Error(`no session snapshot for ${sessionUri}`);
-  let chatTracker: ChannelTracker<ChatState> | null = null;
+  const sc = await openSessionChats(client, sessionUri);
   try {
-    const s = sessionTracker.state;
+    const s = sc.session;
     const status = decodeStatus(s.status as unknown as number).ahpStatus;
-    const chatUri = s.defaultChat ?? s.chats?.[0]?.resource ?? null;
-    let activeTurn: Observation["activeTurn"] = null; let lastTurn: Observation["lastTurn"] = null; let gates: PendingGate[] = [];
-    if (chatUri) {
-      chatTracker = await subscribeTracker<ChatState>(client, chatUri, (st, a) => chatReducer(st, a as never));
-      if (chatTracker) {
-        const c = chatTracker.state;
-        const at = c.activeTurn as { id?: unknown; startedAt?: unknown } | undefined;
-        if (at && typeof at.id === "string") activeTurn = { id: at.id, ...(typeof at.startedAt === "string" ? { startedAt: at.startedAt } : {}) };
-        const last = (c.turns ?? []).at(-1) as { startedAt?: unknown; duration?: unknown } | undefined;
-        if (last) lastTurn = { ...(typeof last.startedAt === "string" ? { startedAt: last.startedAt } : {}), ...(typeof last.duration === "number" ? { duration: last.duration } : {}) };
-        gates = collectPendingGates(c);
-      }
-    }
-    return { status, title: s.title ?? null, activeTurn, lastTurn, gates };
-  } finally {
-    await chatTracker?.close().catch(() => {});
-    await sessionTracker.close().catch(() => {});
-  }
+    const def = sc.chats.find((c) => c.isDefault);
+    const activeTurn: Observation["activeTurn"] = def?.activeTurnId ? { id: def.activeTurnId, ...(def.activeTurnStartedAt ? { startedAt: def.activeTurnStartedAt } : {}) } : null;
+    const lastTurn: Observation["lastTurn"] = def?.lastTurn ? { ...(def.lastTurn.startedAt ? { startedAt: def.lastTurn.startedAt } : {}), ...(def.lastTurn.duration !== null ? { duration: def.lastTurn.duration } : {}) } : null;
+    // gates from ALL chats (subagent / tool chats included).
+    return { status, title: s.title ?? null, activeTurn, lastTurn, gates: gatesOf(sc.chats) };
+  } finally { await sc.close(); }
 }
 
 // ---- enumeration ---------------------------------------------------------

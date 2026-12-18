@@ -85,15 +85,59 @@ export const COMMANDS: Record<string, CommandFlags> = {
     usage: `ahp-devtunnel-cli watch ${TGT} --session <ahp-session:/…> [--until idle|input-needed|gate|any] [--timeout <secs> | --follow] [--max-events <n>] [--include-deltas] [--jsonl]`,
   },
   term: { values: [...HOST, "--terminal", "--lines", "--max-bytes"], bools: ["--raw", "--json"], usage: `ahp-devtunnel-cli term ${TGT} --terminal <ahp-terminal:/…|agenthost-terminal:/…> [--lines <n>] [--max-bytes <n>] [--raw] [--json]` },
-  gates: { values: [...HOST, "--session"], bools: ["--json"], usage: `ahp-devtunnel-cli gates ${TGT} --session <ahp-session:/…> [--json]` },
+  gates: {
+    values: [...HOST, "--session"], bools: ["--json"], usage: `ahp-devtunnel-cli gates ${TGT} --session <ahp-session:/…> [--json]`,
+    notes: "Reads every chat of the session (default, subagent, tool and side chats): each gate line carries its chat URI, and `answer` dispatches to that chat.",
+  },
+  events: {
+    values: [...HOST, "--session", "--heartbeat", "--sweep", "--max-events", "--duration", "--max-down"], bools: ["--no-snapshot"],
+    usage: `ahp-devtunnel-cli events ${TGT} [--session <ahp-session:/…>] [--no-snapshot] [--heartbeat <secs>] [--sweep <secs>] [--max-down <secs>] [--max-events <n>] [--duration <secs>]`,
+    notes: [
+      "Session event stream (READ tier): one JSON line per event on stdout, {ts, session, kind, via, …}.",
+      "Kinds: snapshot (session already in motion at start) · created · turn-started · turn-completed · input-needed · input-cleared ·",
+      "title-changed · archived · unarchived · closed · error. input-needed/-cleared aggregate ALL of a session's chats (the host's own",
+      "inputNeeded list) and name the chat URI to answer on. turn-completed carries terminal:true when the session has no turn left in flight.",
+      "Control lines (session null): stream-up, heartbeat (every --heartbeat secs, default 30, 0 = off — a quiet stream with heartbeats means",
+      "no events; no heartbeat means the consumer is dead), stream-down, gap (what was missed and how it was reconciled).",
+      "ts = when this process learned of the change (via push = root notification, sub-second; via sweep = the --sweep catalog re-read, default 15s).",
+      "A dropped connection is loud: stderr warning, a stream-down line, reconnect with backoff, then a gap line and catch-up events",
+      "(via catch-up) reconciled from the host's state. Exit 1 if down longer than --max-down (default 300s; 0 = retry forever).",
+      "Exit 0 on SIGINT/SIGTERM/--max-events/--duration.",
+    ].join("\n"),
+  },
+  "registry-advance": {
+    values: [...HOST, "--builds-dir", "--sweep", "--max-down", "--duration", "--landing-grace", "--exceptions-file"], bools: ["--reconcile-only", "--no-landing"],
+    usage: `ahp-devtunnel-cli registry-advance ${TGT} [--builds-dir <dir>] [--reconcile-only] [--no-landing] [--landing-grace <secs>] [--exceptions-file <path>] [--sweep <secs>] [--max-down <secs>] [--duration <secs>]`,
+    notes: [
+      "Reference consumer of the event stream: tails the host's session events and advances build-registry entries keyed by the",
+      "ahpd_session URI each entry carries. Every event stamps motion{} (live_state, last_event_kind/at/via, turns_in_flight, waiting) plus",
+      "last_progress_at / last_signal; a terminal event (turn-completed with terminal=true, archived, closed) moves state off `running`",
+      "(done, or failed when the last turn errored/was cancelled) and stamps finished_at and closed_by=event-stream. A later turn-started on an",
+      "entry this consumer closed returns it to running. At start and after every gap, still-`running` entries are reconciled against the",
+      "host's state read (sessions that finished before the stream began). --reconcile-only does that one pass and exits.",
+      "Landing harvest (on unless --no-landing): each row's landing (record.landing {type,path}, else its artifact file path; non-empty and not older than the row's start) is checked. A landing that appears closes its row done (closed_by landing-harvest). A session that ended with no landing leaves running as failed (landing_state absent) and, after --landing-grace (default 120 s), appends a terminal-without-landing exception; a landing found while the row is still running past the grace appends landing-without-close; a landing arriving after a failure appends landing-appeared-late. Exceptions go to --exceptions-file (default <builds-dir>/.landing-exceptions.jsonl): {ts, kind, session, dispatch_row, expected_landing, terminal_event_ts, evidence, detail}, once per row and kind.",
+      "Builds dir: --builds-dir, else $AHP_BUILDS_DIR, else ~/workspace/builds. Writes only registry JSON entries (atomic); host access is READ tier.",
+    ].join("\n"),
+  },
+  state: {
+    values: [...HOST, "--session", "--label"], bools: ["--now", "--include-archived", "--verify-archived", "--json"],
+    usage: `ahp-devtunnel-cli state ${TGT} [--session <ahp-session:/…> | --label <title>] [--now] [--include-archived] [--verify-archived] [--json]`,
+    notes: [
+      "Motion-true session state, host-sourced only (catalog + session/chat channels; no registry, ledger, board or run-log file is read).",
+      "Per session: turnInFlight/turnsInFlight, activity, waiting (host inputNeeded across ALL chats), lastEvent{kind,at,atSource},",
+      "terminal{archived,closed,archivedSource,catalogArchived,disagree}. counts{} are computed from this read, never cached.",
+      "--now: only sessions with a turn in flight or waiting. Archived rows come from the catalog bits unless --verify-archived reads each channel.",
+    ].join("\n"),
+  },
   sessions: { values: [...HOST, "--session", "--policy"], bools: ["--blocked", "--json"], usage: `ahp-devtunnel-cli sessions ${TGT} [--blocked | --session <ahp-session:/…>] [--policy <attend policy path>] [--json]` },
   attend: {
     values: [...HOST, "--policy", "--max-cycles"], bools: ["--dry-run", "--follow", "--json"],
     usage: "ahp-devtunnel-cli attend (--tunnel <id> | --url <ws(s)://host:port> [--token-file <path>]) [--policy <path>] [--follow] [--dry-run] [--max-cycles <n>] [--json]",
   },
   answer: {
-    values: [...HOST, "--session", "--gate", "--answer-file", "--ticket-sha256"], bools: ["--dry-run", "--json"],
-    usage: "ahp-devtunnel-cli answer (--tunnel <id> | --url <ws(s)://host:port> [--token-file <path>]) --session <ahp-session:/…> --gate <id> --answer-file <path> --ticket-sha256 <ticket> [--dry-run] [--json]",
+    values: [...HOST, "--session", "--gate", "--answer-file", "--ticket-sha256", "--chat"], bools: ["--dry-run", "--json"],
+    usage: "ahp-devtunnel-cli answer (--tunnel <id> | --url <ws(s)://host:port> [--token-file <path>]) --session <ahp-session:/…> --gate <id> --answer-file <path> --ticket-sha256 <ticket> [--chat <chat URI>] [--dry-run] [--json]",
+    notes: "The gate is looked up on every chat of the session and the answer is dispatched to the gate's own chat. --chat restricts the lookup to one chat (needed only if two chats carry the same gate id).",
   },
   prompt: {
     values: [...HOST, "--session", "--text-file", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run", "--json"],
@@ -107,7 +151,18 @@ export const COMMANDS: Record<string, CommandFlags> = {
     values: [...HOST, "--session", "--confirm-sha256", "--expect-title"], bools: ["--dry-run", "--unarchive", "--json"],
     usage: `ahp-devtunnel-cli archive ${TGT} --session <ahp-session:/…> [--unarchive] (--dry-run | --confirm-sha256 <ticket>) [--expect-title <title>] [--json]`,
   },
-  spawn: { values: [...HOST, "--spec-file", "--ticket-sha256", "--confirm-sha256"], bools: ["--dry-run", "--json"], usage: `ahp-devtunnel-cli spawn ${TGT} --spec-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--dry-run] [--json]` },
+  steer: {
+    values: [...HOST, "--session", "--label", "--text-file", "--ticket-sha256", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run", "--json"],
+    usage: `ahp-devtunnel-cli steer ${TGT} (--session <ahp-session:/…> | --label <title>) --text-file <path> (--dry-run | --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>]) [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--json]`,
+    notes: [
+      "Send a prompt to an existing session through the keyed-ticket flow, addressed by session URI or by label.",
+      "Same tickets and gates as `send` (a --dry-run mints the ticket and host-bound confirm; the live run takes them; the session must be in .write-sessions).",
+      "--label is the session's title as the host reports it, matched exactly among non-archived sessions; none or several matches abort before anything is sent (use --session).",
+      "The label is resolved to a URI first and the URI is what the tickets cover. Default --mode is queue (runs at once on an idle chat, after the current turn otherwise).",
+      "The result carries the verified receipt: dispatched, verified, the turn id.",
+    ].join("\n"),
+  },
+  spawn: { values: [...HOST, "--spec-file", "--ticket-sha256", "--confirm-sha256"], bools: ["--dry-run", "--json"], usage: `ahp-devtunnel-cli spawn ${TGT} --spec-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--dry-run] [--json]`, notes: "Spec \"title\" (else build.label, else build.name) is the session's label: it is applied as the session's native title (session/titleChanged) in the same act as creation, so the session is findable by it (state --label, steer --label) from birth. With a build block the registration is written in the same act too. Returns the session URI and `labelled`." },
   "spawn-send": {
     // No --agent: spawn-send takes the agent from the spec JSON so the ticket covers it.
     values: [...HOST, "--spec-file", "--text-file", "--ticket-sha256", "--confirm-sha256", "--timeout-ms", ...ATTACH, ...MODEL], bools: ["--dry-run", "--json"],
