@@ -232,3 +232,58 @@ test("harvest (b) via a terminal reconcile: a row found running with an old land
     assert.equal(lines(r.exceptionsFile)[0].dispatch_row, "b1");
   } finally { rmSync(r.dir, { recursive: true, force: true }); }
 });
+
+// ---- D-0294: landing that appears mid-flight closes as landing-harvest ----
+const mid = (r: ReturnType<typeof harvestRig>) => {
+  r.adv.onEvent(ev("turn-started", "2026-12-17T23:50:00.000Z", { turnsInFlight: 1 }));
+  r.adv.harvest(); // landing not there yet: row stays running
+  assert.equal(read(r.reg, "b1").state, "running");
+  writeFileSync(r.artifact, "COMPLETE\n"); // landing appears while the row is running
+  utimesSync(r.artifact, new Date(r.clock()), new Date(r.clock()));
+};
+
+test("D-0294 race: landing appears mid-flight, terminal event lands before the next harvest pass → closed_by landing-harvest", () => {
+  const r = harvestRig();
+  try {
+    mid(r); r.tick(7_000);
+    terminal(r.adv); // the terminal event wins the race against the 2s harvest pass
+    const b = read(r.reg, "b1");
+    assert.deepEqual([b.state, b.closed_by, b.landing_state], ["done", "landing-harvest", "present"]);
+    assert.equal(b.motion.terminal, true, "motion still records the stream's terminal");
+    r.tick(60_000); assert.deepEqual(r.adv.harvest(), [], "no exception: it was closed promptly");
+  } finally { rmSync(r.dir, { recursive: true, force: true }); }
+});
+
+test("D-0294 race: harvest pass first, then the terminal event → still landing-harvest (the event does not relabel it)", () => {
+  const r = harvestRig();
+  try {
+    mid(r); r.tick(2_000); r.adv.harvest(); assert.equal(read(r.reg, "b1").closed_by, "landing-harvest");
+    r.tick(5_000); terminal(r.adv);
+    const b = read(r.reg, "b1"); assert.deepEqual([b.state, b.closed_by], ["done", "landing-harvest"]);
+  } finally { rmSync(r.dir, { recursive: true, force: true }); }
+});
+
+test("D-0294 race: startup reconcile of a finished session whose landing is present closes as landing-harvest; no landing → event-stream failed; errored turn stays event-stream", () => {
+  const r = harvestRig("DONE.md", { started_at: "2026-12-17T10:00:00-08:00" });
+  try {
+    writeFileSync(r.artifact, "COMPLETE\n"); utimesSync(r.artifact, new Date(r.clock() - 600_000), new Date(r.clock() - 600_000));
+    terminal(r.adv);
+    const b = read(r.reg, "b1"); assert.deepEqual([b.state, b.closed_by], ["done", "landing-harvest"]);
+  } finally { rmSync(r.dir, { recursive: true, force: true }); }
+  const e = harvestRig();
+  try {
+    writeFileSync(e.artifact, "x\n"); utimesSync(e.artifact, new Date(e.clock()), new Date(e.clock()));
+    e.adv.onEvent(ev("turn-completed", "2026-12-18T00:00:00.000Z", { defaultChat: true, outcome: "error", turnsInFlight: 0, terminal: true }));
+    const b = read(e.reg, "b1"); assert.deepEqual([b.state, b.closed_by], ["failed", "event-stream"]);
+  } finally { rmSync(e.dir, { recursive: true, force: true }); }
+});
+
+test("D-0294 race: no stale-cache overwrite — a record changed by another writer between index and write keeps that writer's fields", () => {
+  const r = harvestRig();
+  try {
+    r.adv.onEvent(ev("turn-started", "2026-12-17T23:50:00.000Z", { turnsInFlight: 1 })); // indexes + caches the row
+    const p = join(r.reg, "b1.json"); const rec = JSON.parse(readFileSync(p, "utf8")); rec.note = "other-writer"; writeFileSync(p, JSON.stringify(rec));
+    r.tick(1000); r.adv.onEvent(ev("input-needed", "2026-12-17T23:50:01.000Z", { waiting: 1 })); r.adv.reconcile([]); r.adv.harvest();
+    assert.equal(read(r.reg, "b1").note, "other-writer");
+  } finally { rmSync(r.dir, { recursive: true, force: true }); }
+});

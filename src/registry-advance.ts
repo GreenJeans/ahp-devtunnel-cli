@@ -156,6 +156,15 @@ export function applyToRecord(record: Rec, m: SessionMemory, nowIso: string, lan
       record.state = bad || unlanded ? "failed" : "done";
       record.finished_at = isoLocal(m.terminal!.at);
       record.closed_by = "event-stream";
+      // The landing closes its own row: a row that goes `done` with its landing
+      // present is a landing-harvest close whichever consumer path got there
+      // first (terminal event, reconcile, or the harvest pass). Without this the
+      // terminal event beats the 2s harvest pass and relabels the clear
+      // `event-stream`, hiding it from the landing audit (D-0294).
+      if (landing?.present && record.state === "done") {
+        record.closed_by = "landing-harvest";
+        if (landing.evidence.mtime) record.finished_at = isoLocal(landing.evidence.mtime);
+      }
       if (landing) applyLanding(record, landing, nowIso);
       closed = true;
     } else if (landing) applyLanding(record, landing, nowIso);
@@ -296,7 +305,7 @@ export class RegistryAdvancer {
         this.opts.log?.(`registry-advance: ${String(record.name)} → done (landing appeared)`);
       } else if (record.state === "failed" && record.closed_by === "event-stream" && record.landing_state === "absent") {
         if (landing.present) {
-          record.state = "done"; applyLanding(record, landing, nowIso); dirty = true;
+          record.state = "done"; record.closed_by = "landing-harvest"; applyLanding(record, landing, nowIso); dirty = true;
           const x = this.raise(record, "landing-appeared-late", landing, "landing appeared after terminal-without-landing was raised/pending; row upgraded to done"); if (x) out.push(x);
         } else if (motion?.terminal_at && nowMs - Date.parse(motion.terminal_at) >= h.graceMs) {
           const x = this.raise(record, "terminal-without-landing", landing, `session ended (${motion.terminal_kind}, outcome ${motion.outcome ?? "unknown"}) at ${motion.terminal_at}; no landing at ${landing.path} after ${Math.round((nowMs - Date.parse(motion.terminal_at)) / 1000)}s`);
