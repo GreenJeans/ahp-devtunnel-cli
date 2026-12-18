@@ -860,9 +860,9 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
   };
   // ---- B1b: driver mode transitions and the wait between cycles ----------
   const cadenceMs = d.policy.cadenceS * 1000;
-  const emitDriver = (type: DriverModeEventType, driver: DriverModeEvent["driver"]) => {
+  const emitDriver = (type: DriverModeEventType, driver: DriverModeEvent["driver"], atMs?: number) => {
     const ev: DriverModeEvent = {
-      v: GATE_EVENT_VERSION, ts: now().toISOString(), type,
+      v: GATE_EVENT_VERSION, ts: atMs !== undefined ? new Date(atMs).toISOString() : now().toISOString(), type,
       gate: { target: d.target, sessionUri: null, turnId: null, gateId: null, kind: null },
       command_shape: null, classification: null, answerer: null, wait_ms: null, how: null, driver, ...dryMark,
     };
@@ -874,7 +874,10 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
     if (mode === "fallback") return;
     const previous = mode;
     mode = "fallback"; alarmRaisedMs = now().getTime();
-    emitDriver("driver_mode_alarm", { mode: "fallback", previous, alarm: DRIVER_MODE_ALARM, reason });
+    // The alarm event's ts IS the raise instant (one clock sample): the
+    // cleared event's alarmRaisedAt names it, and two samples can
+    // straddle a millisecond boundary.
+    emitDriver("driver_mode_alarm", { mode: "fallback", previous, alarm: DRIVER_MODE_ALARM, reason }, alarmRaisedMs);
     log(`error ${DRIVER_MODE_ALARM}: attend's input stream is down (${reason}) — degraded to polling every ${d.policy.cadenceS}s until it recovers`);
     beat();
   };
