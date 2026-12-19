@@ -36,6 +36,7 @@ import { COMMANDS, FlagError, validateFlags } from "./flags.js";
 import { resolveStateDir, stateDir, statePath, stateReadPath } from "./state-dir.js";
 import { formatRollup, INVALID_RIG, resolveRigs, RIGS_ENV, stateRollup, type StateRollup } from "./health.js";
 import { GatewayTimeout } from "./tunnel-gateway.js";
+import { checkCwd, checkEndpointUrl, checkRegistrationWritable, isTransientSubscribeError, preflightParams, preflightSummary, withRetry, type PreflightRecord } from "./opening.js";
 import { classifyError, CliError, closeJsonLines, emitJsonLine, Output, reportError, resetJsonWriter } from "./json-output.js";
 import { formatWatchLine, runWatch, type WatchLine } from "./watch.js";
 import { DEFAULT_TERM_BYTES, DEFAULT_TERM_LINES, fetchTerminal, isTerminalUri, renderTerminal } from "./terminal.js";
@@ -112,6 +113,9 @@ function pick(list: TunnelInfo[], sel?: string): TunnelInfo {
  *  none), and the action-log record for this run (main() resets both). */
 let activePolicy: TargetPolicy | null = null;
 let attempt: ActionAttempt | undefined;
+/** The opening-turn host preflight of this run (send / spawn-send only;
+ *  src/opening.ts). Its summary is attached to an open failure. */
+let openingPreflight: PreflightRecord | undefined;
 /** The target a command line names, without I/O; undefined when the
  *  targeting flags are invalid (resolveHost reports that). */
 function targetRefOf(rest: string[]): TargetRef | undefined {
@@ -259,7 +263,36 @@ async function runClient<T>(transport: AhpTransport, fn: (client: AhpClient, ini
 }
 /** Open a direct transport (kill-switch checked inside) and run fn. */
 async function withDirect<T>(host: Extract<HostSel, { kind: "direct" }>, gate: WriteGate | undefined, fn: (client: AhpClient, init: unknown) => Promise<T>): Promise<T> {
-  return runClient(await openDirectTransport(host.target, { token: host.token, writeGate: gate }), fn);
+  const { client, init } = await openInitialized(() => openDirectTransport(host.target, { token: host.token, writeGate: gate }));
+  try { return await fn(client, init); }
+  finally { await client.shutdown().catch(() => {}); }
+}
+/** Open + initialize with bounded retry (D-0393): both steps are
+ *  read-only, so a transient failure (socket error, timeout, 5xx, no
+ *  running endpoint) is retried — OPEN_ATTEMPTS tries with backoff — and
+ *  a failed try's client is shut down before the next. The attempt count
+ *  lands in the run's action-log params (openAttempts); on final failure
+ *  the error message also names the opening preflight, when one ran. */
+async function openInitialized(open: () => Promise<AhpTransport>): Promise<{ client: AhpClient; init: unknown }> {
+  try {
+    const { value, attempts } = await withRetry(async () => {
+      const client = new AhpClient(await open());
+      try {
+        client.connect();
+        const init = await initClient(client);
+        return { client, init };
+      } catch (e) { await client.shutdown().catch(() => {}); throw e; }
+    }, { onRetry: (n, e, wait) => console.error(`open: attempt ${n} failed (${(e as Error)?.message ?? e}) — retrying in ${wait}ms`) });
+    if (attempt) attempt.params.openAttempts = attempts;
+    return value;
+  } catch (e) {
+    const n = (e as { openAttempts?: number } | null)?.openAttempts;
+    if (attempt && n !== undefined) attempt.params.openAttempts = n;
+    if (e instanceof Error && n !== undefined) {
+      e.message = `${e.message} [open failed after ${n} attempt${n === 1 ? "" : "s"}${openingPreflight ? `; preflight: ${preflightSummary(openingPreflight)}` : ""}]`;
+    }
+    throw e;
+  }
 }
 /** Resolve one online tunnel (or the direct host), open a transport (with
  *  the given writeGate, if any), initialize, run fn, always shut down.
@@ -273,13 +306,14 @@ async function withHost<T>(host: HostSel, gate: WriteGate | undefined, fn: (clie
   const list = await tunnels.listAgentHostTunnels(token);
   const tunnel = pick(list, sel);
   afterPick?.(tunnel);
-  if (!isOnline(tunnel)) throw new CliError("host-error", `tunnel offline: ${tunnel.name}`);
-  const target = await tunnels.resolveConnectTarget(token, tunnel);
-  const { transport } = await openTunnelTransport(target, { writeGate: gate });
-  const client = new AhpClient(transport);
+  if (openingPreflight) {
+    openingPreflight.endpoint = isOnline(tunnel) ? "ok" : "offline";
+    if (attempt) Object.assign(attempt.params, preflightParams(openingPreflight));
+  }
+  if (!isOnline(tunnel)) throw new CliError("host-error", `tunnel offline: ${tunnel.name}${openingPreflight ? ` [preflight: ${preflightSummary(openingPreflight)}]` : ""}`);
+  // The connect target is resolved inside each try: connect tokens are short-lived.
+  const { client } = await openInitialized(async () => (await openTunnelTransport(await tunnels.resolveConnectTarget(token, tunnel), { writeGate: gate })).transport);
   try {
-    client.connect();
-    await initClient(client);
     return await fn(client, tunnel);
   } finally { await client.shutdown().catch(() => {}); }
 }
@@ -742,6 +776,22 @@ async function afterGates<T extends Record<string, unknown>>(out: Output, dryRun
   if (!dryRun) out.line(line);
   return dryRun ? r : { ...r, gatesOff: true };
 }
+/** Opening-turn host preflight (D-0393 / DP-15a; src/opening.ts):
+ *  endpoint reachable (direct: TCP probe now; tunnel: the picked tunnel's
+ *  online state, filled in by withHost), session registration, cwd (and
+ *  same-machine spec dirs) traversable. Recorded into this run's
+ *  action-log params and printed as one `preflight:` line; never blocks. */
+async function runOpeningPreflight(out: Output, host: HostSel, o: { registered: string; specDirs?: string[] }): Promise<void> {
+  const local = host.kind === "direct" && isLoopbackLiteral(new URL(host.target.url).hostname);
+  const rec: PreflightRecord = {
+    endpoint: host.kind === "direct" ? await checkEndpointUrl(host.target.url) : "pending:tunnel-pick",
+    registered: o.registered,
+    cwd: checkCwd({ specDirs: o.specDirs, local }),
+  };
+  openingPreflight = rec;
+  if (attempt) Object.assign(attempt.params, preflightParams(rec));
+  out.err(`preflight: ${preflightSummary(rec)}`);
+}
 /** One-call ticketed send: gate files up → canary → ticket check → dispatch →
  *  verify → gates off (always, via withWriteGateFiles finally). The ticket
  *  is a keyed ticket (src/tickets.ts) over the full send envelope
@@ -771,6 +821,9 @@ async function cmdSend(rest: string[], out: Output): Promise<void> {
   const loaded = await loadAttachment(rest, !dryRun);
   if (attempt) attempt.params = sendParams(rest, mode, loadModelSelection(rest), loaded?.attachSha);
   const connectorDir = stateDir();
+  if (!dryRun) await runOpeningPreflight(out, host, {
+    registered: readSpawnLedger(connectorDir).entries.some((e) => e.sessionUri === sessionUri) ? "ok" : "missing",
+  });
   const model = loadModelSelection(rest);
   const confirmSha = arg("--confirm-sha256");
   const ticketGate = (plan: PromptPlan): { ticket?: string } => {
@@ -1012,7 +1065,7 @@ async function cmdSpawn(rest: string[], out: Output): Promise<void> {
       const lbl = labelOfSpec(spec);
       const labelled = lbl ? await applyLabel(client, sessionUri, lbl) : null;
       if (labelled) out.line(`label ${JSON.stringify(labelled.label)} applied labelled=${labelled.labelled}`);
-      const { result } = await client.subscribe(sessionUri);
+      const { result } = (await withRetry(() => client.subscribe(sessionUri), { retryable: isTransientSubscribeError })).value;
       const state = (result as { snapshot: { state: { status?: number; provider?: string } } }).snapshot.state;
       if (state) attempt?.verified();
       out.line(`created session=${sessionUri} provider=${state.provider ?? "?"} status=${state.status ?? "?"}`);
@@ -1062,6 +1115,7 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
     attempt.session = sessionUri;
     attempt.params = { model: m?.id ?? null, effort: typeof effort === "string" ? effort : null, timeoutMs, attachSha256: loaded?.attachSha ?? null };
   }
+  if (!dryRun) await runOpeningPreflight(out, host, { registered: checkRegistrationWritable(connectorDir), specDirs: spec.workingDirectories });
   const result = await afterGates(out, dryRun, GATES_OFF_SPAWN, () => withSpawnGate(connectorDir, [sessionUri, chatUri], dryRun, (gate) =>
     withHost(host, gate, async (client, tunnel): Promise<Record<string, unknown>> => {
       const createParams = buildCreateSessionParams(sessionUri, spec);
@@ -1077,7 +1131,7 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
       // (session exists, nothing sent) — no unwatched build ever runs.
       const registered = registerSpawn(out, "spawn-send", sessionUri, reg);
       Object.assign(head, { build: registered.build, ledger: registered.ledger });
-      const { result } = await client.subscribe(sessionUri);
+      const { result } = (await withRetry(() => client.subscribe(sessionUri), { retryable: isTransientSubscribeError })).value;
       const state = (result as { snapshot: { state: SessionState } }).snapshot.state;
       const hasChat = Boolean(state.defaultChat ?? state.chats?.[0]?.resource);
       if (!hasChat) {
@@ -1906,7 +1960,7 @@ function commandHelp(cmd: string): string {
  *  message on stderr; --json prints `{error, message}` on stdout. */
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
   resetJsonWriter();
-  activePolicy = null; attempt = undefined;
+  activePolicy = null; attempt = undefined; openingPreflight = undefined;
   const [cmd, ...rest] = argv;
   const out = new Output(rest.includes("--json"), (cmd === "watch" && rest.includes("--jsonl") && !rest.includes("--json")) || cmd === "events");
   try {

@@ -572,8 +572,13 @@ test("log: entry shape for a verified live send (intent + outcome pair), file mo
   assert.equal(intent.attempt, done.attempt);
   assert.deepEqual({ ...done, ts: "", attempt: "" }, {
     ts: "", attempt: "", command: "send", host: NURL(), session: S1, ticket, phase: "outcome", result: "ok", certainty: "verified",
-    params: { mode: "immediate", model: "m-fast", effort: "high", agent: null, expectTitle: TITLE, attachSha256: null },
+    params: {
+      mode: "immediate", model: "m-fast", effort: "high", agent: null, expectTitle: TITLE, attachSha256: null,
+      // D-0393 opening record: host preflight + open attempts (S1 was never spawned here → registered=missing).
+      preflightEndpoint: "ok", preflightRegistered: "missing", preflightCwd: "ok", preflightOk: false, openAttempts: 1,
+    },
   });
+  assert.equal(intent.params.preflightEndpoint, "ok", "the intent line carries the preflight too");
   assert.ok(!Number.isNaN(Date.parse(done.ts)));
   assert.equal(statSync(join(dir, ACTION_LOG_FILE)).mode & 0o777, 0o600);
   // Dry-runs and reads are not mutation attempts: nothing appended.

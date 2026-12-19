@@ -9,6 +9,7 @@
  *  in place and a closed subscription simply stops the pump. */
 import type { ActionEnvelope, StateAction } from "@microsoft/agent-host-protocol";
 import type { AhpClient, Subscription } from "@microsoft/agent-host-protocol/client";
+import { isTransientSubscribeError, withRetry } from "./opening.js";
 
 export type Reducer<S> = (state: S, action: StateAction) => S;
 
@@ -59,7 +60,9 @@ export class ChannelTracker<S> {
 /** Subscribe and track; null (after a best-effort unsubscribe) when the
  *  host returns no snapshot for the channel. */
 export async function subscribeTracker<S>(client: AhpClient, uri: string, reduce: Reducer<S>, hooks?: TrackerHooks): Promise<ChannelTracker<S> | null> {
-  const { result, subscription } = await client.subscribe(uri);
+  // subscribe is read-only: transient faults (timeout / transport) get the
+  // bounded retry (src/opening.ts, D-0393); an RPC error answer does not.
+  const { result, subscription } = (await withRetry(() => client.subscribe(uri), { retryable: isTransientSubscribeError })).value;
   const snap = result.snapshot?.state as S | undefined;
   if (!snap) {
     try { await client.unsubscribe(uri); } catch { /* best effort */ }

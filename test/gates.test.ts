@@ -30,6 +30,7 @@ import { parseDirectUrl, TOKEN_ENV } from "../src/direct.js";
 import { Secret } from "../src/github-device-auth.js";
 import { CliError } from "../src/json-output.js";
 import { statusMatches } from "../src/wait.js";
+import { flagContent } from "../src/gate-files.js";
 
 const HOME = mkdtempSync(join(tmpdir(), "ahp-cli-gates-state-"));
 process.env.AHP_DEVTUNNEL_HOME = HOME;
@@ -493,9 +494,9 @@ test("cli answer live: canary aborts when the gate is gone or the answer does no
   clearGates();
 });
 
-test("cli answer live: a stale .write-enabled refuses after the canary — nothing sent, the stale flag is left alone", async () => {
+test("cli answer live: a held .write-enabled (live pid) refuses after the canary — nothing sent, the flag is left alone", async () => {
   clearGates(); allowlist(S1);
-  writeFileSync(FLAG, "");
+  writeFileSync(FLAG, flagContent("held-by-live-pid", process.pid));
   const f = tmpFiles({ "a.json": APPROVE });
   const r = await run(["answer", ...D(), "--session", S1, "--gate", "tc-1", "--answer-file", f["a.json"], "--ticket-sha256", mintAnswerTicket(HOME, SCOPE(), S1, "tc-1", APPROVE), "--json"]);
   assert.equal(r.exitCode, 1); assert.equal(jsonOf(r).error, "gate-disabled");
