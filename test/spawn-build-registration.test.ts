@@ -135,6 +135,15 @@ const recordOf = (builds: string, name: string) => JSON.parse(readFileSync(join(
 
 const TEXT = "first turn text\n";
 const BUILD = { name: "demo-build", room: "room-1234", artifact: "/home/builder/work/demo-DONE.md", expectedMin: 45, doneCondition: "DONE file exists and tests pass" };
+/** Platform-neutral fixtures. A loopback direct target is classed by the
+ *  runner's OS (the daemon is on this machine), so a build registered against
+ *  it needs an artifact in the LOCAL family; tunnel/declared-host scenarios
+ *  keep fixed families because their class comes from the label/declaration,
+ *  never from the OS. */
+const LOCAL_CLS: HostClass = localOsClass();
+const LOCAL_ART = LOCAL_CLS === "mac" ? "/Users/builder/work/demo-DONE.md" : "/home/builder/work/demo-DONE.md";
+const FOREIGN_ART = LOCAL_CLS === "mac" ? "/home/builder/work/demo-DONE.md" : "/Users/builder/work/demo-DONE.md";
+const LOCAL_BUILD = { ...BUILD, artifact: LOCAL_ART };
 const specOf = (build?: unknown, extra: Record<string, unknown> = {}) => JSON.stringify({ provider: "copilotcli", ...extra, ...(build === undefined ? {} : { build }) }, null, 2) + "\n";
 function spawnArgs(home: string, target: string[], spec: string, more: string[] = []): string[] {
   const f = tmpFiles({ "spec.json": spec });
@@ -226,20 +235,20 @@ test("isoLocal: local time with a ±HH:MM offset, seconds precision", () => {
 
 test("spawn + build block: record written in the registry schema, same action; --json carries the record path", async () => {
   const e = env();
-  const r = await run(e, spawnArgs(e.home, D(), specOf(BUILD), ["--json"]), { [HOST_LABEL_ENV]: "vm-test" });
+  const r = await run(e, spawnArgs(e.home, D(), specOf(LOCAL_BUILD), ["--json"]), { [HOST_LABEL_ENV]: "vm-test" });
   assert.equal(r.exitCode, undefined, r.err);
   const v = jsonOf(r);
   const session = v.created.session as string;
   const path = join(e.builds, "demo-build.json");
-  assert.deepEqual(v.build, { name: "demo-build", record: path, written: true, ahpdHost: "vm-test", ahpdHostSource: "env", hostClass: "linux", expectedMin: 45, estimated: true, unconditioned: false });
+  assert.deepEqual(v.build, { name: "demo-build", record: path, written: true, ahpdHost: "vm-test", ahpdHostSource: "env", hostClass: LOCAL_CLS, expectedMin: 45, estimated: true, unconditioned: false });
   const rec = recordOf(e.builds, "demo-build");
   assert.deepEqual({ ...rec, started_at: "", last_progress_at: "" }, {
     name: "demo-build", lane: REGISTRY_LANE, room_chat_id: "room-1234", label: "demo-build", workdir: "",
-    log: `${REGISTRY_LANE} session ${session} on vm-test (${TARGET_D()}); artifact /home/builder/work/demo-DONE.md`,
+    log: `${REGISTRY_LANE} session ${session} on vm-test (${TARGET_D()}); artifact ${LOCAL_ART}`,
     session_name: "demo-build", state: "running", started_at: "", finished_at: null, exit_code: null, wrapper_pid: null,
     expected_min: 45, estimated: true, last_progress_at: "", last_signal: "registered", reported: false,
     done_condition: "DONE file exists and tests pass", unconditioned: false, note: "",
-    ahpd_session: session, artifact: "/home/builder/work/demo-DONE.md", ahpd_host: "vm-test", ahpd_host_source: "env",
+    ahpd_session: session, artifact: LOCAL_ART, ahpd_host: "vm-test", ahpd_host_source: "env",
     ahpd_target: TARGET_D(), registered_by: "ahp-devtunnel-cli spawn",
   });
   assert.match(rec.started_at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$/);
@@ -255,7 +264,7 @@ test("spawn + build block: record written in the registry schema, same action; -
 
 test("spawn + build block: expectedMin absent is stamped 60 with estimated:false", async () => {
   const e = env();
-  const { expectedMin: _m, ...b } = BUILD;
+  const { expectedMin: _m, ...b } = LOCAL_BUILD;
   const r = await run(e, spawnArgs(e.home, D(), specOf(b), ["--json"]), { [HOST_LABEL_ENV]: "vm-test" });
   assert.equal(r.exitCode, undefined, r.err);
   const rec = recordOf(e.builds, "demo-build");
@@ -278,13 +287,13 @@ test("host precedence end-to-end: tunnel name when via a tunnel; override beats 
   assert.equal(jsonOf(r).build.hostClass, "mac");
 
   e = env({ hostLabelFile: "box-from-config\n" });
-  r = await run(e, spawnArgs(e.home, D(), specOf(BUILD), ["--json"]));
+  r = await run(e, spawnArgs(e.home, D(), specOf(LOCAL_BUILD), ["--json"]));
   assert.equal(r.exitCode, undefined, r.err);
   assert.equal(recordOf(e.builds, "demo-build").ahpd_host, "box-from-config");
   assert.equal(recordOf(e.builds, "demo-build").ahpd_host_source, "config");
 
   e = env();
-  r = await run(e, spawnArgs(e.home, D(), specOf(BUILD), ["--json"]));
+  r = await run(e, spawnArgs(e.home, D(), specOf(LOCAL_BUILD), ["--json"]));
   assert.equal(r.exitCode, undefined, r.err);
   assert.equal(recordOf(e.builds, "demo-build").ahpd_host, hostname());
   assert.equal(recordOf(e.builds, "demo-build").ahpd_host_source, "hostname");
@@ -292,7 +301,7 @@ test("host precedence end-to-end: tunnel name when via a tunnel; override beats 
 
 test("an unrecognized host label is not an error (stamped as derived)", async () => {
   const e = env();
-  const r = await run(e, spawnArgs(e.home, D(), specOf(BUILD), ["--json"]), { [HOST_LABEL_ENV]: "some-unknown-rig-42" });
+  const r = await run(e, spawnArgs(e.home, D(), specOf(LOCAL_BUILD), ["--json"]), { [HOST_LABEL_ENV]: "some-unknown-rig-42" });
   assert.equal(r.exitCode, undefined, r.err);
   assert.equal(recordOf(e.builds, "demo-build").ahpd_host, "some-unknown-rig-42");
 });
@@ -317,10 +326,10 @@ test("spawn without a build block: build:null in --json and a positive build:nul
 // ---- refusals before any session ----
 
 test("artifact-family mismatch refuses the spawn before any session (both directions, direct and tunnel)", async () => {
-  // Direct loopback: the class is the local OS's (this host is linux),
-  // not the local label's spelling — a /Users artifact refuses.
+  // Direct loopback: the class is the local OS's, not the local label's
+  // spelling — an artifact in the FOREIGN family refuses.
   let e = env();
-  refusedNoSession(await run(e, spawnArgs(e.home, D(), specOf({ ...BUILD, artifact: "/Users/x/DONE.md" }), ["--json"]), { [HOST_LABEL_ENV]: "vm-test" }), e, /artifact \/Users\/x\/DONE\.md is a Mac path .*host "vm-test" \(env\) is linux-class/);
+  refusedNoSession(await run(e, spawnArgs(e.home, D(), specOf({ ...BUILD, artifact: FOREIGN_ART }), ["--json"]), { [HOST_LABEL_ENV]: "vm-test" }), e, LOCAL_CLS === "mac" ? /is not a Mac path .*host "vm-test" \(env\) is mac-class/ : /is a Mac path .*host "vm-test" \(env\) is linux-class/);
   e = env();
   refusedNoSession(await run(e, spawnArgs(e.home, D(), specOf({ ...BUILD, ahpdHost: "studio-mac" }), ["--json"])), e, /host "studio-mac" \(override\) is mac-class/);
   // Tunnel mode: the label comes from the picked tunnel, checked before any socket opens.
@@ -357,7 +366,7 @@ test("missing / empty doneCondition with a build block refuses before any I/O; e
     assert.equal(r.fetches, 0);
   }
   const e = env();
-  const r = await run(e, spawnArgs(e.home, D(), specOf({ ...BUILD, doneCondition: "none" }), ["--json"]), { [HOST_LABEL_ENV]: "vm-test" });
+  const r = await run(e, spawnArgs(e.home, D(), specOf({ ...LOCAL_BUILD, doneCondition: "none" }), ["--json"]), { [HOST_LABEL_ENV]: "vm-test" });
   assert.equal(r.exitCode, undefined, r.err);
   const rec = recordOf(e.builds, "demo-build");
   assert.equal(rec.done_condition, "none"); assert.equal(rec.unconditioned, true);
@@ -368,26 +377,26 @@ test("a registry name already running refuses before any session; a finished ent
   const e = env();
   mkdirSync(e.builds, { recursive: true });
   writeFileSync(join(e.builds, "demo-build.json"), JSON.stringify({ name: "demo-build", state: "running" }));
-  const r = await run(e, spawnArgs(e.home, D(), specOf(BUILD), ["--json"]), { [HOST_LABEL_ENV]: "vm-test" });
+  const r = await run(e, spawnArgs(e.home, D(), specOf(LOCAL_BUILD), ["--json"]), { [HOST_LABEL_ENV]: "vm-test" });
   assert.equal(r.exitCode, 1); assert.equal(jsonOf(r).error, "usage");
   assert.match(r.err, /already registered and running/);
   assert.equal(r.conns, 0); assert.equal(r.writes, 0);
   writeFileSync(join(e.builds, "demo-build.json"), JSON.stringify({ name: "demo-build", state: "done" }));
-  const ok = await run(e, spawnArgs(e.home, D(), specOf(BUILD), ["--json"]), { [HOST_LABEL_ENV]: "vm-test" });
+  const ok = await run(e, spawnArgs(e.home, D(), specOf(LOCAL_BUILD), ["--json"]), { [HOST_LABEL_ENV]: "vm-test" });
   assert.equal(ok.exitCode, undefined, ok.err);
   assert.equal(recordOf(e.builds, "demo-build").state, "running");
 });
 
 test("dry-run previews the registration (derived host, record path) and writes nothing", async () => {
   const e = env();
-  const r = await run(e, spawnArgs(e.home, D(), specOf(BUILD), ["--dry-run", "--json"]), { [HOST_LABEL_ENV]: "vm-test" });
+  const r = await run(e, spawnArgs(e.home, D(), specOf(LOCAL_BUILD), ["--dry-run", "--json"]), { [HOST_LABEL_ENV]: "vm-test" });
   assert.equal(r.exitCode, undefined, r.err);
-  assert.deepEqual(jsonOf(r).build, { name: "demo-build", record: join(e.builds, "demo-build.json"), ahpdHost: "vm-test", ahpdHostSource: "env", hostClass: "linux", written: false });
+  assert.deepEqual(jsonOf(r).build, { name: "demo-build", record: join(e.builds, "demo-build.json"), ahpdHost: "vm-test", ahpdHostSource: "env", hostClass: LOCAL_CLS, written: false });
   assert.equal(r.writes, 0);
   assert.equal(existsSync(e.builds), false);
   assert.equal(existsSync(join(e.home, SPAWN_LEDGER_FILE)), false);
   // A family mismatch is refused in dry-run too.
-  const bad = await run(e, spawnArgs(e.home, D(), specOf({ ...BUILD, artifact: "/Users/x/DONE.md" }), ["--dry-run", "--json"]), { [HOST_LABEL_ENV]: "vm-test" });
+  const bad = await run(e, spawnArgs(e.home, D(), specOf({ ...BUILD, artifact: FOREIGN_ART }), ["--dry-run", "--json"]), { [HOST_LABEL_ENV]: "vm-test" });
   assert.equal(bad.exitCode, 1); assert.equal(jsonOf(bad).error, "usage");
 });
 
@@ -396,7 +405,7 @@ test("dry-run previews the registration (derived host, record path) and writes n
 test("record-write failure after the session exists: exit non-zero with the session URI AND the write failure", async () => {
   const e = env();
   const blocker = tmpFiles({ "not-a-dir": "x" })["not-a-dir"]; // builds dir path is a file: mkdir/write fails
-  const r = await run(e, spawnArgs(e.home, D(), specOf(BUILD), ["--json"]), { [HOST_LABEL_ENV]: "vm-test", [BUILDS_DIR_ENV]: blocker });
+  const r = await run(e, spawnArgs(e.home, D(), specOf(LOCAL_BUILD), ["--json"]), { [HOST_LABEL_ENV]: "vm-test", [BUILDS_DIR_ENV]: blocker });
   assert.equal(r.exitCode, 1);
   assert.equal(r.writes, 1, "the session WAS created");
   const v = jsonOf(r);
@@ -409,7 +418,7 @@ test("record-write failure after the session exists: exit non-zero with the sess
   assert.match(r.err, /UNREGISTERED/);
   // Human mode: same facts on stderr, non-zero exit.
   const eh = env();
-  const h = await run(eh, spawnArgs(eh.home, D(), specOf(BUILD)), { [HOST_LABEL_ENV]: "vm-test", [BUILDS_DIR_ENV]: blocker });
+  const h = await run(eh, spawnArgs(eh.home, D(), specOf(LOCAL_BUILD)), { [HOST_LABEL_ENV]: "vm-test", [BUILDS_DIR_ENV]: blocker });
   assert.equal(h.exitCode, 1);
   assert.match(h.err, /WAS CREATED but its build record could not be written/);
 });
@@ -418,7 +427,7 @@ test("record-write failure after the session exists: exit non-zero with the sess
 
 test("spawn-send parity: record written before the first turn; build/ledger ride the result (settle timeout here)", async () => {
   const e = env();
-  const r = await run(e, spawnSendArgs(e.home, D(), specOf(BUILD), ["--timeout-ms", "700", "--json"]), { [HOST_LABEL_ENV]: "vm-test" });
+  const r = await run(e, spawnSendArgs(e.home, D(), specOf(LOCAL_BUILD), ["--timeout-ms", "700", "--json"]), { [HOST_LABEL_ENV]: "vm-test" });
   // The fake host never settles the turn: exit 2 timeout, facts still carried.
   assert.equal(r.exitCode, 2, r.err);
   const v = jsonOf(r);
@@ -447,14 +456,14 @@ test("spawn-send parity: doneCondition and artifact-family refusals create no se
   e = env();
   refusedNoSession(await run(e, spawnSendArgs(e.home, D(), specOf({ ...BUILD, ahpdHost: "studio-mac" }), ["--json"])), e, /is mac-class/);
   e = env();
-  const ok = await run(e, spawnSendArgs(e.home, D(), specOf({ ...BUILD, doneCondition: "none" }), ["--timeout-ms", "700", "--json"]), { [HOST_LABEL_ENV]: "vm-test" });
+  const ok = await run(e, spawnSendArgs(e.home, D(), specOf({ ...LOCAL_BUILD, doneCondition: "none" }), ["--timeout-ms", "700", "--json"]), { [HOST_LABEL_ENV]: "vm-test" });
   assert.equal(ok.exitCode, 2, ok.err);
   assert.equal(recordOf(e.builds, "demo-build").unconditioned, true);
 });
 
 test("an empty build.label stamps the build name on the record", async () => {
   const e = env();
-  const r = await run(e, spawnArgs(e.home, D(), specOf({ ...BUILD, label: "" }), ["--json"]), { [HOST_LABEL_ENV]: "vm-test" });
+  const r = await run(e, spawnArgs(e.home, D(), specOf({ ...LOCAL_BUILD, label: "" }), ["--json"]), { [HOST_LABEL_ENV]: "vm-test" });
   assert.equal(r.exitCode, undefined, r.err);
   assert.equal(recordOf(e.builds, "demo-build").label, "demo-build");
 });
@@ -568,7 +577,7 @@ test("preflight before consumption: a policy class refusal burns neither ticket 
 test("spawn-send parity: record-write failure stops before the first turn and reports both facts", async () => {
   const e = env();
   const blocker = tmpFiles({ "not-a-dir": "x" })["not-a-dir"];
-  const r = await run(e, spawnSendArgs(e.home, D(), specOf(BUILD), ["--json"]), { [HOST_LABEL_ENV]: "vm-test", [BUILDS_DIR_ENV]: blocker });
+  const r = await run(e, spawnSendArgs(e.home, D(), specOf(LOCAL_BUILD), ["--json"]), { [HOST_LABEL_ENV]: "vm-test", [BUILDS_DIR_ENV]: blocker });
   assert.equal(r.exitCode, 1);
   const v = jsonOf(r);
   assert.equal(v.error, "registration-failed");
