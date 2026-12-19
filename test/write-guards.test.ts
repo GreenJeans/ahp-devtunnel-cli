@@ -9,7 +9,7 @@ import type { SessionState } from "@microsoft/agent-host-protocol";
 import { createTunnelTransportFactory } from "../src/tunnel-transport.js";
 import type { WriteGate } from "../src/capability.js";
 import { CanaryError, dispatchPrompt, planPrompt, resolveAgentSelection } from "../src/prompt.js";
-import { GateFilesError, withWriteFlag } from "../src/gate-files.js";
+import { GateFilesError, flagContent, withWriteFlag } from "../src/gate-files.js";
 import { loadTokens, saveTokens } from "../src/token-store.js";
 import { Secret } from "../src/github-device-auth.js";
 import type { ConnectTarget } from "../src/devtunnels-client.js";
@@ -107,9 +107,9 @@ test("withWriteFlag: fn throw still removes the flag", async () => {
   assert.equal(existsSync(join(dir, ".write-enabled")), false);
 });
 
-test("withWriteFlag: refuses to stomp an existing flag and never runs fn", async () => {
+test("withWriteFlag: refuses to stomp an existing live-pid flag and never runs fn", async () => {
   const dir = tmp("ahp-flag-");
-  writeFileSync(join(dir, ".write-enabled"), "");
+  writeFileSync(join(dir, ".write-enabled"), flagContent("live-owner", process.pid));
   let ran = false;
   await assert.rejects(withWriteFlag(dir, async () => { ran = true; }), GateFilesError);
   assert.equal(ran, false);

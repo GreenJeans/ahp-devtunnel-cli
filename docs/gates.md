@@ -148,7 +148,12 @@ A live run then does the following:
    or the answer does not fit it (unknown option or question, wrong
    shape).
 3. Raises `.write-enabled`. If a `.write-enabled` file is already
-   present, it refuses and leaves that file alone.
+   present, it refuses and leaves that file alone — unless the file is
+   empty or names a process on this host that no longer exists; such a
+   stale flag is taken over and a `lock-takeover` line (stderr and
+   action log) names its prior state. A flag held by a live process, or
+   one whose holder cannot be checked (no pid recorded, another host),
+   is never taken.
 4. Re-reads the gate. Aborts if it closed or its fingerprint changed
    since the canary.
 5. Opens the write gate for exactly that chat on this connection and

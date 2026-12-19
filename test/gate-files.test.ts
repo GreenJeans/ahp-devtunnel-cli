@@ -2,7 +2,7 @@ import { test } from "node:test"; import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs"; import { tmpdir } from "node:os"; import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { GateFilesError, withSendGate, withSpawnGate, withWriteFlag, withWriteGateFiles } from "../src/gate-files.js";
+import { GateFilesError, flagContent, withSendGate, withSpawnGate, withWriteFlag, withWriteGateFiles } from "../src/gate-files.js";
 import { loadWriteGate } from "../src/capability.js";
 
 const SESSION_URI = "ahp-session:/3702c2a9-1071-4730-b12e-249236646373";
@@ -34,9 +34,9 @@ test("gate files: already-listed session is not duplicated or removed", async ()
   assert.equal(readFileSync(join(dir, ".write-sessions"), "utf8"), `${SESSION_URI}\n`);
 });
 
-test("gate files: refuses to stomp an existing .write-enabled", async () => {
+test("gate files: refuses to stomp an existing .write-enabled held by a live pid", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ahp-send-"));
-  writeFileSync(join(dir, ".write-enabled"), "");
+  writeFileSync(join(dir, ".write-enabled"), flagContent("live-owner", process.pid));
   await assert.rejects(withWriteGateFiles(dir, SESSION_URI, async () => "never"),
     (e: unknown) => e instanceof GateFilesError && /\.write-sessions/.test(e.message) && /permanent allowlist entry/.test(e.message),
     "the refusal names the .write-sessions cleanup a stale flag needs alongside it");
