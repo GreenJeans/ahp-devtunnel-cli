@@ -9,6 +9,7 @@ import { AGENT_HOST_PORT, type ConnectTarget } from "./devtunnels-client.js";
 import { chooseInstanceId, gatewayOpenRequest, parseAck, parseInventory, GatewayTimeout, type SelectedEndpoint } from "./tunnel-gateway.js";
 import { assertAllowed, type WriteGate } from "./capability.js";
 import { assertConnected } from "./connection.js";
+import { WireLog } from "./wire.js";
 
 export type { HostTransportFactory };
 
@@ -16,7 +17,7 @@ export class TunnelTransport implements AhpTransport {
   private inbox: TransportFrame[] = [];
   private waiters: { resolve: (v: TransportFrame | null) => void; reject: (e: unknown) => void }[] = [];
   private error: Error | null = null; private closed = false;
-  constructor(private ws: WebSocket, prequeued: string[] = [], private writeGate?: WriteGate) {
+  constructor(private ws: WebSocket, prequeued: string[] = [], private writeGate?: WriteGate, private wire?: WireLog) {
     for (const t of prequeued) this.deliver({ kind: "text", text: t });
     ws.on("message", (data: WebSocket.RawData) => this.deliver({ kind: "text", text: data.toString() }));
     ws.on("error", () => { this.error = new Error("websocket error"); this.drainErr(this.error); });
@@ -31,6 +32,7 @@ export class TunnelTransport implements AhpTransport {
     if (this.closed) throw new Error("transport closed");
     if (this.error) throw this.error;
     this.ws.send(typeof message === "string" ? message : JSON.stringify(message));
+    this.wire?.log("out", message); // after the send: the log records frames that actually left
   }
   recv(): Promise<TransportFrame | null> {
     if (this.error) return Promise.reject(this.error);
@@ -40,12 +42,12 @@ export class TunnelTransport implements AhpTransport {
   }
   close(): Promise<void> { try { this.ws.close(); } catch { /* best effort */ } return Promise.resolve(); }
   get bufferedAmount(): number { return this.ws.bufferedAmount; }
-  private deliver(f: TransportFrame) { const w = this.waiters.shift(); if (w) w.resolve(f); else this.inbox.push(f); }
+  private deliver(f: TransportFrame) { if (f.kind === "text") this.wire?.log("in", f.text); const w = this.waiters.shift(); if (w) w.resolve(f); else this.inbox.push(f); }
   private drainNull() { const w = this.waiters; this.waiters = []; w.forEach((x) => x.resolve(null)); }
   private drainErr(e: Error) { const w = this.waiters; this.waiters = []; w.forEach((x) => x.reject(e)); }
 }
 
-export interface OpenOptions { instanceId?: string; timeoutMs?: number; agentHostPort?: number; proxyUrl?: string | null; flagPath?: string; writeGate?: WriteGate; }
+export interface OpenOptions { instanceId?: string; timeoutMs?: number; agentHostPort?: number; proxyUrl?: string | null; flagPath?: string; writeGate?: WriteGate; /** --wire <file>: append every frame (redacted, src/wire.ts) to this file. */ wireFile?: string; }
 export function proxyAgentFor(url: string, override?: string | null): HttpsProxyAgent<string> | undefined {
   let host = "";
   try { host = new URL(url).hostname; } catch { /* fall through */ }
@@ -89,7 +91,7 @@ export async function openTunnelTransport(target: ConnectTarget, opts: OpenOptio
     // but transport construction is synchronous next, and queued is drained via prequeued only for
     // frames captured before construction. To avoid a gap, remove the phase listener.
     ws.removeAllListeners("message");
-    return { transport: new TunnelTransport(ws, queued, opts.writeGate), selected: null };
+    return { transport: new TunnelTransport(ws, queued, opts.writeGate, opts.wireFile ? new WireLog(opts.wireFile) : undefined), selected: null };
   }
   try {
     const invText = await withTimeout(invP, timeoutMs, "gateway inventory");
@@ -99,7 +101,7 @@ export async function openTunnelTransport(target: ConnectTarget, opts: OpenOptio
     const ackText = await withTimeout(ackP, timeoutMs, "gateway selection acknowledgement");
     const selected = parseAck(ackText);
     ws.removeAllListeners("message");
-    return { transport: new TunnelTransport(ws, queued, opts.writeGate), selected };
+    return { transport: new TunnelTransport(ws, queued, opts.writeGate, opts.wireFile ? new WireLog(opts.wireFile) : undefined), selected };
   } catch (e) { try { ws.close(); } catch { /* noop */ } throw e; }
 }
 function withTimeout<T>(p: Promise<T>, ms: number, step: string): Promise<T> {

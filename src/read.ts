@@ -20,6 +20,10 @@ export interface SessionRead {
   /** Allowlisted customization / MCP-server view (names + status only). */
   customizations: ContextEntry[];
   mcpServers: ContextEntry[];
+  /** Config in force (P2): the session's config values + the config
+   *  schema's keys, as the host reports them in session state; null
+   *  when the host reported no config. Surfaced by `read --full`. */
+  config: { values: Record<string, unknown>; schemaKeys: string[] } | null;
 }
 
 /** Fetch all retained turns for one session (fetchTurns pagination until
@@ -48,7 +52,9 @@ export async function fetchSessionTurns(client: AhpClient, sessionUri: string): 
       }
     }
     const ctx = projectSessionContext(sessionTracker.state);
-    return { sessionUri, title: sessionState.title ?? null, chatUri, turns, customizations: ctx.customizations, mcpServers: ctx.mcpServers };
+    const cfg = (sessionState as { config?: { values?: Record<string, unknown>; schema?: { properties?: Record<string, unknown> } } }).config;
+    const config = cfg ? { values: cfg.values ?? {}, schemaKeys: Object.keys(cfg.schema?.properties ?? {}).sort() } : null;
+    return { sessionUri, title: sessionState.title ?? null, chatUri, turns, customizations: ctx.customizations, mcpServers: ctx.mcpServers, config };
   } finally {
     await chatTracker?.close().catch(() => {});
     await sessionTracker.close().catch(() => {});

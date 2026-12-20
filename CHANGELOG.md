@@ -2,6 +2,74 @@
 
 ## Unreleased
 
+### Steal round: export, customizations + toggle, --wire, changes, exec
+
+- **`export <session>` (READ)** — the whole session as one document:
+  session state (status, provider, config in force, customizations)
+  plus every retained chat turn, in order. `--format json` emits the
+  structured record (and is the run's one JSON value under `--json`);
+  `--format md` (default) renders a human document whose header block
+  carries the session URI, the host scope, the export time, and a
+  state digest (sha256 of the canonical state portion) for citing in
+  findings/DONE docs. `--out <file>` writes instead of printing.
+- **`customizations` (READ)** — without `--session`, the host's
+  agent-level customization catalogue (containers + children,
+  enablement, load state), merged across agents the way the mobile
+  picker merges (first agent wins an id collision; a session's rows
+  win over the catalogue's by id). With `--session`, that session's
+  customization set. Effective enablement is resolved down the tree
+  (a child of an off container is off). Human output: one line per
+  entry — container/leaf, type, id, on/off, clipped description.
+- **`toggle <sessionUri> <customizationId> [--off]` (WRITE — the
+  round's only write)** — dispatch `session/customizationToggled` with
+  the full replacement enablement array computed from a prior read:
+  the protocol replaces ALL prior decisions, so the replacement leads
+  with a session-scoped decision and preserves existing
+  global/workspace decisions underneath (an existing leading session
+  decision flips in place). Gates, archive-shaped: a keyed ticket in
+  the new `toggle` domain over the full envelope `{v, command,
+  hostScope, sessionUri, customizationId, enabled}` (host-bound by
+  construction), the write flag, and the session allowlist — all
+  checked before any network I/O; canary refusals for an unknown id or
+  an entry already in the target effective state; verified by reading
+  the effective state back, and a mismatch fails the run.
+  `--dry-run` connects, plans, and mints the ticket.
+- **`--wire <file>` (global, all connect paths)** — append every
+  protocol frame, both directions, as JSON lines `{at, dir, frame}`.
+  Frames are redacted BEFORE anything touches disk: `authenticate`
+  params are replaced wholesale, credential-named keys (token,
+  authorization, secret, password, api key, …) are scrubbed at any
+  depth, Bearer string values are scrubbed, and an unparseable frame
+  is recorded as `{unparseable, bytes}` — its bytes never reach the
+  file. A test pins that a token never reaches the file in clear.
+- **`changes <session> [--file <path>]` (READ)** — list the session's
+  changesets (scope, files, per-file state: added/modified/deleted/
+  renamed, diff counts, reviewed flag). `--file` prints one file's
+  content as the host serves it (after side; before side for a
+  deletion; binary reported, not dumped). Review-marking and commit
+  are deliberately not exposed; templated (per-turn) changesets are
+  listed from the catalogue but not expanded.
+- **`exec <text> [--agent <uri>] [--model <id>]`** — one-shot
+  question: spawn a session, send one turn, wait for settle, print the
+  reply + session URI, then archive the session (the protocol has no
+  delete verb — archive is the dispose; the help text says so).
+  Composes the spawn-send machinery; the spawn-send ticket covers the
+  whole composite (no new ticket domain). A settle timeout fails the
+  run and leaves the session unarchived, named in the error.
+- **Polish — grouped help (P1):** top-level help groups the verbs
+  (Sessions / Turns / Answering / Harness / Hosts) with a catch-all
+  "Other" group, so a new verb can never silently vanish from help.
+  Per-verb help is unchanged.
+- **Polish — `read --full` (P2):** adds the session's config in force
+  to the read result — the config value keys set and the config
+  schema's keys, as session state reports them. Default `read` output
+  is unchanged.
+- **Polish — list scanability (P3):** session-listing rows (`sessions`,
+  `sessions --blocked`, `state`) gain a status glyph (○ idle, ●
+  working, ◑ needs-input, ✖ error, ▣ archived) and `state` ages render
+  relatively (45s/12m/3h/2d) instead of raw seconds. No fields removed;
+  `--json` shapes untouched.
+
 ### Session event surface: `events`, `state`, all-chats gates, `registry-advance`
 
 Session truth comes from the host's own events and state, first-hand. All

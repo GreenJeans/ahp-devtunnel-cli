@@ -31,7 +31,7 @@
  *  subscribe) unless `verifyArchived` is set. */
 import type { SessionSummary } from "@microsoft/agent-host-protocol";
 import type { AhpClient } from "@microsoft/agent-host-protocol/client";
-import { decodeStatus, type AhpStatus } from "./map-session.js";
+import { decodeStatus, relativeAge, statusGlyph, type AhpStatus } from "./map-session.js";
 import { readSessionFacts, type SessionFacts } from "./session-events.js";
 import { mapLimit } from "./session-status.js";
 
@@ -224,11 +224,12 @@ export function formatStateRow(r: StateRow): string {
     r.waiting.count ? `waiting=${r.waiting.count}` : "",
     r.turnInFlight ? `turns=${r.turnsInFlight.length}` : "",
     `last=${r.lastEvent.kind}@${r.lastEvent.at ?? "?"}(${r.lastEvent.atSource})`,
-    r.lastEventAgeSec !== null ? `age=${r.lastEventAgeSec}s` : "",
+    r.lastEventAgeSec !== null ? `age=${relativeAge(r.lastEventAgeSec * 1000)}` : "",
     r.terminal.disagree ? "ARCHIVED-DISAGREE" : "",
     r.readError ? `readError=${JSON.stringify(r.readError)}` : "",
   ].filter(Boolean).join(" ");
-  return `${flags} ${r.session} title=${JSON.stringify(r.title ?? "")}`;
+  const glyph = statusGlyph({ ahpStatus: r.activity, isRead: r.waiting.count > 0, isArchived: r.terminal.archived });
+  return `${glyph} ${flags} ${r.session} title=${JSON.stringify(r.title ?? "")}`;
 }
 
 /** The `now` view (state --now): everything moving or blocked, host-sourced,

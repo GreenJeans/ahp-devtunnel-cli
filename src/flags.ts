@@ -13,6 +13,10 @@ export interface CommandFlags {
   usage: string;
   /** Extra text for `help <command>` / `<command> --help` (after the usage line). */
   notes?: string;
+  /** Non-flag arguments the command takes (default 0: any stray
+   *  positional is a usage error). `toggle` takes <sessionUri>
+   *  <customizationId>; `exec` takes <text>. */
+  positionals?: number;
 }
 
 const T = "--tunnel";
@@ -25,8 +29,11 @@ const T = "--tunnel";
  *  the --url rule in validateFlags rather than repeated in each
  *  command's bools; each use is recorded in the action log. `health`
  *  is the one exception: it takes no --url (its targets are rigs), so
- *  it lists the flag in its own bools for its per-rig binding check. */
-const HOST = [T, "--url", "--token-file"] as const;
+ *  it lists the flag in its own bools for its per-rig binding check.
+ *  Every host command also takes --wire <file>: append every protocol
+ *  frame (both directions, credentials redacted — src/wire.ts) to the
+ *  file as JSON lines. */
+const HOST = [T, "--url", "--token-file", "--wire"] as const;
 const TGT = "(--tunnel <name|id> | --url <ws(s)://host:port> [--token-file <path>])";
 const TGT_OPT = "[--tunnel <name|id> | --url <ws(s)://host:port> [--token-file <path>]]";
 const ATTACH = ["--attach-file", "--attach-sha256"] as const;
@@ -36,7 +43,7 @@ export const COMMANDS: Record<string, CommandFlags> = {
   auth: { values: [], bools: [], usage: "ahp-devtunnel-cli auth" },
   hosts: { values: [], bools: ["--json"], usage: "ahp-devtunnel-cli hosts [--json]" },
   health: {
-    values: ["--token-file"], bools: ["--rigs-only", "--allow-host-mismatch", "--json"], usage: "ahp-devtunnel-cli health [--rigs-only] [--token-file <path>] [--allow-host-mismatch] [--json]",
+    values: ["--token-file", "--wire"], bools: ["--rigs-only", "--allow-host-mismatch", "--json"], usage: "ahp-devtunnel-cli health [--rigs-only] [--token-file <path>] [--allow-host-mismatch] [--wire <file>] [--json]",
     notes: [
       "Prints the state-directory roll-up first (target policy, read-only latch, kill switch, recent action-log outcomes), then probes:",
       "  tunnels  every agent-host Dev Tunnel on the account, or only the target policy's tunnels when a policy is in force;",
@@ -75,7 +82,7 @@ export const COMMANDS: Record<string, CommandFlags> = {
   probe: { values: [...HOST], bools: ["--json"], usage: `ahp-devtunnel-cli probe ${TGT_OPT} [--json]` },
   sync: { values: [...HOST], bools: ["--dry-run", "--json"], usage: `ahp-devtunnel-cli sync --dry-run ${TGT_OPT} [--json]` },
   enrich: { values: [...HOST, "--sessions-file", "--out"], bools: ["--json"], usage: `ahp-devtunnel-cli enrich ${TGT_OPT} [--sessions-file <path>] [--out <path>] [--json]` },
-  read: { values: [...HOST, "--session", "--turns", "--out"], bools: ["--json"], usage: `ahp-devtunnel-cli read ${TGT} --session <ahp-session:/…> [--turns <n>] [--out <path>] [--json]` },
+  read: { values: [...HOST, "--session", "--turns", "--out"], bools: ["--full", "--json"], usage: `ahp-devtunnel-cli read ${TGT} --session <ahp-session:/…> [--turns <n>] [--out <path>] [--full] [--json]`, notes: "--full adds the session's config in force to the result: the config value keys set and the config schema's keys, as the host reports them in session state." },
   fanout: { values: [...HOST, "--anchor"], bools: ["--json"], usage: `ahp-devtunnel-cli fanout ${TGT} --anchor <ahp-session:/…> [--json]` },
   models: { values: [...HOST], bools: ["--json"], usage: `ahp-devtunnel-cli models ${TGT} [--json]` },
   agents: { values: [...HOST, "--session"], bools: ["--json"], usage: `ahp-devtunnel-cli agents ${TGT} [--session <uri>] [--json]` },
@@ -168,6 +175,31 @@ export const COMMANDS: Record<string, CommandFlags> = {
     values: [...HOST, "--spec-file", "--text-file", "--ticket-sha256", "--confirm-sha256", "--timeout-ms", ...ATTACH, ...MODEL], bools: ["--dry-run", "--json"],
     usage: `ahp-devtunnel-cli spawn-send ${TGT} --spec-file <path> --text-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run] [--json]  (agent: set "agent" in the spec JSON)`,
   },
+  export: {
+    values: [...HOST, "--session", "--format", "--out"], bools: ["--json"],
+    usage: `ahp-devtunnel-cli export ${TGT} --session <ahp-session:/…> [--format json|md] [--out <path>] [--json]`,
+    notes: "READ tier. The whole session as one document: session state (status, provider, config in force, customizations) + chat turns in order. --format json = the structured record; md (default) = a human document with a header block (session URI, host scope, exported-at, state digest). Prints to stdout unless --out names a file. Under --json the run's one JSON value is the export record itself.",
+  },
+  customizations: {
+    values: [...HOST, "--session"], bools: ["--json"],
+    usage: `ahp-devtunnel-cli customizations ${TGT} [--session <ahp-session:/…>] [--json]`,
+    notes: "READ tier. Without --session: the host's agent-level customization catalogue (containers + children, enablement, load state), merged across agents the way the mobile picker merges (first agent wins an id collision). With --session: that session's customization set. Human output: one line per entry — container/leaf, type, id, on/off, one-line description.",
+  },
+  toggle: {
+    values: [...HOST, "--confirm-sha256"], bools: ["--off", "--dry-run", "--json"], positionals: 2,
+    usage: `ahp-devtunnel-cli toggle ${TGT} <sessionUri> <customizationId> [--off] --confirm-sha256 <ticket> [--dry-run] [--json]`,
+    notes: "WRITE tier — the steal round's only write. Turn one customization on in a session (or off, with --off) via session/customizationToggled. The protocol replaces the entry's WHOLE enablement decision list, so the replacement is computed from a prior read (a leading session-scoped decision; existing global/workspace decisions are preserved underneath). Gates: keyed ticket in the toggle domain over the full envelope (host scope, session, customization id, target state), the write flag, and the session allowlist; canary-checked (unknown id, or already in the target state, refuses); verified by reading the effective state back — a mismatch fails the run. Mint the ticket with --dry-run (no connection is made).",
+  },
+  changes: {
+    values: [...HOST, "--session", "--file"], bools: ["--json"],
+    usage: `ahp-devtunnel-cli changes ${TGT} --session <ahp-session:/…> [--file <path>] [--json]`,
+    notes: "READ tier. List the session's changesets (scope, files, per-file state). --file <path> prints one file's content as the host serves it (the after side; the before side for a deletion; binary content is reported, not dumped). Review-marking and commit are protocol operations this verb deliberately does not expose. Templated changesets (per-turn) are listed from the catalogue but not expanded.",
+  },
+  exec: {
+    values: [...HOST, "--ticket-sha256", "--confirm-sha256", "--timeout-ms", "--agent", ...MODEL], bools: ["--dry-run", "--json"], positionals: 1,
+    usage: `ahp-devtunnel-cli exec ${TGT} <text> [--agent <ahp-agent:/…>] [--model <id>] --ticket-sha256 <ticket> [--confirm-sha256 <digest>] [--timeout-ms <ms>] [--dry-run] [--json]`,
+    notes: "One-shot question: spawn a session, send <text> as one turn, wait for the turn to settle, print the reply + the session URI, then ARCHIVE the session (the protocol has no delete verb — archive is the dispose). Composes the spawn-send machinery; the spawn-send ticket covers the whole composite (spec + text digests; a policy-mode host also requires --confirm-sha256). If the turn does not settle in time the run fails and the session is left unarchived, named in the error.",
+  },
   // Cross-developer lane verbs (local lane workspace; no host connection). See docs/lanes.md.
   "lane-init": { values: ["--root", "--config-file"], bools: ["--json"], usage: "ahp-devtunnel-cli lane-init --root <dir> --config-file <path> [--json]" },
   "lane-open": { values: ["--root"], bools: ["--json"], usage: "ahp-devtunnel-cli lane-open --root <dir> [--json]" },
@@ -189,6 +221,21 @@ export const COMMANDS: Record<string, CommandFlags> = {
   "lane-render": { values: ["--root", "--corr-id"], bools: ["--json"], usage: "ahp-devtunnel-cli lane-render --root <dir> --corr-id <id> [--json]" },
 };
 
+/** Top-level help grouping (P1): verbs grouped by what they operate
+ *  on, one line each. generalUsage renders these groups in order and
+ *  appends an "Other" group for any command not listed here, so a new
+ *  verb can never silently vanish from help. */
+export const COMMAND_GROUPS: readonly { name: string; commands: readonly string[] }[] = [
+  { name: "Sessions", commands: ["state", "sessions", "export", "archive", "toggle"] },
+  { name: "Turns", commands: ["prompt", "send", "steer", "spawn", "spawn-send", "exec", "wait", "watch"] },
+  { name: "Answering", commands: ["gates", "answer", "attend"] },
+  { name: "Harness", commands: ["models", "agents", "customizations", "changes", "read", "fanout", "term", "events", "registry-advance"] },
+  { name: "Hosts", commands: ["auth", "hosts", "probe", "sync", "enrich", "health", "bind-token", "connect", "disconnect", "connection"] },
+  // This package only: the lane verbs are grouped here so the
+  // table covers every command in COMMANDS.
+  { name: "Lane", commands: ["lane-init", "lane-open", "lane-status", "lane-post", "lane-propose", "lane-leg", "lane-sync", "lane-receipts", "lane-audit", "lane-attestation-post", "lane-revocation-post", "lane-render"] },
+];
+
 export class FlagError extends Error {
   constructor(message: string, readonly usage: string) { super(message); this.name = "FlagError"; }
 }
@@ -202,9 +249,14 @@ export function validateFlags(cmd: string, rest: readonly string[]): void {
   if (!Object.hasOwn(COMMANDS, cmd)) return;
   const spec = COMMANDS[cmd];
   const seen = new Set<string>();
+  let positionals = 0;
   for (let i = 0; i < rest.length; i++) {
     const tok = rest[i];
-    if (!isFlag(tok)) throw new FlagError(`unexpected argument: ${JSON.stringify(tok)}`, spec.usage);
+    if (!isFlag(tok)) {
+      positionals++;
+      if (positionals > (spec.positionals ?? 0)) throw new FlagError(`unexpected argument: ${JSON.stringify(tok)}`, spec.usage);
+      continue;
+    }
     const name = tok.includes("=") ? tok.slice(0, tok.indexOf("=")) : tok;
     if (tok.includes("=")) throw new FlagError(`use "${name} <value>", not "${tok}"`, spec.usage);
     if (seen.has(name)) throw new FlagError(`${name} given more than once`, spec.usage);
