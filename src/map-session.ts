@@ -17,6 +17,31 @@ export function decodeStatus(status: number): DecodedStatus {
   else ahpStatus = "unknown";
   return { ahpStatus, isRead, isArchived };
 }
+
+/** Status glyph (P3, ahpc-style scanability): one character per
+ *  decoded status, prefixed to human session-list rows. JSON shapes
+ *  are untouched — this is display only. */
+export function statusGlyph(s: DecodedStatus): string {
+  if (s.isArchived) return "▣";
+  switch (s.ahpStatus) {
+    case "idle": return "○";
+    case "in_progress": return "●";
+    case "input_needed": return "◑";
+    case "error": return "✖";
+    default: return "?";
+  }
+}
+
+/** Compact relative age: 45s, 12m, 3h, 2d (negative clamps to 0s). */
+export function relativeAge(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h`;
+  return `${Math.floor(hr / 24)}d`;
+}
 export interface HostRef { tunnelId: string; name: string; }
 export interface MappedSession {
   externalKey: string; host: string; hostTunnelId: string; sessionUri: string;

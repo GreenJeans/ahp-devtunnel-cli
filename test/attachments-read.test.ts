@@ -24,7 +24,7 @@ test("formatTurns: full text, lastN slicing, input-request block", () => {
       { userText: "second ask", agentText: "", openInputText: "which one?" },
       { userText: "", agentText: "final report\nline two", openInputText: null },
     ],
-    customizations: [], mcpServers: [],
+    customizations: [], mcpServers: [], config: null,
   };
   const all = formatTurns(read);
   assert.match(all, /turns: 3 of 3/);

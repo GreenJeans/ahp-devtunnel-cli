@@ -555,7 +555,7 @@ test("--json success shape: exactly one value with the roll-up; human text on st
 
 test("help: health documents --rigs-only, --token-file, and that one token goes as Bearer to every rig", async () => {
   const r = await run(home(), ["help", "health"]);
-  assert.match(r.out, /^Usage: ahp-devtunnel-cli health \[--rigs-only\] \[--token-file <path>\] \[--allow-host-mismatch\] \[--json\]/);
+  assert.match(r.out, /^Usage: ahp-devtunnel-cli health \[--rigs-only\] \[--token-file <path>\] \[--allow-host-mismatch\] \[--wire <file>\] \[--json\]/);
   assert.match(r.out, /checked against its host binding \(bind-token\) per rig/);
   assert.match(r.out, /Authorization: Bearer to EVERY rig probed — with\nno policy in force that is every AHP_HEALTH_RIGS host/);
   assert.match(r.out, /a ws:\/\/ rig naming a host name is reported as an error on that rig's own line/);

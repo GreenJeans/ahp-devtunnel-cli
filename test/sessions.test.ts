@@ -279,7 +279,7 @@ test("sessions --blocked: one call, includes the build:null ledger spawn, exclud
   assert.deepEqual([...new Set(r.frames)].sort(), ["listSessions", "subscribe", "unsubscribe"]);
   // Human form: one line per blocked session with dwell.
   const hr = await run(h, ["sessions", ...D(), "--blocked"]);
-  const lines = hr.out.split("\n").filter((l) => l.startsWith("blocked "));
+  const lines = hr.out.split("\n").filter((l) => l.includes(" blocked "));
   assert.equal(lines.length, 2);
   for (const l of lines) assert.match(l, /dwell=\d+s \(first-seen\) .*answerer=(attend|human)/);
   assert.match(hr.out, /enumeration=listed\+ledger sessions=5 blocked=2/);

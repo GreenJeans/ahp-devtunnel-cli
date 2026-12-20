@@ -21,9 +21,11 @@ export const WRITE_METHODS = new Set(["dispatchAction"]);
  *  turnCancelled (stop-and-send), and session/isArchivedChanged
  *  (archive/unarchive), chat/inputCompleted (answer an input request) and
  *  chat/toolCallConfirmed (approve/deny a pending tool call) and
- *  session/titleChanged (the spawn label, on the just-created session). Same gate
+ *  session/titleChanged (the spawn label, on the just-created session) and
+ *  session/customizationToggled (toggle one customization's enablement in
+ *  a session; src/toggle.ts). Same gate
  *  for all: flag + exact target channel allowlist, per connection. */
-export const WRITE_ACTION_TYPES = new Set(["chat/turnStarted", "chat/pendingMessageSet", "chat/turnCancelled", "session/isArchivedChanged", "chat/inputCompleted", "chat/toolCallConfirmed", "session/titleChanged"]);
+export const WRITE_ACTION_TYPES = new Set(["chat/turnStarted", "chat/pendingMessageSet", "chat/turnCancelled", "session/isArchivedChanged", "chat/inputCompleted", "chat/toolCallConfirmed", "session/titleChanged", "session/customizationToggled"]);
 /** Spawn tier (2026-12-03, a one-off probe approval): `createSession` and
  *  `createChat`, only when the gate is enabled and the exact client-minted
  *  URIs are in the gate's channel set (createSession: params.channel;

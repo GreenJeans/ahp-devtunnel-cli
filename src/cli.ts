@@ -12,9 +12,13 @@ import { openTunnelTransport } from "./tunnel-transport.js";
 import { openDirectTransport } from "./direct-transport.js";
 import { assertTokenBinding, isLoopbackLiteral, parseDirectUrl, readTokenBinding, resolveDirectToken, tokenBindingPath, writeTokenBinding, TOKEN_ENV, type DirectTarget, type TokenBindingResult } from "./direct.js";
 import type { AhpTransport } from "@microsoft/agent-host-protocol/client";
-import { decodeStatus, mapSession, statusBreakdown, toSessionRecordArgs, type MappedSession } from "./map-session.js";
+import { decodeStatus, mapSession, statusBreakdown, statusGlyph, toSessionRecordArgs, type MappedSession } from "./map-session.js";
 import type { SessionState } from "@microsoft/agent-host-protocol";
-import { enrichSessions, type EnrichmentEntry } from "./enrich.js";
+import { collectTurnTexts, enrichSessions, type EnrichmentEntry } from "./enrich.js";
+import { flattenCustomizations, formatCustRow, mergeAgentCatalogues } from "./customizations.js";
+import { dispatchToggle, mintToggleTicket, planToggle, toggleTicketPreimage, type ToggleTicketEnvelope } from "./toggle.js";
+import { buildExport, renderExportMd } from "./export.js";
+import { readChangeFile, readChanges } from "./changes.js";
 import { loadTokens, saveTokens, freshAccessToken } from "./token-store.js";
 import { assertConnected, isDisconnected, setConnected, setDisconnected } from "./connection.js";
 import { loadWriteGate, type WriteGate } from "./capability.js";
@@ -32,7 +36,7 @@ import { consumeTicket, isTicketConsumed, mintTicket, verifyAndConsumeTicket, ve
 import { WAIT_TARGETS, waitForGate, waitForSessionStatus, type WaitTarget } from "./wait.js";
 import { collectFanout, formatFanout } from "./fanout.js";
 import { formatProbeLine } from "./probe.js";
-import { COMMANDS, FlagError, validateFlags } from "./flags.js";
+import { COMMAND_GROUPS, COMMANDS, FlagError, validateFlags } from "./flags.js";
 import { resolveStateDir, stateDir, statePath, stateReadPath } from "./state-dir.js";
 import { formatRollup, INVALID_RIG, resolveRigs, RIGS_ENV, stateRollup, type StateRollup } from "./health.js";
 import { GatewayTimeout } from "./tunnel-gateway.js";
@@ -41,7 +45,7 @@ import { formatWatchLine, runWatch, type WatchLine } from "./watch.js";
 import { DEFAULT_TERM_BYTES, DEFAULT_TERM_LINES, fetchTerminal, isTerminalUri, renderTerminal } from "./terminal.js";
 import type { EnrichCounts } from "./enrich.js";
 import { LANE_COMMANDS, runLaneCommand } from "./xdev/cli-xdev.js";
-import { assertExplicitTarget, assertNotLatched, assertTargetAllowed, assertUnambiguousPick, buildSendTicketEnvelope, checkHostBoundTicket, declaredHostFor, EnvelopeRefusal, hostBoundPreimage, hostScopeOf, loadTargetPolicy, MUTATING_COMMANDS, sendTicketPreimage, type DeclaredHost, type HostBound, type TargetPolicy, type TargetRef } from "./envelope.js";
+import { assertExplicitTarget, assertNotLatched, assertTargetAllowed, assertUnambiguousPick, buildSendTicketEnvelope, canonicalJson, checkHostBoundTicket, declaredHostFor, EnvelopeRefusal, hostBoundPreimage, hostScopeOf, loadTargetPolicy, MUTATING_COMMANDS, sendTicketPreimage, type DeclaredHost, type HostBound, type TargetPolicy, type TargetRef } from "./envelope.js";
 import { ActionAttempt, appendActionLog, type ActionResult } from "./action-log.js";
 import { DisconnectedError } from "./connection.js";
 import { CapabilityDeniedError } from "./capability.js";
@@ -112,6 +116,9 @@ function pick(list: TunnelInfo[], sel?: string): TunnelInfo {
  *  none), and the action-log record for this run (main() resets both). */
 let activePolicy: TargetPolicy | null = null;
 let attempt: ActionAttempt | undefined;
+/** --wire <file> for this run (set in dispatch): every transport opened
+ *  below appends its frames, redacted, to the file (src/wire.ts). */
+let activeWire: string | undefined;
 /** The target a command line names, without I/O; undefined when the
  *  targeting flags are invalid (resolveHost reports that). */
 function targetRefOf(rest: string[]): TargetRef | undefined {
@@ -259,7 +266,7 @@ async function runClient<T>(transport: AhpTransport, fn: (client: AhpClient, ini
 }
 /** Open a direct transport (kill-switch checked inside) and run fn. */
 async function withDirect<T>(host: Extract<HostSel, { kind: "direct" }>, gate: WriteGate | undefined, fn: (client: AhpClient, init: unknown) => Promise<T>): Promise<T> {
-  return runClient(await openDirectTransport(host.target, { token: host.token, writeGate: gate }), fn);
+  return runClient(await openDirectTransport(host.target, { token: host.token, writeGate: gate, wireFile: activeWire }), fn);
 }
 /** Resolve one online tunnel (or the direct host), open a transport (with
  *  the given writeGate, if any), initialize, run fn, always shut down.
@@ -275,7 +282,7 @@ async function withHost<T>(host: HostSel, gate: WriteGate | undefined, fn: (clie
   afterPick?.(tunnel);
   if (!isOnline(tunnel)) throw new CliError("host-error", `tunnel offline: ${tunnel.name}`);
   const target = await tunnels.resolveConnectTarget(token, tunnel);
-  const { transport } = await openTunnelTransport(target, { writeGate: gate });
+  const { transport } = await openTunnelTransport(target, { writeGate: gate, wireFile: activeWire });
   const client = new AhpClient(transport);
   try {
     client.connect();
@@ -288,12 +295,12 @@ async function withHost<T>(host: HostSel, gate: WriteGate | undefined, fn: (clie
  *  src/attend-follow.ts. READ tier: no write gate. The caller closes it. */
 async function openFollowConnection(host: HostSel, role = "attend-follow"): Promise<FollowConnection> {
   let transport: AhpTransport;
-  if (host.kind === "direct") transport = await openDirectTransport(host.target, { token: host.token });
+  if (host.kind === "direct") transport = await openDirectTransport(host.target, { token: host.token, wireFile: activeWire });
   else {
     const token = await access();
     const tunnel = pick(await tunnels.listAgentHostTunnels(token), host.sel);
     if (!isOnline(tunnel)) throw new CliError("host-error", `tunnel offline: ${tunnel.name}`);
-    transport = (await openTunnelTransport(await tunnels.resolveConnectTarget(token, tunnel), {})).transport;
+    transport = (await openTunnelTransport(await tunnels.resolveConnectTarget(token, tunnel), { wireFile: activeWire })).transport;
   }
   const client = new AhpClient(transport);
   const close = async () => { await client.shutdown().catch(() => {}); };
@@ -318,7 +325,7 @@ async function fetchSessions(host: HostSel): Promise<{ tunnel: HostLabel; sessio
 /** Sessions on one already-listed tunnel (no second list call). */
 async function tunnelSessions(token: Secret, tunnel: TunnelInfo): Promise<{ sessions: MappedSession[]; protocolVersion: string | undefined }> {
   const target = await tunnels.resolveConnectTarget(token, tunnel); // fresh connect token per connect
-  const { transport } = await openTunnelTransport(target);
+  const { transport } = await openTunnelTransport(target, { wireFile: activeWire });
   const client = new AhpClient(transport);
   try {
     client.connect();
@@ -389,7 +396,7 @@ async function cmdEnrich(rest: string[], out: Output): Promise<void> {
   for (const tunnel of targets) {
     if (!isOnline(tunnel)) { out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) — offline, skipped`); hosts.push({ host: tunnel.name, tunnelId: tunnel.tunnelId, online: false }); continue; }
     const target = await tunnels.resolveConnectTarget(token!, tunnel); // fresh connect token per connect
-    const { transport } = await openTunnelTransport(target);
+    const { transport } = await openTunnelTransport(target, { wireFile: activeWire });
     const client = new AhpClient(transport);
     try {
       client.connect();
@@ -425,7 +432,11 @@ async function cmdRead(rest: string[], out: Output): Promise<void> {
     const read = await fetchSessionTurns(client, sessionUri);
     const rendered = formatTurns(read, lastN);
     const shown = lastN !== undefined && lastN > 0 ? read.turns.slice(-lastN) : read.turns;
-    const summary = { session: read.sessionUri, title: read.title, chat: read.chatUri, totalTurns: read.turns.length, renderedTurns: shown.length, customizations: read.customizations, mcpServers: read.mcpServers };
+    const full = rest.includes("--full");
+    const summary = { session: read.sessionUri, title: read.title, chat: read.chatUri, totalTurns: read.turns.length, renderedTurns: shown.length, customizations: read.customizations, mcpServers: read.mcpServers, ...(full ? { config: read.config } : {}) };
+    if (full && !out.json) out.line(read.config
+      ? `config: values=[${Object.keys(read.config.values).sort().join(", ") || "none"}] schema=[${read.config.schemaKeys.join(", ") || "none"}]`
+      : "config: (host reported none)");
     if (outFile) {
       await writeCallerFile("--out", outFile, rendered);
       out.line(`${outFile}: ${read.turns.length} turns total, ${lastN ?? read.turns.length} rendered`);
@@ -1129,6 +1140,277 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
     }, registrationAfterPick(reg))));
   out.result(result);
 }
+/** Positional (non-flag) arguments of a command line, in order —
+ *  skipping each value flag's value. Only commands whose flag spec
+ *  declares `positionals` have any (validateFlags enforces the count). */
+function positionalsOf(cmd: string, rest: string[]): string[] {
+  const spec = COMMANDS[cmd];
+  const valueFlags = new Set(spec?.values ?? []);
+  const out: string[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    const tok = rest[i];
+    if (tok.startsWith("--")) { if (valueFlags.has(tok)) i++; continue; }
+    out.push(tok);
+  }
+  return out;
+}
+/** Session export (READ tier): the whole session as one document —
+ *  see src/export.ts. --format json emits the structured record (and is
+ *  the run's one JSON value under --json); md prints the human
+ *  document. --out writes the file in the requested format instead of
+ *  printing. */
+async function cmdExport(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const sessionUri = arg("--session"), format = arg("--format") ?? "md", outFile = arg("--out");
+  if (!hasTarget(rest) || !sessionUri || (format !== "json" && format !== "md")) {
+    throw usageError(`Usage: ${COMMANDS.export.usage}`, "export requires --tunnel or --url, --session, and --format json|md");
+  }
+  const host = await resolveHost(rest);
+  await withHost(host, undefined, async (client, tunnel) => {
+    const rec = await buildExport(client, sessionUri, scopeOf(host));
+    const rendered = format === "json" ? JSON.stringify(rec, null, 2) : renderExportMd(rec);
+    if (outFile) {
+      await writeCallerFile("--out", outFile, rendered);
+      out.line(`${outFile}: session export (${format}) turns=${rec.turns.length} stateDigest=${rec.stateDigest}`);
+      out.result({ session: sessionUri, host: tunnel.name, tunnelId: tunnel.tunnelId, format, out: outFile, stateDigest: rec.stateDigest, turns: rec.turns.length });
+      return;
+    }
+    if (out.json) { out.err(`session: ${sessionUri} — export (${format}), ${rec.turns.length} turns, stateDigest=${rec.stateDigest}`); out.result(rec); return; }
+    console.log(rendered);
+    out.result({ session: sessionUri, host: tunnel.name, tunnelId: tunnel.tunnelId, format, stateDigest: rec.stateDigest, turns: rec.turns.length });
+  });
+}
+/** Customization catalogue (READ tier): the session's set with
+ *  --session, else the host's agent-level catalogue merged across
+ *  agents (first agent wins an id collision — the mobile picker's
+ *  rule). See src/customizations.ts. */
+async function cmdCustomizations(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const sessionUri = arg("--session");
+  if (!hasTarget(rest)) throw usageError(`Usage: ${COMMANDS.customizations.usage}`, "customizations requires --tunnel or --url");
+  const host = await resolveHost(rest);
+  await withHost(host, undefined, async (client, tunnel) => {
+    if (sessionUri) {
+      const tracker = await subscribeTracker<SessionState>(client, sessionUri, (s, a) => sessionReducer(s, a as never));
+      if (!tracker) throw new CliError("host-error", `no session snapshot for ${sessionUri}`);
+      try {
+        const rows = flattenCustomizations(tracker.state.customizations);
+        out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} customizations=${rows.length}`);
+        for (const r of rows) out.line(formatCustRow(r));
+        out.result({ host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, customizations: rows });
+      } finally { await tracker.close().catch(() => {}); }
+      return;
+    }
+    const { result } = await client.subscribe("ahp-root://");
+    const root = (result as { snapshot: { state: { agents?: Array<{ customizations?: unknown[] }> } } }).snapshot.state;
+    const rows = mergeAgentCatalogues((root.agents ?? []).map((a) => a.customizations));
+    out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) agents=${(root.agents ?? []).length} customizations=${rows.length}`);
+    for (const r of rows) out.line(formatCustRow(r));
+    out.result({ host: tunnel.name, tunnelId: tunnel.tunnelId, session: null, customizations: rows });
+  });
+}
+/** Toggle one customization in one session (WRITE tier — the steal
+ *  round's only write; src/toggle.ts). Archive's gate shape: keyed
+ *  ticket over the full envelope (the envelope carries the host scope,
+ *  so the ticket is host-bound by construction), the write flag + the
+ *  session allowlist checked before any network I/O, canary plan,
+ *  dispatch, verify by read-back. --dry-run connects, plans, and mints
+ *  the ticket; it dispatches nothing. */
+async function cmdToggle(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const [sessionUri, customizationId] = positionalsOf("toggle", rest);
+  const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256");
+  const enabled = !rest.includes("--off");
+  if (!hasTarget(rest) || !sessionUri || !customizationId || (dryRun === (confirmSha !== undefined))) {
+    throw usageError(`Usage: ${COMMANDS.toggle.usage}`, "toggle requires --tunnel or --url, <sessionUri>, <customizationId> and exactly one of --dry-run / --confirm-sha256");
+  }
+  const host = await resolveHost(rest);
+  const connectorDir = stateDir();
+  const envelope: ToggleTicketEnvelope = { v: 1, command: "toggle", hostScope: scopeOf(host), sessionUri, customizationId, enabled };
+  const mintedTicket = dryRun ? mintToggleTicket(connectorDir, envelope) : undefined;
+  if (attempt) { attempt.ticket = confirmSha ?? null; attempt.session = sessionUri; attempt.params = { customizationId, enabled }; }
+  const { gate, sessionUris } = loadWriteGate(connectorDir);
+  if (!sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
+  if (!dryRun && !gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
+  if (!dryRun && confirmSha !== undefined) verifyAndConsumeTicket(connectorDir, confirmSha, "toggle", toggleTicketPreimage(envelope), { what: "toggle ticket" });
+  const ticketSha = dryRun ? mintedTicket : confirmSha;
+  await withHost(host, gate, async (client, tunnel) => {
+    const planned = await planToggle(client, { sessionUri, customizationId, enabled });
+    out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} customization=${customizationId} (${planned.plan.entry.type} ${JSON.stringify(planned.plan.entry.name)}) ${planned.plan.entry.effectiveEnabled ? "on" : "off"} -> ${enabled ? "on" : "off"} ticketSha256=${ticketSha}`);
+    const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, customizationId, enabled, hostScope: envelope.hostScope, ticketSha256: ticketSha };
+    if (dryRun) {
+      const env = { channel: sessionUri, action: planned.plan.action };
+      if (!out.json) { console.log(JSON.stringify(env, null, 2)); console.log("dry-run: nothing dispatched"); }
+      else out.err("dry-run: nothing dispatched");
+      await planned.tracker.close();
+      out.result({ ...head, envelope: env, ticket: mintedTicket });
+      return;
+    }
+    gate.channels.add(sessionUri); // canary passed: allow exactly this session, this connection
+    attempt?.intent();
+    const result = await dispatchToggle(client, planned);
+    if (result.verified) attempt?.verified();
+    out.line(`dispatched toggle clientSeq=${result.clientSeq} verified=${result.verified} effectiveAfter=${result.effectiveAfter}`);
+    await planned.tracker.close();
+    const dispatched = { clientSeq: result.clientSeq, verified: result.verified, effectiveAfter: result.effectiveAfter };
+    if (!result.verified) throw new CliError("timeout", "toggle verify failed: the read-back does not show the approved state — do not retry blindly", { extra: { ...head, dispatched } });
+    out.result({ ...head, dispatched });
+  });
+}
+/** Session changesets (READ tier): the list, or one file's content
+ *  with --file. See src/changes.ts. */
+async function cmdChanges(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const sessionUri = arg("--session"), file = arg("--file");
+  if (!hasTarget(rest) || !sessionUri) throw usageError(`Usage: ${COMMANDS.changes.usage}`, "changes requires --tunnel or --url and --session");
+  const host = await resolveHost(rest);
+  await withHost(host, undefined, async (client, tunnel) => {
+    if (file) {
+      const c = await readChangeFile(client, sessionUri, file);
+      out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} changeset=${c.changesetUri} file=${c.file.path} status=${c.file.status} side=${c.side}`);
+      if (c.contentError) out.line(`content: host read failed: ${c.contentError}`);
+      else if (c.text === null) out.line(`content: binary (${c.encoding ?? "unknown encoding"}${c.contentType ? `, ${c.contentType}` : ""}) — not printed`);
+      else if (!out.json) console.log(c.text);
+      out.result({ session: sessionUri, host: tunnel.name, tunnelId: tunnel.tunnelId, ...c });
+      return;
+    }
+    const view = await readChanges(client, sessionUri);
+    out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} changesets=${view.changesets.length}`);
+    for (const cs of view.changesets) {
+      out.line(`changeset ${JSON.stringify(cs.label)} kind=${cs.changeKind ?? "?"} ${cs.templated ? `template=${cs.uriTemplate} (not expanded)` : `uri=${cs.uri} status=${cs.status ?? "?"} files=${cs.files?.length ?? "?"}`}${cs.error ? ` error=${JSON.stringify(cs.error)}` : ""}`);
+      for (const f of cs.files ?? []) out.line(`  ${f.status} ${f.path}${f.additions !== null || f.deletions !== null ? ` +${f.additions ?? 0}/-${f.deletions ?? 0}` : ""}${f.reviewed ? " reviewed" : ""}`);
+    }
+    out.result({ session: sessionUri, host: tunnel.name, tunnelId: tunnel.tunnelId, changesets: view.changesets });
+  });
+}
+/** The spawn spec `exec` synthesizes: the agent URI only — provider
+ *  and model stay the caller's explicit choice via --model (applied at
+ *  prompt time, as spawn-send does), never silently inherited. */
+export function buildExecSpec(agent: string | undefined): SpawnSpec {
+  return agent ? { agent } : {};
+}
+/** exec's ticket preimage: the spawn-send preimage shape over the
+ *  synthesized spec's canonical text + the question text. */
+export function execTicketPreimage(specText: string, text: string): string {
+  return `${specText}\n${text}`;
+}
+/** One-shot question (spawn + send + settle + archive): composes the
+ *  spawn-send machinery end to end — the spawn-send ticket covers the
+ *  whole composite, the spawn gate covers create/send, and the dispose
+ *  leg archives on the same connection (the protocol has no delete
+ *  verb). A settle timeout fails the run and leaves the session
+ *  unarchived, named in the error — spawn-send's precedent. */
+async function cmdExec(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const [text] = positionalsOf("exec", rest);
+  const ticketSha = arg("--ticket-sha256");
+  const timeoutMs = Number(arg("--timeout-ms") ?? 600_000);
+  const dryRun = rest.includes("--dry-run");
+  if (!hasTarget(rest) || !text || (!dryRun && !ticketSha)) {
+    throw usageError(`Usage: ${COMMANDS.exec.usage}`, "exec requires --tunnel or --url, <text> and --ticket-sha256 (live runs; --dry-run mints the ticket)");
+  }
+  const host = await resolveHost(rest);
+  const connectorDir = stateDir();
+  const specText = canonicalJson(buildExecSpec(arg("--agent")));
+  const ticketPreimage = execTicketPreimage(specText, text);
+  if (ticketSha !== undefined) verifyTicket(connectorDir, ticketSha, "spawn-send", ticketPreimage, { what: "spawn-send ticket" });
+  const spec = parseSpawnSpec(specText, "exec");
+  if (attempt) attempt.ticket = ticketSha ?? null;
+  const bound = hostBoundTicket(out, rest, host, { command: "spawn-send", spec, text }, dryRun, { consume: false });
+  const reg = preflightRegistration(spec, host, connectorDir);
+  if (!dryRun && bound.confirmSha256) assertConfirmUnspent(connectorDir, bound.confirmSha256);
+  if (!dryRun && ticketSha !== undefined) consumeTicket(connectorDir, ticketSha);
+  if (!dryRun && bound.confirmSha256) consumeTicket(connectorDir, bound.confirmSha256);
+  const minted = dryRun ? mintTicket(connectorDir, "spawn-send", ticketPreimage) : undefined;
+  if (minted) out.line(`ticket: ${minted}`);
+  const sessionUri = `ahp-session:/${randomUUID()}`;
+  const chatUri = `ahp-chat:/${randomUUID()}`;
+  if (attempt) {
+    const m = loadModelSelection(rest); const effort = m?.config?.reasoningEffort;
+    attempt.session = sessionUri;
+    attempt.params = { model: m?.id ?? null, effort: typeof effort === "string" ? effort : null, timeoutMs };
+  }
+  const result = await afterGates(out, dryRun, GATES_OFF_SPAWN, () => withSpawnGate(connectorDir, [sessionUri, chatUri], dryRun, (gate) =>
+    withHost(host, gate, async (client, tunnel): Promise<Record<string, unknown>> => {
+      const createParams = buildCreateSessionParams(sessionUri, spec);
+      const model = loadModelSelection(rest);
+      const textSha = sha256Hex(text);
+      out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) would create ${JSON.stringify(createParams)} then send textSha256=${textSha} chars=${text.length}${modelNote(model)}${spec.agent ? ` agent=${spec.agent}` : ""} then archive`);
+      const head: Record<string, unknown> = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, create: createParams, textSha256: textSha, chars: text.length, model: modelJson(model), agent: spec.agent ?? null, ...(minted ? { ticket: minted } : {}) };
+      if (dryRun || !gate) { out.line("dry-run: nothing created, nothing sent"); return { ...head, ...bound, build: registrationPreview(reg) }; }
+      attempt?.intent();
+      await client.request("createSession", createParams as never);
+      attempt?.accepted();
+      const registered = registerSpawn(out, "spawn-send", sessionUri, reg);
+      Object.assign(head, { build: registered.build, ledger: registered.ledger });
+      const { result: sub } = await client.subscribe(sessionUri);
+      const state = (sub as { snapshot: { state: SessionState } }).snapshot.state;
+      const hasChat = Boolean(state.defaultChat ?? state.chats?.[0]?.resource);
+      if (!hasChat) {
+        attempt?.dispatchAgain();
+        await client.request("createChat", { channel: sessionUri, chat: chatUri } as never);
+        attempt?.accepted();
+        out.line(`created chat=${chatUri} (session had none)`);
+        head.createdChat = chatUri;
+      }
+      await client.unsubscribe(sessionUri).catch(() => {});
+      const lbl = labelOfSpec(spec);
+      if (lbl) {
+        const labelled = await applyLabel(client, sessionUri, lbl);
+        out.line(`label ${JSON.stringify(labelled.label)} applied labelled=${labelled.labelled}`);
+        head.label = labelled;
+      }
+      const planned = await planPrompt(client, { sessionUri, text, model, agent: spec.agent });
+      gate.channels.add(planned.plan.chatUri);
+      attempt?.dispatchAgain();
+      const dispatched = await dispatchPrompt(client, planned);
+      if (dispatched.verified) attempt?.verified();
+      out.line(`created session=${sessionUri} chat=${planned.plan.chatUri} turnId=${dispatched.turnId} verified=${dispatched.verified}`);
+      Object.assign(head, { session: sessionUri, chat: planned.plan.chatUri, turnId: dispatched.turnId, verified: dispatched.verified });
+      if (!dispatched.verified) {
+        await planned.chatTracker.close(); await planned.sessionTracker.close();
+        throw new CliError("timeout", "verify timeout: outcome UNKNOWN — do not retry without explicit approval", { extra: head });
+      }
+      const deadline = Date.now() + timeoutMs;
+      let sawActive = false; let timedOut = false; let status = "unknown";
+      for (;;) {
+        status = decodeStatus(planned.sessionTracker.state.status as unknown as number).ahpStatus;
+        const activeTurn = (planned.chatTracker.state as { activeTurn?: unknown }).activeTurn;
+        if (activeTurn || status === "in_progress") sawActive = true;
+        if (sawActive && !activeTurn && status !== "in_progress") break;
+        if (Date.now() >= deadline) { timedOut = true; break; }
+        await new Promise((r) => setTimeout(r, 500));
+      }
+      head.settled = { status, timedOut };
+      if (timedOut) {
+        await planned.chatTracker.close(); await planned.sessionTracker.close();
+        throw new CliError("timeout", `turn did not settle within ${timeoutMs}ms (status=${status}); session ${sessionUri} left unarchived`, { exitCode: 2, extra: head, quietHuman: true });
+      }
+      const turns = collectTurnTexts(planned.chatTracker.state.turns ?? [], Number.MAX_SAFE_INTEGER);
+      const reply = [...turns].reverse().find((t) => t.agentText.trim())?.agentText.trim() ?? "";
+      await planned.chatTracker.close(); await planned.sessionTracker.close();
+      out.line(`settled session=${sessionUri} status=${status}`);
+      // Dispose leg: archive on this same connection/gate (the spawn
+      // gate already allowlists this session URI).
+      const plannedArchive = await planArchive(client, { sessionUri, isArchived: true });
+      attempt?.dispatchAgain();
+      const arch = await dispatchArchive(client, plannedArchive);
+      await plannedArchive.tracker.close();
+      Object.assign(head, { reply, archived: arch.verified, archiveClientSeq: arch.clientSeq });
+      if (!arch.verified) throw new CliError("timeout", `archive verify timeout for ${sessionUri}: the reply was received but the dispose is unconfirmed — check the session with state`, { extra: head });
+      if (arch.verified) attempt?.verified();
+      out.line(`session: ${sessionUri}`);
+      out.line(`reply: ${reply}`);
+      out.line(`archived: true`);
+      return head;
+    }, registrationAfterPick(reg))));
+  out.result(result);
+}
 /** List agents + models + per-model config schemas from root state (read-only).
  *  Model/effort selection is per-message (Message.model = ModelSelection
  *  {id, config}); this is how a sender picks intentionally instead of
@@ -1533,11 +1815,11 @@ const buildTag = (r: SessionRow): string => (r.ledger ? (r.ledger.build ? `build
 function formatSessionRow(r: SessionRow, now: Date): string {
   if ("readError" in r) return `unreadable ${r.uri} ${buildTag(r)} error=${JSON.stringify(r.readError)}`;
   const w = r.waiting ? ` waiting=${r.waiting.kind}:${r.waiting.gateId} answerer=${r.waiting.answerer}${r.waiting.answererBasis === "policy" ? "(policy)" : ""} dwell=${formatDwell(r.waiting.since, now)}` : "";
-  return `${r.status} ${r.uri} for=${formatDwell(r.statusSince, now)}${w} ${buildTag(r)} title=${JSON.stringify(r.title ?? "")}`;
+  return `${statusGlyph({ ahpStatus: r.status, isRead: r.waiting !== null, isArchived: false })} ${r.status} ${r.uri} for=${formatDwell(r.statusSince, now)}${w} ${buildTag(r)} title=${JSON.stringify(r.title ?? "")}`;
 }
 function formatBlockedRow(r: SessionRow, now: Date): string {
   const w = r.waiting!;
-  return `blocked ${r.uri} dwell=${formatDwell(w.since, now)} (${w.sinceSource}) kind=${w.kind} gate=${w.gateId} answerer=${w.answerer}${w.answererBasis === "policy" ? "(policy)" : ""} turn=${w.turnId}${w.pendingGates > 1 ? ` gates=${w.pendingGates}` : ""} status=${r.status} statusSince=${r.statusSince} lastTurnAt=${r.lastTurnAt ?? "-"} ${buildTag(r)} title=${JSON.stringify(r.title ?? "")}`;
+  return `${statusGlyph({ ahpStatus: r.status ?? "unknown", isRead: true, isArchived: false })} blocked ${r.uri} dwell=${formatDwell(w.since, now)} (${w.sinceSource}) kind=${w.kind} gate=${w.gateId} answerer=${w.answerer}${w.answererBasis === "policy" ? "(policy)" : ""} turn=${w.turnId}${w.pendingGates > 1 ? ` gates=${w.pendingGates}` : ""} status=${r.status} statusSince=${r.statusSince} lastTurnAt=${r.lastTurnAt ?? "-"} ${buildTag(r)} title=${JSON.stringify(r.title ?? "")}`;
 }
 /** Answer one open gate (WRITE tier): approve/deny a tool call pending
  *  confirmation (`chat/toolCallConfirmed`) or complete an input request
@@ -1829,7 +2111,7 @@ async function healthToken(tokenFile: string | undefined): Promise<Secret> {
  *  initialize, done — open + initialize bounded by RIG_TIMEOUT_MS. */
 async function probeRig(target: DirectTarget, token: Secret | undefined): Promise<{ protocolVersion: string | null; agents: number | null }> {
   const deadline = Date.now() + RIG_TIMEOUT_MS;
-  const transport = await openDirectTransport(target, { token, timeoutMs: RIG_TIMEOUT_MS });
+  const transport = await openDirectTransport(target, { token, timeoutMs: RIG_TIMEOUT_MS, wireFile: activeWire });
   return runClient(transport, async (_client, init) => {
     const r = (init ?? {}) as { protocolVersion?: unknown; agents?: unknown; snapshots?: { resource?: unknown; state?: { agents?: unknown } }[] };
     const agents = Array.isArray(r.agents) ? r.agents
@@ -1881,11 +2163,20 @@ export const JSON_COMMANDS = Object.keys(COMMANDS).filter((c) => COMMANDS[c].boo
  *  state dir without creating it. */
 export function generalUsage(): string {
   const { dir } = resolveStateDir();
-  return [
-    "Usage: ahp-devtunnel-cli <command> [flags]",
-    "",
-    "Commands:",
-    ...Object.values(COMMANDS).map((c) => `  ${c.usage.replace(/^ahp-devtunnel-cli /, "")}`),
+  const lines: string[] = ["Usage: ahp-devtunnel-cli <command> [flags]", "", "Commands:"];
+  const grouped = new Set<string>();
+  for (const g of COMMAND_GROUPS) {
+    const members = g.commands.filter((name) => Object.hasOwn(COMMANDS, name));
+    if (!members.length) continue;
+    lines.push("", `  ${g.name}:`);
+    for (const name of members) { grouped.add(name); lines.push(`  ${COMMANDS[name].usage.replace(/^ahp-devtunnel-cli /, "")}`); }
+  }
+  const other = Object.keys(COMMANDS).filter((k) => !grouped.has(k));
+  if (other.length) {
+    lines.push("", "  Other:");
+    for (const name of other) lines.push(`  ${COMMANDS[name].usage.replace(/^ahp-devtunnel-cli /, "")}`);
+  }
+  lines.push(
     "",
     "  help [command] | --help | -h     show this help (or one command's usage)",
     "  --version | -V                   print the version",
@@ -1893,7 +2184,8 @@ export function generalUsage(): string {
     "  --jsonl                          watch only: one compact JSON object per line (snapshot, actions, end|error)",
     "",
     `State directory: ${dir} (override with AHP_DEVTUNNEL_HOME)`,
-  ].join("\n");
+  );
+  return lines.join("\n");
 }
 /** One command's help: its usage line, plus its notes when it has any. */
 function commandHelp(cmd: string): string {
@@ -1906,7 +2198,7 @@ function commandHelp(cmd: string): string {
  *  message on stderr; --json prints `{error, message}` on stdout. */
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
   resetJsonWriter();
-  activePolicy = null; attempt = undefined;
+  activePolicy = null; attempt = undefined; activeWire = undefined;
   const [cmd, ...rest] = argv;
   const out = new Output(rest.includes("--json"), (cmd === "watch" && rest.includes("--jsonl") && !rest.includes("--json")) || cmd === "events");
   try {
@@ -1946,6 +2238,7 @@ async function dispatch(cmd: string | undefined, rest: string[], out: Output): P
   const live = MUTATING_COMMANDS.has(cmd) && !rest.includes("--dry-run");
   const a = new ActionAttempt(cmd, () => attemptDirFor(cmd), undefined, () => activePolicy !== null);
   attempt = a;
+  activeWire = argOf(rest)("--wire");
   const ref = targetRefOf(rest);
   a.host = ref ? hostScopeOf(ref) : null;
   a.session = argOf(rest)("--session") ?? null;
@@ -2010,6 +2303,11 @@ async function runCommand(cmd: string, rest: string[], out: Output): Promise<voi
   if (cmd === "send") return cmdSend(rest, out);
   if (cmd === "spawn") return cmdSpawn(rest, out);
   if (cmd === "spawn-send") return cmdSpawnSend(rest, out);
+  if (cmd === "exec") return cmdExec(rest, out);
+  if (cmd === "export") return cmdExport(rest, out);
+  if (cmd === "customizations") return cmdCustomizations(rest, out);
+  if (cmd === "toggle") return cmdToggle(rest, out);
+  if (cmd === "changes") return cmdChanges(rest, out);
   if (cmd === "models") return cmdModels(rest, out);
   if (cmd === "agents") return cmdAgents(rest, out);
   if (cmd === "fanout") return cmdFanout(rest, out);
