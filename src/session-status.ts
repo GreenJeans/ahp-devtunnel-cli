@@ -69,6 +69,11 @@ export interface Waiting {
 }
 export interface ComposedStatus {
   status: AhpStatus;
+  /** The host's own lifecycle word for the session ("creating" |
+   *  "ready" | "disposed" | …), carried through uninterpreted except
+   *  by the host-gone presentation rule: "disposed" is the
+   *  host declaring the session let go, whatever its status bits say. */
+  lifecycle: string | null;
   activeTurnId: string | null;
   waiting: Waiting | null;
   statusSince: string;
@@ -82,6 +87,8 @@ export interface ComposedStatus {
 /** What one read of the host surface yields (input to composition). */
 export interface Observation {
   status: AhpStatus;
+  /** Session lifecycle as the host reports it in the snapshot. */
+  lifecycle: string | null;
   title: string | null;
   activeTurn: { id: string; startedAt?: string } | null;
   lastTurn: { startedAt?: string; duration?: number } | null;
@@ -203,7 +210,7 @@ export function composeStatus(obs: Observation, prev: TrackedSession | undefined
   if (turnSince !== undefined && !(transitioned && Date.parse(turnSince) < Date.parse(statusFirstSeen))) { statusSince = turnSince; statusSinceSource = "turn"; }
   else { statusSince = statusFirstSeen; statusSinceSource = "first-seen"; }
   return {
-    composed: { status: obs.status, activeTurnId: obs.activeTurn?.id ?? null, waiting, statusSince, statusSinceSource, lastTurnAt: lastTurnAtOf(obs) },
+    composed: { status: obs.status, lifecycle: obs.lifecycle, activeTurnId: obs.activeTurn?.id ?? null, waiting, statusSince, statusSinceSource, lastTurnAt: lastTurnAtOf(obs) },
     next: { status: obs.status, statusFirstSeen, transitioned, gates, lastSeen: nowIso },
   };
 }
@@ -234,7 +241,7 @@ export async function observeSession(client: AhpClient, sessionUri: string): Pro
     const activeTurn: Observation["activeTurn"] = def?.activeTurnId ? { id: def.activeTurnId, ...(def.activeTurnStartedAt ? { startedAt: def.activeTurnStartedAt } : {}) } : null;
     const lastTurn: Observation["lastTurn"] = def?.lastTurn ? { ...(def.lastTurn.startedAt ? { startedAt: def.lastTurn.startedAt } : {}), ...(def.lastTurn.duration !== null ? { duration: def.lastTurn.duration } : {}) } : null;
     // gates from ALL chats (subagent / tool chats included).
-    return { status, title: s.title ?? null, activeTurn, lastTurn, gates: gatesOf(sc.chats) };
+    return { status, lifecycle: typeof s.lifecycle === "string" ? s.lifecycle : null, title: s.title ?? null, activeTurn, lastTurn, gates: gatesOf(sc.chats) };
   } finally { await sc.close(); }
 }
 

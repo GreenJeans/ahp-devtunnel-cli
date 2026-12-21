@@ -20,6 +20,7 @@ import { chatReducer, sessionReducer } from "@microsoft/agent-host-protocol";
 import type { ChatState, SessionState } from "@microsoft/agent-host-protocol";
 import type { AhpClient } from "@microsoft/agent-host-protocol/client";
 import { CanaryError, subscribeTracker } from "./prompt.js";
+import { waitForDispatch } from "./tracker.js";
 import { chatUrisOf } from "./session-chats.js";
 import { mintTicket } from "./tickets.js";
 import { CliError } from "./json-output.js";
@@ -440,6 +441,9 @@ export function recheckGate(planned: PlannedAnswer): void {
 export interface AnswerDispatchResult {
   clientSeq: number;
   verified: boolean;
+  /** The host's stated reason when it refused the answer dispatch
+   *  (settled from the echo's rejectionReason, not a timeout). */
+  rejection?: string;
   /** How the gate cleared, when it did: the input response recorded, the
    *  tool call's new status, or "turn-ended" if the active turn moved on. */
   resolution: string | null;
@@ -460,10 +464,12 @@ function resolutionOf(chat: ChatState, gate: PendingGate): string | null {
 
 /** Dispatch the answer once, then watch (bounded) for the gate to clear.
  *  Caller MUST have added plan.chatUri to the transport WriteGate first.
- *  verified=false on timeout: outcome unknown — never retried. */
-export async function dispatchAnswer(client: AhpClient, planned: PlannedAnswer, verifyTimeoutMs = 15000): Promise<AnswerDispatchResult> {
+ *  verified=false on timeout: outcome unknown — never retried. A host
+ *  refusal settles immediately as `rejection`. */
+export async function dispatchAnswer(client: AhpClient, planned: PlannedAnswer, verifyTimeoutMs = 15000, clientId?: string): Promise<AnswerDispatchResult> {
   const { plan, chatTracker } = planned;
   const handle = client.dispatch(plan.chatUri, plan.action as never);
-  const verified = await chatTracker.waitFor((s) => resolutionOf(s, plan.gate) !== null, verifyTimeoutMs);
-  return { clientSeq: handle.clientSeq, verified, resolution: verified ? resolutionOf(chatTracker.state, plan.gate) : null };
+  const outcome = await waitForDispatch(chatTracker, (s) => resolutionOf(s, plan.gate) !== null, { clientSeq: handle.clientSeq, clientId, timeoutMs: verifyTimeoutMs });
+  const verified = outcome.verified;
+  return { clientSeq: handle.clientSeq, verified, ...(outcome.rejection !== undefined ? { rejection: outcome.rejection } : {}), resolution: verified ? resolutionOf(chatTracker.state, plan.gate) : null };
 }

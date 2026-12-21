@@ -12,6 +12,21 @@ import type { AhpClient, Subscription } from "@microsoft/agent-host-protocol/cli
 
 export type Reducer<S> = (state: S, action: StateAction) => S;
 
+/** A host refusal of one dispatch, as echoed on the channel: the
+ *  envelope carrying our action came back with a `rejectionReason`
+ *  (the host declined to apply it) and an `origin` naming the
+ *  dispatching client + its clientSeq. Recorded by the tracker pump
+ *  BEFORE the envelope is reduced, so a settlement check always sees
+ *  the refusal even when the local reducer would have applied the
+ *  refused action to tracker state. */
+export interface DispatchRejection {
+  clientSeq: number;
+  clientId: string;
+  /** The host's stated reason, verbatim. */
+  reason: string;
+  actionType: string;
+}
+
 export interface TrackerHooks {
   /** After an action envelope was reduced into `state` (in arrival order). */
   onAction?: (envelope: ActionEnvelope) => void;
@@ -24,6 +39,8 @@ export interface TrackerHooks {
 
 export class ChannelTracker<S> {
   state!: S; // assigned in the constructor before the pump can observe it
+  /** Every dispatch refusal echoed on this channel, in arrival order. */
+  readonly rejections: DispatchRejection[] = [];
   private pump: Promise<void>;
   private closing = false;
   constructor(private client: AhpClient, readonly uri: string, subscription: Subscription, initial: S, reduce: Reducer<S>, hooks: TrackerHooks = {}) {
@@ -33,6 +50,16 @@ export class ChannelTracker<S> {
       try {
         for await (const ev of subscription) {
           if (ev.type !== "action") continue;
+          const env = ev.params;
+          if (typeof env.rejectionReason === "string" && env.rejectionReason !== "" && env.origin) {
+            this.rejections.push({ clientSeq: env.origin.clientSeq, clientId: env.origin.clientId, reason: env.rejectionReason, actionType: env.action.type });
+            // A refused action is not a state change: the envelope
+            // carries the action the host DECLINED to apply, so
+            // reducing it would make the very change the host said
+            // did not happen (ahpc channels.ts `rejected`). Record
+            // for settlement; never reduce.
+            continue;
+          }
           try { this.state = reduce(this.state, ev.params.action); }
           catch (e) { hooks.onReducerError?.(e, ev.params); continue; }
           hooks.onAction?.(ev.params);
@@ -40,6 +67,14 @@ export class ChannelTracker<S> {
       } catch (e) { failure = e; }
       if (!this.closing) hooks.onEnd?.(failure);
     })();
+  }
+  /** The host's reason for refusing the dispatch with this clientSeq,
+   *  or undefined when no matching refusal has been echoed. When
+   *  `clientId` is given the refusal must also be attributed to that
+   *  client (clientSeq is a per-client counter — another client's
+   *  dispatch can carry the same number). */
+  rejectionFor(clientSeq: number, clientId?: string): string | undefined {
+    return this.rejections.find((r) => r.clientSeq === clientSeq && (clientId === undefined || r.clientId === clientId))?.reason;
   }
   async waitFor(pred: (s: S) => boolean, timeoutMs: number): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
@@ -53,6 +88,36 @@ export class ChannelTracker<S> {
     this.closing = true;
     try { await this.client.unsubscribe(this.uri); } catch { /* best effort */ }
     await Promise.race([this.pump, new Promise((r) => setTimeout(r, 500))]);
+  }
+}
+
+export interface DispatchVerifyResult {
+  verified: boolean;
+  /** Set when the host refused the dispatch: its stated reason,
+   *  surfaced immediately instead of as a verify timeout. */
+  rejection?: string;
+}
+
+/** Verify one dispatch: poll the tracker until `pred` holds (the
+ *  read-back success path, unchanged), the host's echo refuses the
+ *  dispatch (origin-matched on clientSeq — and on clientId when the
+ *  caller knows its own), or the deadline passes. The refusal is
+ *  checked FIRST on every pass: a rejected envelope is recorded
+ *  before it is reduced, and a refusal settles the dispatch even if
+ *  the local reduction of that same envelope made `pred` true — the
+ *  host did not apply the action, whatever our mirror shows. */
+export async function waitForDispatch<S>(
+  tracker: ChannelTracker<S>,
+  pred: (s: S) => boolean,
+  opts: { clientSeq: number; clientId?: string; timeoutMs: number },
+): Promise<DispatchVerifyResult> {
+  const deadline = Date.now() + opts.timeoutMs;
+  for (;;) {
+    const rejection = tracker.rejectionFor(opts.clientSeq, opts.clientId);
+    if (rejection !== undefined) return { verified: false, rejection };
+    if (pred(tracker.state)) return { verified: true };
+    if (Date.now() >= deadline) return { verified: false };
+    await new Promise((r) => setTimeout(r, 25));
   }
 }
 

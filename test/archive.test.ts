@@ -61,9 +61,13 @@ test("capability: session/isArchivedChanged allowed only on the gated session ch
   assert.throws(() => assertAllowed(msg(SESSION_URI), { enabled: false, channels: new Set([SESSION_URI]) }), CapabilityDeniedError);
   assert.throws(() => assertAllowed(msg("ahp-session:/other"), { enabled: true, channels: new Set([SESSION_URI]) }), CapabilityDeniedError);
   assertAllowed(msg(SESSION_URI), { enabled: true, channels: new Set([SESSION_URI]) });
-  // Sibling flag actions stay denied.
-  const readMsg = { jsonrpc: "2.0", method: "dispatchAction", params: { channel: SESSION_URI, clientSeq: 1, action: { type: "session/isReadChanged" } } };
-  assert.throws(() => assertAllowed(readMsg, { enabled: true, channels: new Set([SESSION_URI]) }), CapabilityDeniedError);
+  // The sibling flag action (session/isReadChanged, the mark-read verb's action)
+  // is its own gated write: denied ungated, allowed on its gated
+  // session channel — never allowed merely because archive's is.
+  const readMsg = (channel: string) => ({ jsonrpc: "2.0", method: "dispatchAction", params: { channel, clientSeq: 1, action: { type: "session/isReadChanged" } } });
+  assert.throws(() => assertAllowed(readMsg(SESSION_URI)), CapabilityDeniedError);
+  assert.throws(() => assertAllowed(readMsg("ahp-session:/other"), { enabled: true, channels: new Set([SESSION_URI]) }), CapabilityDeniedError);
+  assertAllowed(readMsg(SESSION_URI), { enabled: true, channels: new Set([SESSION_URI]) });
 });
 
 test("planArchive: unarchived session plans archive; dispatches nothing", async () => {

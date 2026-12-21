@@ -8,7 +8,13 @@
  *  - scheme ws:// or wss:// only;
  *  - wss:// for host names; ws:// only to loopback, private-range
  *    (10/8, 172.16/12, 192.168/16, fc00::/7) or 100.64.0.0/10 IP literals;
- *  - no userinfo, query, or fragment;
+ *  - no userinfo or fragment; the ONLY query allowed is a lone
+ *    `?tkn=<token>` — the VS Code standalone host's connection-token
+ *    transport (it refuses the Bearer header, 403). The
+ *    query token is extracted at parse time into `queryToken` and the
+ *    socket URL; it never enters the label, the ticket host scope, or
+ *    any log line (the wire log redacts `tkn` keys in frames; the URL
+ *    itself is never framed);
  *  - the port comes from the URL (scheme default when omitted).
  *  The host is labelled by its normalized URL (scheme + host + port).
  *
@@ -32,8 +38,18 @@ export const TOKEN_ENV = "AHP_DEVTUNNEL_TOKEN";
 export interface DirectTarget {
   /** Normalized `scheme://host:port` — the host's label in all output. */
   label: string;
-  /** URL the socket opens: label + path. */
+  /** Token-free URL: label + path. This is the value that enters
+   *  ticket host scopes, target policies, and log lines. */
   url: string;
+  /** The URL the socket actually opens: `url`, plus `?tkn=<token>`
+   *  when the target carries a query token. Never printed, never
+   *  logged — it embeds a credential. */
+  socketUrl: string;
+  /** The connection token carried by a `?tkn=` query, when present.
+   *  A query token and --token-file are mutually exclusive (resolveHost
+   *  refuses the pair: two credential sources for one connection is an
+   *  ambiguity, not a fallback). */
+  queryToken?: Secret;
 }
 
 /** Addresses plain ws:// may reach. IPv4-mapped IPv6 forms match the IPv4
@@ -82,15 +98,15 @@ export function plainWsAllowed(hostname: string): boolean {
 const bad = (msg: string) => new CliError("usage", `--url: ${msg}`);
 
 /** Validate and normalize `--url`. Throws CliError("usage"). Never echoes
- *  the raw value back when it might carry credentials (userinfo). */
+ *  the raw value back when it might carry credentials (userinfo, or the
+ *  `?tkn=` token). */
 export function parseDirectUrl(raw: string): DirectTarget {
   const m = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)/i.exec(raw.trim());
   if (!m) throw bad("expected ws://host:port or wss://host[:port]");
   if (m[2].includes("@")) throw bad("userinfo (user:password@) is not allowed — pass the token with --token-file or AHP_DEVTUNNEL_TOKEN");
-  if (raw.includes("?")) throw bad("a query string is not allowed");
   if (raw.includes("#")) throw bad("a fragment is not allowed");
   let u: URL;
-  try { u = new URL(raw.trim()); } catch { throw bad(`not a valid URL: ${raw}`); }
+  try { u = new URL(raw.trim()); } catch { throw bad("not a valid URL"); }
   if (u.protocol !== "ws:" && u.protocol !== "wss:") throw bad(`scheme must be ws:// or wss:// (got ${u.protocol}//)`);
   if (!u.hostname) throw bad("missing host");
   const port = u.port || DEFAULT_PORT[u.protocol];
@@ -99,7 +115,20 @@ export function parseDirectUrl(raw: string): DirectTarget {
   if (u.protocol === "ws:" && !plainWsAllowed(u.hostname)) {
     throw bad(`plain ws:// is allowed only to loopback, private-range, or 100.64.0.0/10 IP literals — use wss:// for ${u.hostname}`);
   }
-  return { label, url: `${label}${u.pathname}` };
+  const url = `${label}${u.pathname}`;
+  // The one permitted query: a lone ?tkn=<token> (the VS Code
+  // standalone host's token transport). Anything else — other keys,
+  // extra params, an empty tkn — is the blanket query refusal.
+  if (raw.includes("?")) {
+    const entries = [...u.searchParams.entries()];
+    if (entries.length !== 1 || entries[0][0] !== "tkn" || entries[0][1] === "") {
+      throw bad("a query string is not allowed — the only query a direct URL may carry is a standalone host's ?tkn=<token>");
+    }
+    const value = entries[0][1];
+    if (!TOKEN_RE.test(value)) throw bad("the ?tkn= token contains whitespace or control characters");
+    return { label, url, socketUrl: `${url}?tkn=${encodeURIComponent(value)}`, queryToken: new Secret(value) };
+  }
+  return { label, url, socketUrl: url };
 }
 
 /** Visible ASCII only: a token with whitespace/control characters could
@@ -108,7 +137,10 @@ const TOKEN_RE = /^[\x21-\x7e]+$/;
 
 /** Resolve the direct host's connection token: `--token-file` first, then
  *  env AHP_DEVTUNNEL_TOKEN. Surrounding whitespace (a trailing newline) is
- *  trimmed. Errors name the source, never the value. */
+ *  trimmed. Errors name the source, never the value. A missing token is
+ *  a usage error, never a silent unauthenticated connect — the one
+ *  tokenless path is the explicit --no-token opt-in in cli.ts
+ *  (the tokenless opt-in), which never reaches this function. */
 export async function resolveDirectToken(tokenFile: string | undefined, env: NodeJS.ProcessEnv = process.env): Promise<{ token: Secret; source: "token-file" | "env" }> {
   let value: string; let source: "token-file" | "env"; let where: string;
   if (tokenFile !== undefined) {
@@ -126,7 +158,7 @@ export async function resolveDirectToken(tokenFile: string | undefined, env: Nod
   } else if (env[TOKEN_ENV] !== undefined) {
     value = env[TOKEN_ENV] as string; source = "env"; where = TOKEN_ENV;
   } else {
-    throw new CliError("usage", `--url needs the host's connection token: pass --token-file <path> or set ${TOKEN_ENV}`);
+    throw new CliError("usage", `--url needs the host's connection token: pass --token-file <path> or set ${TOKEN_ENV} (or --no-token for a tokenless loopback host)`);
   }
   const t = value.trim();
   if (!t) throw new CliError("usage", `${where}: token is empty`);

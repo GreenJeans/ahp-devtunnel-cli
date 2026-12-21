@@ -59,7 +59,7 @@ export const COMMANDS: Record<string, CommandFlags> = {
       "An env token has no file to bind and skips the check. --allow-host-mismatch requires --token-file.",
       "A configured token that is empty, malformed, or unreadable is a usage error before any connection.",
       "Changed: rig URLs follow the --url rules (wss:// for host names; ws:// only to loopback/private IP literals; no",
-      "userinfo/query/fragment) — a ws:// rig naming a host name is reported as an error on that rig's own line and",
+      "userinfo or fragment, and no query except a lone ?tkn=<token>) — a ws:// rig naming a host name is reported as an error on that rig's own line and",
       "the run's exit status is unchanged; a non-loopback rig with no token configured is an error for that rig",
       "(both were probed unauthenticated before).",
     ].join("\n"),
@@ -169,7 +169,17 @@ export const COMMANDS: Record<string, CommandFlags> = {
       "The result carries the verified receipt: dispatched, verified, the turn id.",
     ].join("\n"),
   },
-  spawn: { values: [...HOST, "--spec-file", "--ticket-sha256", "--confirm-sha256"], bools: ["--dry-run", "--json"], usage: `ahp-devtunnel-cli spawn ${TGT} --spec-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--dry-run] [--json]`, notes: "Spec \"title\" (else build.label, else build.name) is the session's label: it is applied as the session's native title (session/titleChanged) in the same act as creation, so the session is findable by it (state --label, steer --label) from birth. With a build block the registration is written in the same act too. Returns the session URI and `labelled`." },
+  spawn: { values: [...HOST, "--spec-file", "--ticket-sha256", "--confirm-sha256"], bools: ["--dry-run", "--check", "--json"], usage: `ahp-devtunnel-cli spawn ${TGT} --spec-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--dry-run] [--check] [--json]`, notes: "Spec \"title\" (else build.label, else build.name) is the session's label: it is applied as the session's native title (session/titleChanged) in the same act as creation, so the session is findable by it (state --label, steer --label) from birth. With a build block the registration is written in the same act too. Returns the session URI and `labelled`. --check is pre-flight only: resolve the spec against the host (resolveSessionConfig) and render the effective config — provider, resolved defaults, host-unknown fields named — creating nothing and consuming no ticket; it is the read the ticket decision is made from." },
+  resolve: {
+    values: [...HOST, "--spec-file", "--provider", "--working-directory", "--config-file", "--property", "--query"], bools: ["--json"],
+    usage: `ahp-devtunnel-cli resolve ${TGT} (--spec-file <path> | [--provider <id>] [--working-directory <uri>] [--config-file <path>]) [--property <id> [--query <text>]] [--json]`,
+    notes: "READ tier. Spawn pre-flight: resolve a prospective session config against the host (resolveSessionConfig) and render the effective config WITHOUT creating a session — every value the host supplied that the spec did not (above all a host-defaulted provider, the 2026-12-18 inheritance failure) renders as its own line, and spec keys the host's schema does not know are named. --property answers one schema property's dynamic values (sessionConfigCompletions, for enumDynamic properties). Pre-flight informs the ticket; it does not replace the host's decision at create or the ticket's hash over the spec.",
+  },
+  automations: {
+    values: [...HOST, "--provider", "--automation"], bools: ["--json"], positionals: 1,
+    usage: `ahp-devtunnel-cli automations ${TGT} (list | triggers [--provider <id>] | runs --automation <ahp-automation:/…>) [--json]`,
+    notes: "READ tier. Visibility into host-side work no client spawned: `list` renders the host's automation catalogue (definition, enabled, triggers, next run, run counts), `triggers` the event-trigger types available for authoring (schedule triggers are protocol-defined and do not appear), `runs` one automation's retained run history (fetchAutomationRuns pages older runs in). No automation writes: creating, editing, removing, or running an automation is not a verb here.",
+  },
   "spawn-send": {
     // No --agent: spawn-send takes the agent from the spec JSON so the ticket covers it.
     values: [...HOST, "--spec-file", "--text-file", "--ticket-sha256", "--confirm-sha256", "--timeout-ms", ...ATTACH, ...MODEL], bools: ["--dry-run", "--json"],
@@ -199,6 +209,43 @@ export const COMMANDS: Record<string, CommandFlags> = {
     values: [...HOST, "--session", "--confirm-sha256"], bools: ["--dry-run", "--force", "--json"],
     usage: `ahp-devtunnel-cli dispose ${TGT} --session <ahp-session:/…> [--force] (--dry-run | --confirm-sha256 <ticket>) [--json]`,
     notes: "WRITE tier. DELETE a session via the disposeSession request — not archive: archive is the reversible state flag, dispose removes the session and its server-side resources. Gates: keyed ticket in the dispose domain over the envelope (host scope, session, force), the write flag, and the session allowlist; canary-checked before the request — a session with a turn in flight (in progress, or parked on input) refuses unless --force was ticketed. Verified by reading the host's catalogue back: the session gone is the success, never the request's ack alone; still listed at the deadline fails the run. A host refusal (not the owner, already gone server-side) surfaces as the host-refused error class, distinct from a transport failure. Mint the ticket with --dry-run.",
+  },
+  unqueue: {
+    values: [...HOST, "--session", "--pending-id", "--kind", "--confirm-sha256"], bools: ["--dry-run", "--json"],
+    usage: `ahp-devtunnel-cli unqueue ${TGT} --session <ahp-session:/…> --pending-id <id> [--kind queued|steering] (--dry-run | --confirm-sha256 <ticket>) [--json]`,
+    notes: "WRITE tier. Remove one pending message (queued by default, or --kind steering) from a session's chat via chat/pendingMessageRemoved — the removal half of the queue surface (prompt/send --mode queue|steer sets them). The host removes only when id AND kind match, so the canary resolves the message's actual kind from chat state: an unknown id refuses, and a kind mismatch refuses naming the real kind (re-mint with it). Gates: keyed ticket in the unqueue domain over the envelope (host scope, session, pending id, kind), the write flag, and the session allowlist; verified by reading the id back out of chat state. A host refusal of the dispatch settles immediately as host-refused with the host's reason. Mint the ticket with --dry-run.",
+  },
+  "mark-read": {
+    values: [...HOST, "--session", "--confirm-sha256"], bools: ["--unread", "--dry-run", "--json"],
+    usage: `ahp-devtunnel-cli mark-read ${TGT} --session <ahp-session:/…> [--unread] (--dry-run | --confirm-sha256 <ticket>) [--json]`,
+    notes: "WRITE tier. Mark a session read (or unread, with --unread) via session/isReadChanged — the protocol's read-mark, so a session read in depth here stops showing unread on shared hosts. The read verbs themselves stay READ tier and never dispatch; this verb is the explicit mark. Gates: keyed ticket in the mark-read domain over the envelope (host scope, session, target state), the write flag, and the session allowlist; canary-checked (already in the target state refuses); verified by reading the IsRead flag back. A host refusal settles immediately as host-refused with the host's reason. Mint the ticket with --dry-run.",
+  },
+  draft: {
+    values: [...HOST, "--session", "--text-file", "--confirm-sha256"], bools: ["--clear", "--dry-run", "--json"],
+    usage: `ahp-devtunnel-cli draft ${TGT} --session <ahp-session:/…> (--text-file <path> | --clear) (--dry-run | --confirm-sha256 <ticket>) [--json]`,
+    notes: "WRITE tier. Set or clear a chat's host-held draft via chat/draftChanged: the draft is composed state the host holds (ChatState.draft — survives reloads, visible to other clients of the chat), never a sent turn. Clearing omits the draft field (an empty-text draft is not the clear). The text rides in a file and is never printed — outputs carry its length and sha256 only, and the dry-run envelope redacts it the same way. Gates: keyed ticket in the draft domain over the envelope (host scope, session, the text's sha256 or null for a clear), the write flag, and the session allowlist; canary-checked (setting the held text, or clearing an absent draft, refuses); verified by reading the draft back from chat state. A host refusal settles immediately as host-refused with the host's reason. Mint the ticket with --dry-run.",
+  },
+  "dispose-chat": {
+    values: [...HOST, "--session", "--chat", "--confirm-sha256"], bools: ["--dry-run", "--force", "--json"],
+    usage: `ahp-devtunnel-cli dispose-chat ${TGT} --session <ahp-session:/…> [--chat <ahp-chat:/…>] [--force] (--dry-run | --confirm-sha256 <ticket>) [--json]`,
+    notes: "WRITE tier. DELETE one chat of a session via the disposeChat request — the chat-level counterpart to dispose (sessions accumulate subagent/tool/side chats; this is their removal; there is no chat archive). --chat omitted = the session's default chat, resolved at dry-run time so the ticket names the exact chat. Gates: keyed ticket in the dispose-chat domain over the envelope (host scope, session, chat, force), the write flag, and the session allowlist; canary-checked before the request — a chat with a turn in flight refuses unless --force was ticketed. Verified by reading the session's chat list back: the chat gone is the success, never the request's ack alone. Mint the ticket with --dry-run.",
+  },
+  reorder: {
+    values: [...HOST, "--session", "--order", "--confirm-sha256"], bools: ["--dry-run", "--json"],
+    usage: `ahp-devtunnel-cli reorder ${TGT} --session <ahp-session:/…> --order <id,id,…> (--dry-run | --confirm-sha256 <ticket>) [--json]`,
+    notes: "WRITE tier. Reorder a chat's pending queue via chat/queuedMessagesReordered — the third leg of the queue surgery (prompt/send sets, unqueue removes, reorder permutes). The ticketed --order must name the queue's pending ids EXACTLY (a full permutation): host semantics silently ignore unknown ids and append omitted ones, so the canary refuses an order that adds, omits, duplicates, or merely repeats the current order. Gates: keyed ticket in the reorder domain over the envelope (host scope, session, the full order), the write flag, and the session allowlist; verified by reading the queue order back. A host refusal settles immediately as host-refused with the host's reason. Mint the ticket with --dry-run.",
+  },
+  files: {
+    values: [...HOST, "--uri", "--from-file", "--out", "--source", "--destination", "--confirm-sha256", "--if-match", "--timeout"],
+    bools: ["--dry-run", "--json", "--create-only", "--fail-if-exists", "--recursive"], positionals: 1,
+    usage: `ahp-devtunnel-cli files ${TGT} (list|resolve|read --uri <uri> [--out <path>] | watch --uri <uri> [--recursive] [--timeout <secs>] | write --uri <uri> --from-file <path> [--create-only | --if-match <etag>] | mkdir --uri <uri> | move|copy --source <uri> --destination <uri> [--fail-if-exists] | delete --uri <uri> [--recursive]) [--dry-run | --confirm-sha256 <ticket>] [--json]`,
+    notes: [
+      "The file channel: host-side resources by URI (file://… or any scheme the host serves), no agent turn involved.",
+      "READ tier: list (entries with hand-back-able URIs), resolve (kind/size/mtime/etag — the etag is write's --if-match source), read (bytes to --out, or text/base64 in the result with sha256), watch (wait for one change batch under a URI — createResourceWatch + subscribe, verified by resolving each changed URI; --timeout secs, default 30, timeout exits as the timeout class). A scheme the host does not serve refuses as host-refused, never as an empty directory.",
+      "WRITE tier: write/mkdir/move/copy/delete are ticketed (one `files` ticket domain; the operation and every conditional — createOnly, ifMatch, failIfExists, recursive — are inside the envelope, so operations and guards are non-substitutable), gated at the transport on the exact target URI(s) (both ends for move/copy), canary-checked, and verified by readback. write's content rides in --from-file, never argv, and is never printed (sha256 + byte count only). delete's dry-run names the actual contents it would remove (entry count + names) — the ticket decision is made from the contents, not the path; recursive removal of a non-empty directory requires --recursive in the ticket, never implied.",
+      "Host-side authorization is a second, independent refusal surface: a -32009 (scheme grant, fileAccess: controlled) surfaces as host-refused with the host's reason. This client never converts a refusal into granted access — there is no resourceRequest verb and no retry-around.",
+      "Mint write tickets with --dry-run (it connects, canaries, and mints; it sends no write).",
+    ].join("\n"),
   },
   changes: {
     values: [...HOST, "--session", "--file"], bools: ["--json"],
@@ -236,10 +283,10 @@ export const COMMANDS: Record<string, CommandFlags> = {
  *  appends an "Other" group for any command not listed here, so a new
  *  verb can never silently vanish from help. */
 export const COMMAND_GROUPS: readonly { name: string; commands: readonly string[] }[] = [
-  { name: "Sessions", commands: ["state", "sessions", "export", "archive", "toggle", "publish", "dispose"] },
-  { name: "Turns", commands: ["prompt", "send", "steer", "spawn", "spawn-send", "exec", "wait", "watch"] },
+  { name: "Sessions", commands: ["state", "sessions", "export", "archive", "toggle", "publish", "dispose", "dispose-chat", "mark-read"] },
+  { name: "Turns", commands: ["prompt", "send", "steer", "unqueue", "reorder", "draft", "spawn", "spawn-send", "exec", "wait", "watch"] },
   { name: "Answering", commands: ["gates", "answer", "attend"] },
-  { name: "Harness", commands: ["models", "agents", "customizations", "changes", "read", "fanout", "term", "events", "registry-advance"] },
+  { name: "Harness", commands: ["models", "agents", "customizations", "changes", "files", "read", "fanout", "term", "events", "registry-advance", "resolve", "automations"] },
   { name: "Hosts", commands: ["auth", "hosts", "probe", "sync", "enrich", "health", "bind-token", "connect", "disconnect", "connection"] },
   // This package only: the lane verbs are grouped here so the
   // table covers every command in COMMANDS.
@@ -275,8 +322,11 @@ export function validateFlags(cmd: string, rest: readonly string[]): void {
       const v = rest[i + 1];
       if (v === undefined || isFlag(v)) throw new FlagError(`${name} requires a value`, spec.usage);
       i++;
-    } else if (spec.bools.includes(name) || (name === "--allow-host-mismatch" && spec.values.includes("--url"))) {
-      // --allow-host-mismatch: valid on every --url command (see HOST above).
+    } else if (spec.bools.includes(name) || ((name === "--allow-host-mismatch" || name === "--no-token") && spec.values.includes("--url"))) {
+      // --allow-host-mismatch and --no-token: valid on every --url
+      // command (see HOST above). --no-token is the
+      // explicit opt-in to a tokenless direct connection; it never
+      // combines with any token source (checked in resolveHost).
     } else {
       throw new FlagError(`unknown or unsupported flag for ${cmd}: ${name}`, spec.usage);
     }

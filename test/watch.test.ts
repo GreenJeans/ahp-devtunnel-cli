@@ -109,7 +109,7 @@ test("watch --jsonl: snapshot first, deltas suppressed by default (still reduced
   assert.equal(started.turnId, "t1"); assert.equal(started.channel, C1); assert.equal(started.activeTurn, "t1");
   assert.equal(v.find((l) => l.action === "chat/responsePart")!.partId, "p1");
   assert.equal(v.find((l) => l.action === "chat/turnComplete")!.activeTurn, null, "reduced state follows the actions");
-  assert.deepEqual(v.at(-1), { type: "end", reason: "timeout", events: 3 });
+  assert.deepEqual(v.at(-1), { type: "end", reason: "timeout", events: 3, received: 8 });
 });
 
 test("watch --include-deltas emits the delta frames", async () => {
@@ -138,7 +138,7 @@ test("watch --until gate: ends when a gate opens (exit 0); already-open gate end
   assert.equal(r.exitCode ?? 0, 0, r.err);
   const v = parsed(r);
   assert.deepEqual(actions(v), ["chat/turnStarted", "chat/inputRequested"]);
-  assert.deepEqual(v.at(-1), { type: "end", reason: "until", events: 2, until: "gate" });
+  assert.deepEqual(v.at(-1), { type: "end", reason: "until", events: 2, until: "gate", received: 3 });
 
   chatSnapshot = { activeTurn: { id: "t5", startedAt: "2026-12-01T00:00:00.000Z", message: { text: "x" }, responseParts: [{ kind: "inputRequest", request: { id: "q5", message: "ok?" } }], usage: undefined } };
   const r2 = await run([...W(), "--jsonl", "--until", "gate", "--timeout", "5"]);
@@ -159,7 +159,7 @@ test("watch --timeout split: with --until a timeout is an error line + exit 2; w
 
   const r2 = await run([...W(), "--jsonl", "--timeout", "0.3"]);
   assert.equal(r2.exitCode ?? 0, 0);
-  assert.deepEqual(parsed(r2).at(-1), { type: "end", reason: "timeout", events: 0 });
+  assert.deepEqual(parsed(r2).at(-1), { type: "end", reason: "timeout", events: 0, received: 0 });
 });
 
 test("watch --until idle: already idle at subscribe → snapshot then end", async () => {
@@ -168,7 +168,7 @@ test("watch --until idle: already idle at subscribe → snapshot then end", asyn
   const r = await run([...W(), "--jsonl", "--until", "idle", "--timeout", "2"]);
   const v = parsed(r);
   assert.equal(v.length, 2, "idle at subscribe: snapshot then end");
-  assert.deepEqual(v[1], { type: "end", reason: "until", events: 0, until: "idle" });
+  assert.deepEqual(v[1], { type: "end", reason: "until", events: 0, until: "idle", received: 0 });
 });
 
 test("watch --max-events counts emitted lines (after the delta filter), not received actions", async () => {
@@ -177,7 +177,7 @@ test("watch --max-events counts emitted lines (after the delta filter), not rece
   assert.equal(r.exitCode ?? 0, 0, r.err);
   const v = parsed(r);
   assert.deepEqual(actions(v), ["chat/turnStarted", "chat/responsePart"]);
-  assert.deepEqual(v.at(-1), { type: "end", reason: "max-events", events: 2 });
+  assert.deepEqual(v.at(-1), { type: "end", reason: "max-events", events: 2, received: 6 });
 });
 
 test("watch: socket drop → host-error line + nonzero exit (no reconnect)", async () => {
@@ -225,7 +225,7 @@ test("watch human mode: one text line per event", async () => {
   const r = await run([...W(), "--timeout", "0.4"]);
   assert.match(r.lines[0], /^snapshot session=ahp-session:\/3333.* status=in_progress/);
   assert.match(r.lines[1], /^action chat\/turnStarted .*turnId=t1/);
-  assert.match(r.lines.at(-1)!, /^end reason=timeout events=2$/);
+  assert.match(r.lines.at(-1)!, /^end reason=timeout events=2 received=2$/);
 });
 
 // The test runner has its own SIGINT/SIGTERM listeners (a process-wide
@@ -245,7 +245,7 @@ for (const sig of ["SIGINT", "SIGTERM"] as const) {
     });
     assert.ok(fired);
     assert.equal(r.exitCode ?? 0, 0, r.err);
-    assert.deepEqual(parsed(r).at(-1), { type: "end", reason: "signal", events: 0 });
+    assert.deepEqual(parsed(r).at(-1), { type: "end", reason: "signal", events: 0, received: 0 });
     assert.deepEqual(process.listeners(sig), before);
   });
 }

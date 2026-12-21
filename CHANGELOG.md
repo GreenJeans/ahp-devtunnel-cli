@@ -2,6 +2,218 @@
 
 ## Unreleased
 
+### The file channel: `files`
+
+- **`files list|resolve|read|watch` (READ)** — host-side resources
+  by URI over `resourceList` / `resourceResolve` / `resourceRead` /
+  `createResourceWatch`. List entries carry derived hand-back-able
+  URIs (root parents keep `//`; names percent-encode); resolve
+  reports kind/size/mtime/etag (absent is a read result, a `-32009`
+  is not); read returns exact bytes with sha256 (`--out` writes the
+  file; decoding follows the result's encoding, which the host
+  chooses); watch waits for one `resourceWatch/changed` batch and
+  verifies it by resolving each changed URI. A scheme the host
+  does not serve refuses as `host-refused`, never as an empty
+  directory.
+- **`files write|mkdir|move|copy|delete` (WRITE)** — one `files`
+  ticket domain; the operation and every conditional
+  (`createOnly`, `ifMatch`, `failIfExists`, `recursive`) are inside
+  the envelope, so operations and guards are non-substitutable.
+  Canary-checked (kind mismatches, stale etags, existing
+  destinations under `--fail-if-exists` each refuse by name) and
+  verified by readback (write: resolve + read sha256 equals the
+  envelope's). Write content rides in `--from-file`, never argv,
+  never printed. Delete's dry-run names the actual contents
+  (direct-entry count + names); recursive removal of a non-empty
+  directory requires `--recursive` in the ticket, never implied.
+- **URI-targeted write gate.** Resource requests carry the
+  constant `ahp-root://` channel, so the capability gate learned
+  exact-URI targets: a resource write frame is admitted only with
+  the write flag and every target URI (both `source` and
+  `destination` for move/copy) in the gate's allowlist. A test
+  proves a same-channel/different-URI frame is refused at the
+  transport, before bytes reach the socket.
+- **No `resourceRequest` verb, decided on the record.** On the reference host it
+  grants nothing (logs and returns `{}` for non-client schemes;
+  its `-32009`s never carry an unlock payload), so shipping it
+  would be theatre that looks like an unlock — and a silent
+  refusal→grant→retry loop is what the gate discipline exists to
+  prevent. The method is absent from every capability set. Host
+  `-32009` refusals (scheme grants, `fileAccess: controlled`)
+  surface as `host-refused` with the reason, never retried around.
+- Conformance lane gained files legs (list/write/read/watch/
+  delete against the demo host's served directory, no model).
+
+### Pre-flight, automations read half, dispose-chat, reorder, VS Code publish interop
+
+- **`resolve` (READ) and `spawn --check`: spawn pre-flight via
+  `resolveSessionConfig`.** `resolve` renders the effective session
+  configuration a host computes for a spec — per-property rows with
+  provenance (`spec` / `host-default` / `schema-default` /
+  `unresolved`), the provider line first, and a spec key the host's
+  schema does not know named as unknown instead of silently dropped.
+  When the spec names no provider, the render says so in terms: the
+  provider is a HOST DEFAULT, inherited at create time (the Dec-18
+  inheritance case). `resolve --property <key> --query <text>` lists
+  `sessionConfigCompletions` for one property. `spawn --check` runs
+  the same resolution and stops: no ticket is minted, verified, or
+  consumed, and nothing is created. Posture fence, unchanged:
+  pre-flight informs the ticket; the ticket hash and the host's
+  create-time decision remain the authority.
+- **`automations list|triggers|runs` (READ)** — the read half of the
+  automations surface: trigger definitions
+  (`listAutomationTriggerDefinitions`), the automation catalogue
+  (root subscription + `automationReducer`), and run history
+  (`fetchAutomationRuns` — an empty ack; the page lands as
+  `automation/set` state and is read from the tracker). No automation
+  writes exist in this build; `runAutomation` stays refused at the
+  capability layer.
+- **`dispose-chat --session <uri> [--chat <uri>] [--force]` (WRITE)**
+  — dispose one chat of a session via `disposeChat`, with dispose's
+  ticket discipline (new `dispose-chat` domain). The canary resolves
+  the exact chat (default chat when `--chat` is omitted), refuses a
+  chat the session does not hold, and refuses a chat with a turn in
+  flight unless the ticket was minted with `--force`; verified by
+  reading the chat back out of the session's chat list. Host fact:
+  a session's DEFAULT chat cannot be disposed this way — hosts
+  answer the dispatch and change nothing (verified live against the
+  demo host; the VS Code reference host behaves the same), so the
+  live-verified target is a non-default chat.
+- **`reorder --session <uri> --order <pending-id,…>` (WRITE)** —
+  reorder a chat's queued messages via
+  `chat/queuedMessagesReordered`. The canary demands an exact
+  permutation of the live queue: unknown, missing, or duplicated ids
+  and a no-op order each refuse by name before anything is minted.
+  Keyed ticket in the new `reorder` domain over the full target
+  order; verified by reading the queue order back.
+- **Negotiation breadth.** The `initialize` offer is now the pinned
+  list `[1.1.0, 1.0.0, 0.10.0, 0.9.0, 0.8.0, 0.7.0]` — the library's
+  current version first, then the reference client's (ahpc) list in
+  its order — so older hosts still find a version they speak. A unit
+  test pins the exact list.
+- **Wait convergence (F1).** `waitForSessionStatus` re-subscribes on
+  a refresh interval (default 1s): hosts whose action stream goes
+  quiet settle waits from fresh snapshot read-back instead of timing
+  out against stale state. Verified live against both the demo host
+  and the reference host.
+- **`agents` read-back (F2).** The root catalogue's `activeSessions`
+  is not one shape: the SDK host announces a COUNT, other hosts an
+  array or an id-keyed object. All three are read; when the root
+  yields no session the verb falls back to the newest listed session,
+  then to this CLI's own spawn ledger for the host, before refusing.
+- **Host-gone presentation (F3).** A session the host has disposed
+  (state lifecycle `disposed`, or the session channel refuses with
+  "No agent for session") renders as `host-gone` in `sessions` rows,
+  is counted in the head line, and is excluded by `--blocked` — a
+  reaped provisional is no longer indistinguishable from a stuck one.
+- **Gate-park surfacing (F4).** `spawn-send` names a parked turn the
+  moment it parks — status plus the pending gates (kind:id) — again
+  when the gate set changes, and again when it clears; the JSON head
+  carries `parked` while parked and `settled.parked` at exit. No more
+  silent waits indistinguishable from a hung host.
+- **Watch accounting (F5).** `watch` counts envelopes RECEIVED
+  separately from events EMITTED (post-filter); the end line and the
+  timeout error carry both, so a quiet stream and a filtered stream
+  no longer look alike.
+- **Publish interop with the VS Code host (item 14).** Two defects,
+  both ours, diagnosed from a live wire capture against a standalone
+  VS Code agent host: (1) the bundle resource handlers did not
+  implement `resourceResolve` — the first request that host sends —
+  so its sync died with `-32601` before any list/read; the handler
+  now stats the bundle (canonical URI, type, size, mtime, file etag;
+  `NotFound` -32008 outside the bundle or missing). (2) The VS Code
+  host's plugin entries carry no `id` — they are keyed by `uri` —
+  and `flattenCustomizations` dropped id-less entries, so publish's
+  read-back reported failure for a sync the host had completed;
+  flattening now falls back to the entry's `uri` as its identity.
+  Live proof: a marker bundle published to a standalone VS Code host
+  verifies (`pluginId` = the bundle URI, skill expanded as a child).
+  Noted, not fixed here: that host also sends `ping` requests the
+  client package leaves unanswered (-32601); hosts tolerate it.
+- **Direct-mode token forms (items 12–13).** A direct `--url` may
+  carry a lone `?tkn=<token>` query — the form standalone hosts print
+  in their banner — as the connection's credential: it is used for
+  that connection only, never sent as a Bearer header alongside
+  (that host refuses Bearer with 403), and never appears in the
+  target label, listings, or `--wire` output; any other query is
+  still refused. Tokenless direct mode is a DECISION, recorded:
+  allowed only as the explicit `--no-token` flag, never as the
+  silent result of a missing token (an absent token is far more
+  often an operator error than intent, and a token-requiring loopback
+  gateway would otherwise fail later and stranger); `--no-token`
+  combined with any token source refuses as contradictory, and the
+  transport still confines tokenless connections to loopback IP
+  literals, so one can never leave this machine.
+- **Standing conformance lane (`conformance/`).** A pinned,
+  manual-per-release lane (runbook in `conformance/README.md`; the
+  Publish room runs it at release time — no scheduler) that builds
+  the reference demo host from a pinned clone SHA and runs the verb
+  matrix against it, including the wait-for-gate leg and every fix
+  above. First full run: 18/18 legs green.
+
+### Conformance fixes: refusal codes, rejection settlement, three queue/draft/read verbs
+
+- **Bug fix — `publish`'s bundle handlers now refuse with the
+  protocol's semantic resource codes.** The `resourceList` /
+  `resourceRead` handlers threw plain `Error`s, and the client
+  package answers a non-`RpcError` handler throw with generic
+  `-32603` — a host probing a missing file or a wrong URI got an
+  internal error instead of an answer. The handlers now throw
+  `RpcError` with `AhpErrorCodes`: `NotFound` (-32008) for a URI
+  outside the bundle, a missing file, a directory read as a file, or
+  a file listed as a directory; `PermissionDenied` (-32009) for a
+  path escaping the bundle root. The wire message is the bare
+  sentence (the package puts `err.message` on the wire verbatim, and
+  the `RpcError` constructor prefixes it — the handlers reset it,
+  the seam the reference client uses).
+- **RPC error text renders the host's sentence once.** The human
+  form of a `host-refused` error no longer doubles the
+  `RPC error <code>:` prefix the protocol package composes into the
+  message; the JSON form is byte-identical to before (the composed
+  text is pinned as `jsonMessage`).
+- **Dispatch refusals settle immediately, with the host's reason.**
+  Hosts echo a refused dispatch back as an action envelope carrying
+  the origin (`clientSeq` + `clientId`) and a `rejectionReason`.
+  Every write path that verifies by read-back (`prompt`/`send` in
+  all modes incl. the stop-and-send cancel, `archive`, `toggle`,
+  `publish`, `answer`, and the three verbs below) now settles on a
+  matching refusal echo at once — reported as `host-refused` with
+  the reason — instead of burning the whole verify window and
+  reporting a bare timeout. Read-back stays the success path; ticket
+  discipline is unchanged. A refused envelope is never reduced into
+  local state: it carries the action the host declined to apply.
+- **`unqueue --session <uri> --pending-id <id> [--kind queued|steering]`
+  (WRITE)** — remove one pending message via
+  `chat/pendingMessageRemoved`, the removal half of the queue
+  surface. The host removes only when id AND kind match, so the
+  canary resolves the message's actual kind from chat state: an
+  unknown id refuses, a kind mismatch refuses naming the real kind.
+  Keyed ticket in the new `unqueue` domain over the envelope (host
+  scope, session, pending id, kind); verified by reading the id back
+  out of chat state.
+- **`mark-read --session <uri> [--unread]` (WRITE)** — mark a session
+  read (or unread) via `session/isReadChanged`, the protocol's
+  read-mark, so a session read in depth here stops showing unread on
+  shared hosts. (The read verbs themselves stay READ tier and never
+  dispatch.) Keyed ticket in the new `mark-read` domain over the
+  envelope (host scope, session, target state); canary-checked
+  (already in the target state refuses); verified by reading the
+  IsRead flag back.
+- **`draft --session <uri> (--text-file <path> | --clear)` (WRITE)** —
+  set or clear a chat's host-held draft via `chat/draftChanged`: the
+  draft is composed state the host holds (`ChatState.draft` —
+  survives reloads, visible to other clients), never a sent turn;
+  clearing omits the draft field. The text rides in a file and is
+  never printed — outputs carry its length and sha256 only. Keyed
+  ticket in the new `draft` domain over the envelope (host scope,
+  session, the text's sha256 or null for a clear); canary-checked
+  (setting the held text, or clearing an absent draft, refuses);
+  verified by reading the draft back from chat state.
+- All three verbs are mutating commands under the safety envelope:
+  explicit target required, read-only latch applies, action-log
+  attempts recorded. The WRITE transport tier gains exactly their
+  three action types.
+
 ### Publish + dispose + the refusal class
 
 - **`publish --session <uri> --bundle <dir> [--name] [--off] [--hold <secs>]` (WRITE)**

@@ -33,7 +33,9 @@ export interface EnablementDecision {
 }
 
 export interface CustRow {
-  /** Session-unique opaque id — the id every targeting action takes. */
+  /** Session-unique opaque id — the id every targeting action takes.
+   *  For entries a host serves without an `id` (the VS Code host's
+   *  plugins), this is the entry's `uri`, its only identity there. */
   id: string;
   type: string;
   name: string;
@@ -92,13 +94,20 @@ function rowOf(entry: Record<string, unknown>, depth: number, parentId: string |
 
 /** Flatten a customization list into rows, parents before children,
  *  with effective enablement resolved down the tree. Malformed entries
- *  (no id/type) are skipped — the catalogue is host data, not ours. */
+ *  (no identity/type) are skipped — the catalogue is host data, not
+ *  ours. An entry's identity is its `id` when it carries one, else its
+ *  `uri`: the VS Code host keys plugin entries by uri alone (no `id`
+ *  field — diagnosed live), and dropping those entries
+ *  made a fully synced plugin invisible to every read-back built on
+ *  this flatten, publish's included. */
 export function flattenCustomizations(list: readonly unknown[] | undefined): CustRow[] {
   const out: CustRow[] = [];
   const walk = (entries: readonly unknown[], depth: number, parentId: string | null, parentEffective: boolean): void => {
     for (const e of entries) {
-      if (!isObj(e) || typeof e.id !== "string" || typeof e.type !== "string") continue;
-      const row = rowOf(e, depth, parentId, parentEffective);
+      if (!isObj(e) || typeof e.type !== "string") continue;
+      const id = typeof e.id === "string" ? e.id : typeof e.uri === "string" ? e.uri : null;
+      if (id === null) continue;
+      const row = rowOf({ ...e, id }, depth, parentId, parentEffective);
       out.push(row);
       if (Array.isArray(e.children)) walk(e.children, depth + 1, row.id, row.effectiveEnabled);
     }

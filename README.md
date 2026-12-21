@@ -88,7 +88,14 @@ came back as a JSON-RPC error response (the JSON form carries
 `rpcCode`). It is distinct from `host-error` (transport failure,
 malformed frames, anything else) and from an absent session (a read
 result, not an error) — a refusal is forever, a transport failure is
-transient, and the remediation differs.
+transient, and the remediation differs. It also covers dispatch
+refusals: a host refuses a dispatched action by echoing it back with
+a `rejectionReason`, and a write verb now settles on that echo
+immediately — `host-refused` with the host's reason in the message —
+instead of waiting out the verify window and reporting a bare
+timeout. (The human-readable form of an RPC error prints the host's
+sentence once; the JSON form keeps the exact composed message,
+`RPC error <code>:` prefix and all.)
 
 ## More
 
