@@ -16,6 +16,8 @@ import { main } from "../src/cli.js";
 import { sha256Hex } from "../src/prompt.js";
 import { mintArchiveTicket } from "../src/archive.js";
 import { mintToggleTicket } from "../src/toggle.js";
+import { mintPublishTicket } from "../src/publish.js";
+import { mintDisposeTicket } from "../src/dispose.js";
 import { mintAnswerTicket } from "../src/gates.js";
 import { consumeTicket, mintTicket, verifyTicket } from "../src/tickets.js";
 import { TOKEN_ENV } from "../src/direct.js";
@@ -271,6 +273,8 @@ test("policy: off-policy target refused with zero token/transport calls — ever
     ["spawn", "--spec-file", f["spec.json"], "--ticket-sha256", sha256Hex(SPEC)],
     ["spawn-send", "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(`${SPEC}\n${BODY}`)],
     ["toggle", S1, "plug1", "--confirm-sha256", "0".repeat(64)],
+    ["publish", "--session", S1, "--bundle", "bundle-dir", "--confirm-sha256", "0".repeat(64)],
+    ["dispose", "--session", S1, "--confirm-sha256", "0".repeat(64)],
     ["exec", "hello?", "--ticket-sha256", sha256Hex("exec")],
   ];
   for (const argv of argvs) {
@@ -357,6 +361,8 @@ test("mutations without --tunnel/--url are refused even when discovery would res
     ["spawn", "--spec-file", f["spec.json"], "--ticket-sha256", sha256Hex(SPEC)],
     ["spawn-send", "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", sha256Hex(`${SPEC}\n${BODY}`)],
     ["toggle", S1, "plug1", "--confirm-sha256", "0".repeat(64)],
+    ["publish", "--session", S1, "--bundle", "bundle-dir", "--confirm-sha256", "0".repeat(64)],
+    ["dispose", "--session", S1, "--confirm-sha256", "0".repeat(64)],
     ["exec", "hello?", "--ticket-sha256", sha256Hex("exec")],
   ];
   assert.deepEqual(new Set(cases.map((c) => c[0])), MUTATING_COMMANDS);
@@ -390,6 +396,8 @@ test("latch: every live mutating command is refused pre-gate (no gate files, no 
     (dir) => ["spawn", ...T(), "--spec-file", f["spec.json"], "--ticket-sha256", mintTicket(dir, "spawn", SPEC)],
     (dir) => ["spawn-send", ...T(), "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", mintTicket(dir, "spawn-send", `${SPEC}\n${BODY}`)],
     (dir) => ["toggle", ...D(), S1, "plug1", "--confirm-sha256", mintToggleTicket(dir, { v: 1, command: "toggle", hostScope: NURL(), sessionUri: S1, customizationId: "plug1", enabled: true })],
+    (dir) => ["publish", ...D(), "--session", S1, "--bundle", "bundle-dir", "--confirm-sha256", mintPublishTicket(dir, { v: 1, command: "publish", hostScope: NURL(), sessionUri: S1, bundleUri: "ahp-devtunnel-cli://bundle/x", bundleName: "x", nonce: "0".repeat(64), enabled: true, holdMs: 0 })],
+    (dir) => ["dispose", ...D(), "--session", S1, "--confirm-sha256", mintDisposeTicket(dir, { v: 1, command: "dispose", hostScope: NURL(), sessionUri: S1, force: false })],
     (dir) => ["exec", ...D(), "hello?", "--ticket-sha256", mintTicket(dir, "spawn-send", "{}\nhello?")],
   ];
   for (const mk of cases) {

@@ -81,7 +81,14 @@ the human text goes to stderr. A failure prints
 set — never extend it without updating this list and the code in the
 same change (a test pins the two against each other):
 
-Error codes (fixed set): `usage`, `disconnected`, `gate-disabled`, `not-allowlisted`, `sha-mismatch`, `title-mismatch`, `host-error`, `timeout`, `registration-failed`, `xdev-refused`, `core-unresolved`, `core-hash-mismatch`
+Error codes (fixed set): `usage`, `disconnected`, `gate-disabled`, `not-allowlisted`, `sha-mismatch`, `title-mismatch`, `host-error`, `host-refused`, `timeout`, `registration-failed`, `xdev-refused`, `core-unresolved`, `core-hash-mismatch`
+
+`host-refused` is the host saying no: the request reached the host and
+came back as a JSON-RPC error response (the JSON form carries
+`rpcCode`). It is distinct from `host-error` (transport failure,
+malformed frames, anything else) and from an absent session (a read
+result, not an error) — a refusal is forever, a transport failure is
+transient, and the remediation differs.
 
 ## More
 

@@ -20,6 +20,7 @@
  *  Commands signal a controlled failure by throwing `CliError(code, message)`;
  *  main() renders it via `reportError` (human: the message on stderr; json:
  *  failJson). Uncontrolled throws are classified by `classifyError`. */
+import { RpcError } from "@microsoft/agent-host-protocol/client";
 import { DisconnectedError } from "./connection.js";
 import { CapabilityDeniedError } from "./capability.js";
 import { GatewayTimeout } from "./tunnel-gateway.js";
@@ -30,7 +31,7 @@ import { CanaryError, TitleMismatchError } from "./prompt.js";
 /** The fixed error-code set. Never extend without a README + test update. */
 export const ERROR_CODES = [
   "usage", "disconnected", "gate-disabled", "not-allowlisted",
-  "sha-mismatch", "title-mismatch", "host-error", "timeout",
+  "sha-mismatch", "title-mismatch", "host-error", "host-refused", "timeout",
   "registration-failed", "xdev-refused", "core-unresolved", "core-hash-mismatch",
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
@@ -113,6 +114,14 @@ export function classifyError(e: unknown): Classified {
   if (e instanceof GatewayTimeout) return { code: "timeout", message, exitCode: 1 };
   if (e instanceof TitleMismatchError) return { code: "title-mismatch", message: `canary abort: ${message}`, exitCode: 1 };
   if (e instanceof CanaryError) return { code: "host-error", message: `canary abort: ${message}`, exitCode: 1 };
+  // Host refusal is its own class: the
+  // request REACHED the host and the host said no (an RpcError response
+  // — session gone, not the owner, action not applicable). That is
+  // forever, where a transport failure is transient and an absent
+  // session is a read result; conflating them is what made stale-state
+  // probes misdiagnose refusals as offline hosts. The RPC code rides
+  // in `extra` so --json consumers can branch on it.
+  if (e instanceof RpcError) return { code: "host-refused", message: `host refused the request (RPC error ${e.code}): ${message}`, exitCode: 1, extra: { rpcCode: e.code } };
   return { code: "host-error", message, exitCode: 1 };
 }
 

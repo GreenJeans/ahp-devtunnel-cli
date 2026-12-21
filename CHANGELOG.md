@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+### Publish + dispose + the refusal class
+
+- **`publish --session <uri> --bundle <dir> [--name] [--off] [--hold <secs>]` (WRITE)**
+  — publish a customization bundle (an Open Plugins directory tree)
+  into a session via `session/activeClientSet`, closing the gap B28
+  proved (no verb existed; the transport allowlist excluded the
+  action; a ~200-line hand harness did it instead). This client joins
+  the session as an active client carrying the bundle as one plugin
+  customization and serves its files to the host over
+  `resourceList`/`resourceRead` for the life of the run. The bundle
+  descriptor is minimal and local: name (manifest, directory, or
+  `--name`), manifest version when declared, and a content nonce
+  (sha256 over the file listing + contents — the protocol's own
+  change token). No manifest format or set identity: those wait on
+  the axes design. Gates, toggle-shaped: a keyed ticket in the new
+  `publish` domain over the full envelope (host scope, session,
+  bundle URI, name, nonce, target state, hold), the write flag, and
+  the session allowlist; canary-checked (unknown session, or this
+  exact content already published, refuses — changed content is a
+  new nonce and publishes as an update); verified by reading the
+  session's customization state back (plugin present, expanded to
+  children when the bundle carries discoverable content). A
+  publication lives while a client holds it: `--hold <secs>` keeps
+  the run connected after verification; without it the run publishes,
+  verifies, and exits, and the host reaps the entry on its schedule.
+- **`dispose --session <uri> [--force]` (WRITE)** — DELETE a session
+  via the `disposeSession` request (a gated request method, not an
+  action — archive stays the reversible state flag). Gates: a keyed
+  ticket in the new `dispose` domain over the envelope (host scope,
+  session, force), the write flag, and the session allowlist.
+  Canary: a session with a turn in flight (in progress, or parked on
+  input) refuses unless `--force` was ticketed. Verified by reading
+  the host's catalogue back — the session gone is the success, never
+  the request's ack; still listed at the deadline fails the run.
+- **`host-refused` error class** — a host's JSON-RPC error response
+  (the request reached the host; the host said no) now classifies
+  separately from `host-error` (transport failure) and from absence
+  (a read result), with the RPC code carried as `rpcCode` in the
+  `--json` error object. From ahpc's taxonomy: refusal is forever,
+  offline is transient, the remediation differs.
+
 ### Steal round: export, customizations + toggle, --wire, changes, exec
 
 - **`export <session>` (READ)** — the whole session as one document:
