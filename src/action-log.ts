@@ -36,6 +36,13 @@ export type ParamValue = string | number | boolean | null;
 
 export interface ActionLogEntry {
   ts: string;
+  /** serve-mcp attribution (H1): the server-start seat and server
+   *  instance id. Absent on one-shot CLI lines. */
+  seat?: string;
+  server?: string;
+  /** The standing envelope id that authorized the action (H2),
+   *  when the action ran under an envelope instead of a ticket. */
+  envelope?: string;
   command: string;
   host: string | null;
   session: string | null;
@@ -76,6 +83,9 @@ export class ActionAttempt {
   readonly id = randomUUID();
   host: string | null = null;
   session: string | null = null;
+  seat?: string;
+  server?: string;
+  envelope?: string;
   ticket: string | null = null;
   params: Record<string, ParamValue> = {};
   stage: Stage = "pre";
@@ -83,7 +93,7 @@ export class ActionAttempt {
   constructor(readonly command: string, private readonly dir: () => string, private readonly warn: (s: string) => void = (s) => console.error(s), private readonly policyActive: () => boolean = () => false, private readonly latchEnv?: StateDirEnv) {}
 
   private entry(phase: "intent" | "outcome", result: ActionResult | null, certainty: ActionCertainty): ActionLogEntry {
-    return { ts: new Date().toISOString(), command: this.command, host: this.host, session: this.session, ticket: this.ticket, params: { ...this.params }, result, certainty, phase, attempt: this.id };
+    return { ts: new Date().toISOString(), ...(this.seat !== undefined ? { seat: this.seat } : {}), ...(this.server !== undefined ? { server: this.server } : {}), ...(this.envelope !== undefined ? { envelope: this.envelope } : {}), command: this.command, host: this.host, session: this.session, ticket: this.ticket, params: { ...this.params }, result, certainty, phase, attempt: this.id };
   }
   private write(e: ActionLogEntry): string | undefined {
     let dir: string; let err: string | undefined;

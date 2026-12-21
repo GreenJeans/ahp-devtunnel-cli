@@ -50,7 +50,7 @@ export { READ_ONLY_FILE };
  *  latch, so the live/latch/explicit-target checks refine by
  *  subcommand via isMutatingCommand in cli.ts; this set records that
  *  the command CAN mutate. */
-export const MUTATING_COMMANDS: ReadonlySet<string> = new Set(["prompt", "send", "archive", "answer", "spawn", "spawn-send", "steer", "toggle", "exec", "publish", "dispose", "unqueue", "mark-read", "draft", "dispose-chat", "reorder", "files"]);
+export const MUTATING_COMMANDS: ReadonlySet<string> = new Set(["prompt", "send", "archive", "answer", "spawn", "spawn-send", "steer", "toggle", "exec", "publish", "dispose", "unqueue", "mark-read", "draft", "dispose-chat", "reorder", "files", "cancel"]);
 
 /** A refusal made by the safety envelope. A CliError (so it renders like
  *  every other controlled failure); the class marks it for the action log. */

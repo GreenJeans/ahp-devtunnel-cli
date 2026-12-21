@@ -252,6 +252,30 @@ export const COMMANDS: Record<string, CommandFlags> = {
     usage: `ahp-devtunnel-cli changes ${TGT} --session <ahp-session:/…> [--file <path>] [--json]`,
     notes: "READ tier. List the session's changesets (scope, files, per-file state). --file <path> prints one file's content as the host serves it (the after side; the before side for a deletion; binary content is reported, not dumped). Review-marking and commit are protocol operations this verb deliberately does not expose. Templated changesets (per-turn) are listed from the catalogue but not expanded.",
   },
+  cancel: {
+    values: [...HOST, "--session", "--turn", "--confirm-sha256"], bools: ["--dry-run", "--json"],
+    usage: `ahp-devtunnel-cli cancel ${TGT} --session <ahp-session:/…> [--turn <turnId>] (--dry-run | --confirm-sha256 <ticket>) [--json]`,
+    notes: "WRITE tier. Cancel the session's in-flight turn via chat/turnCancelled and send nothing after it (stop-and-send is the composed form). --dry-run resolves the active turn when --turn is omitted and mints a keyed ticket in the cancel domain over the envelope (host scope, session, exact turn id); a live run whose active turn has moved on refuses in the canary. Gates: the ticket, the write flag, and the session allowlist; verified by reading the active turn back. A host refusal settles as host-refused with the host's reason.",
+  },
+  "serve-mcp": {
+    values: [...HOST, "--seat", "--hosts-file", "--lifecycle-file"], bools: [],
+    usage: `ahp-devtunnel-cli serve-mcp --seat <seat> (${TGT} | --hosts-file <path>) [--lifecycle-file <path>] [--wire <file>]`,
+    notes: [
+      "Long-lived MCP server over stdio (one JSON-RPC value per line; stdout is MCP only, diagnostics on stderr). One host connection per configured host, opened lazily through the usual direct/tunnel path.",
+      "--seat is required server-start configuration, recorded in every action-log line the server emits; it is never a per-call argument. Single host: the usual --tunnel/--url targeting. Multiple hosts: --hosts-file <path> with a JSON array of {name?, tunnel?|url?, tokenFile?, noToken?, allowHostMismatch?} — never token values in the file.",
+      "READ tools are free. Every write tool requires a presented per-action ticket minted outside caller control through the CLI --dry-run path; the server exposes no mint operation, no gate-answer tool, and no changeset/automation writes. Writes also need the pre-existing .write-enabled flag (the server never raises gate files) and, for session-targeted writes, the session in .write-sessions — both re-read per call.",
+      "Sessions the server spawns emit lifecycle events (created/turn/input/disposed) to --lifecycle-file (default .mcp-lifecycle.jsonl in the state dir) with this server as runner of record.",
+    ].join("\n"),
+  },
+  envelope: {
+    values: [...HOST, "--seat", "--actions", "--uri", "--budget", "--expires-in", "--id"], bools: ["--json"], positionals: 1,
+    usage: `ahp-devtunnel-cli envelope mint --seat <seat> ${TGT} --actions <tool,tool,…> [--uri <uri,uri,…>] [--budget <n>] [--expires-in <dur>] | envelope show [--id <envelope id>] | envelope revoke --id <envelope id> [--json]`,
+    notes: [
+      "Standing envelopes (Cluster H slice 2): the operator-side issuer for the MCP server's envelope authorization. mint IS the approval act (like bind-token): it writes a signed mandate into the state dir — seat, one host, covered MCP tool names, budget, expiry, and for files actions a URI allowlist — and prints the envelope id. There is deliberately no --dry-run: nothing is previewed, the mint is the act.",
+      "Mintable actions are the ruled set only: the INTERACT tools (send_turn, queue_turn, unqueue, cancel_turn, answer_question, set_draft, mark_read), archive_session, publish_bundle, toggle_customization, reorder_queue, and the files constructive four (files_write, files_mkdir, files_move, files_copy — these REQUIRE --uri). new_session, dispose_session, dispose_chat, and files_delete are never enveloped: minting one that names them refuses. Defaults: budget 200, expiry 24h.",
+      "show lists envelopes with status (active/expired/revoked/exhausted) and spend counts; revoke drops the marker the server checks on every call — a revoked (or deleted, or expired, or exhausted) envelope authorizes nothing further, and there is no ticketless fallback: the per-action ticket path is unchanged.",
+    ].join("\n"),
+  },
   exec: {
     values: [...HOST, "--ticket-sha256", "--confirm-sha256", "--timeout-ms", "--agent", ...MODEL], bools: ["--dry-run", "--json"], positionals: 1,
     usage: `ahp-devtunnel-cli exec ${TGT} <text> [--agent <ahp-agent:/…>] [--model <id>] --ticket-sha256 <ticket> [--confirm-sha256 <digest>] [--timeout-ms <ms>] [--dry-run] [--json]`,
@@ -284,10 +308,10 @@ export const COMMANDS: Record<string, CommandFlags> = {
  *  verb can never silently vanish from help. */
 export const COMMAND_GROUPS: readonly { name: string; commands: readonly string[] }[] = [
   { name: "Sessions", commands: ["state", "sessions", "export", "archive", "toggle", "publish", "dispose", "dispose-chat", "mark-read"] },
-  { name: "Turns", commands: ["prompt", "send", "steer", "unqueue", "reorder", "draft", "spawn", "spawn-send", "exec", "wait", "watch"] },
+  { name: "Turns", commands: ["prompt", "send", "steer", "cancel", "unqueue", "reorder", "draft", "spawn", "spawn-send", "exec", "wait", "watch"] },
   { name: "Answering", commands: ["gates", "answer", "attend"] },
   { name: "Harness", commands: ["models", "agents", "customizations", "changes", "files", "read", "fanout", "term", "events", "registry-advance", "resolve", "automations"] },
-  { name: "Hosts", commands: ["auth", "hosts", "probe", "sync", "enrich", "health", "bind-token", "connect", "disconnect", "connection"] },
+  { name: "Hosts", commands: ["serve-mcp", "envelope", "auth", "hosts", "probe", "sync", "enrich", "health", "bind-token", "connect", "disconnect", "connection"] },
   // This package only: the lane verbs are grouped here so the
   // table covers every command in COMMANDS.
   { name: "Lane", commands: ["lane-init", "lane-open", "lane-status", "lane-post", "lane-propose", "lane-leg", "lane-sync", "lane-receipts", "lane-audit", "lane-attestation-post", "lane-revocation-post", "lane-render"] },

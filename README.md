@@ -97,6 +97,24 @@ timeout. (The human-readable form of an RPC error prints the host's
 sentence once; the JSON form keeps the exact composed message,
 `RPC error <code>:` prefix and all.)
 
+## MCP server: `serve-mcp`
+
+`serve-mcp --seat <seat> (--tunnel <id> | --url <ws(s)://…>)` runs
+this CLI as a Model Context Protocol server over stdio: 33 tools —
+14 read tools free, every write tool requiring authorization. There
+is **no mint operation**: writes present either a pre-minted
+per-action ticket (the CLI's own `--dry-run` tickets verify
+unchanged) or a **standing envelope** — an operator-minted,
+HMAC-signed mandate (`envelope mint|show|revoke`) covering a ruled
+action set for one seat and one host, with a URI allowlist, a spend
+budget, and an expiry; the server checks and spends it per verified
+dispatch. Spawn, dispose, dispose-chat, and files delete are never
+enveloped — per-action tickets forever. Gate answers for tool-call
+confirmations are never exposed. The server never raises the write
+gate files itself; removing `.write-enabled` or setting
+`.read-only` disables its writes immediately. Refusals return as
+MCP `isError` results carrying the error class and reason.
+
 ## More
 
 - [docs/details.md](docs/details.md): why this exists, the full safety model, the state directory, the full command reference, direct connection mode, the JSON output contract, send modes, compatibility, and tests

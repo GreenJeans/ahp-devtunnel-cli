@@ -2,6 +2,91 @@
 
 ## Unreleased
 
+### MCP server over stdio: `serve-mcp`
+
+- **`serve-mcp --seat <seat> (--tunnel <id>|--url <ws> | --hosts-file <json>)`**
+  — the CLI as an MCP server over stdio (hand-rolled JSON-RPC core,
+  no SDK dependency; stdout is MCP only, diagnostics to stderr).
+  One held host connection per configured host, built through the
+  existing direct/tunnel connection path; hosts-file entries carry
+  `tokenFile` paths, never token values. 33 tools: 14 READ (free),
+  7 INTERACT and 12 MANAGE/SPAWN/files-write (ticketed).
+- **No mint operation, structurally.** No tool mints or dry-runs;
+  every write requires a presented pre-minted per-action ticket
+  (existing CLI ticket domains/preimages, so operator `--dry-run`
+  tickets verify here; host-bound `confirmTicket` under target
+  policy). Missing/wrong-action tickets refuse before dispatch and
+  burn nothing; presented tickets are logged only as sha256 digests.
+  A structural test scans `src/mcp/**` for mint imports/calls.
+- **Seat attribution.** `--seat` is server-start configuration; every
+  action-log line (reads, refusals, intent/outcome pairs) carries
+  `seat` + per-process `server` id.
+- **Lifecycle emission.** Server-spawned (and driven) sessions emit
+  `created` / `turn-started` / `turn-completed` / `input-needed` /
+  `disposed` events to `.mcp-lifecycle.jsonl` (configurable via
+  `--lifecycle-file`), runner-of-record stamped.
+- **Never exposed:** tool-call confirmations (`answer_question`
+  refuses tool-confirmation payloads/gates), changeset operations,
+  automation writes, terminals, `root/configChanged`, `set_title`.
+  `send_turn` blocks with progress; timeout leaves the turn running;
+  caller cancellation stops the turn that call started (the one
+  ticketless write, action-logged as `mcp:send_turn:cancel-on-abort`).
+- **Gate discipline.** The server never raises gate files: writes
+  require pre-existing `.write-enabled`, session writes require the
+  `.write-sessions` allowlist, re-read per call; dispatch opens an
+  exact channel/URI capability window per call. `publish_bundle`
+  holds for the server lifetime (`holdSeconds: 0` = until unpublish
+  or exit, diverging from one-shot publish by necessity).
+- **`cancel` CLI verb** — cancel a session's active turn by id,
+  ticketed in a new `cancel` domain; dry-run may omit `--turn` and
+  mints against the active turn. `cancel_turn` is its MCP twin.
+- Tool schemas carry no fleet-internal vocabulary (checked against
+  the tool table in tests).
+
+### Standing envelopes for `serve-mcp`: `envelope`
+
+- **`envelope mint|show|revoke`** — the operator-side issuer for
+  standing envelopes: a signed mandate in the state dir
+  (`envelopes/<id>.json`, HMAC over the canonical contents, keyed
+  by the per-install ticket secret) binding one seat, one host, a
+  covered-action set, a budget (default 200), and an expiry
+  (default 24h). Mint IS the approval act (no `--dry-run`); the
+  MCP server only checks and spends — the no-mint structural
+  property is unchanged.
+- **Covered classes (ruled):** the seven INTERACT tools,
+  `archive_session`, `publish_bundle`, `toggle_customization`,
+  `reorder_queue`, and the files constructive four
+  (`files_write|mkdir|move|copy`), the files actions additionally
+  bound by the envelope's URI allowlist (an entry covers itself
+  and everything under it at a `/` boundary; move/copy check both
+  ends). `new_session`, `dispose_session`, `dispose_chat`, and
+  `files_delete` are never enveloped: minting one that names them
+  refuses, and presenting an envelope to them refuses by name.
+- **Enveloped calls** present `envelope: <id>` instead of a ticket
+  (both together refuse). Admission checks — binding, seat, host,
+  revoked, expired, action covered, URI allowlist, budget — run at
+  the present point inside the write lock; the spend is recorded
+  only after the dispatch settles verified, as one claim file per
+  spend under `envelopes/<id>.spends/`, so the countdown survives
+  restarts and a host refusal burns nothing. One active envelope
+  per (seat, host) per server process; a second refuses
+  (`envelope-binding`) until the first expires or is revoked.
+  Refusals carry their own classes: `envelope-expired`,
+  `envelope-exhausted`, `envelope-revoked`, `envelope-forged`,
+  `envelope-not-found`, `envelope-seat-mismatch`,
+  `envelope-host-mismatch`, `envelope-action-not-covered`,
+  `envelope-uri-not-allowed`. There is no ticketless fallback;
+  the per-action ticket path is unchanged. `confirmTicket` does
+  not apply under an envelope (the mandate is the host-bound
+  authorization).
+- **Attribution:** enveloped action-log lines carry the envelope
+  id (a reference, not a secret) plus the action and target;
+  enveloped `publish_bundle` lines also carry the bundle's sha256
+  content nonce. Gate files (`.write-enabled`, `.write-sessions`)
+  still apply to enveloped calls, and `answer_question` still
+  refuses tool-confirmation payloads under an envelope — before
+  admission, spending nothing.
+
 ### The file channel: `files`
 
 - **`files list|resolve|read|watch` (READ)** — host-side resources
