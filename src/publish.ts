@@ -22,7 +22,9 @@
  *  that disconnects (after its grace). `--hold <secs>` keeps this run
  *  connected, serving the bundle, for a bounded window after the
  *  verified publish; with no hold the run publishes, verifies, and
- *  exits, and the host reaps the entry on its own schedule.
+ *  exits, and the host reaps the entry on its own schedule. A host
+ *  refusal of the dispatch settles immediately as `rejection` (the
+ *  echo's rejectionReason), not as a verify timeout.
  *
  *  Ticket: a keyed ticket (src/tickets.ts) in the `publish` domain over
  *  the canonical-JSON envelope below (host scope, session, bundle URI,
@@ -32,15 +34,17 @@
  *  (unknown session, or the same bundle content already published,
  *  refuses), verified by read-back — a mismatch fails the run. */
 import type { AhpClient, ResourceRequestHandlers } from "@microsoft/agent-host-protocol/client";
-import { sessionReducer, type SessionState } from "@microsoft/agent-host-protocol";
+import { RpcError } from "@microsoft/agent-host-protocol/client";
+import { AhpErrorCodes, sessionReducer, type SessionState } from "@microsoft/agent-host-protocol";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, join, resolve, sep } from "node:path";
 import { canonicalJson } from "./envelope.js";
 import { flattenCustomizations } from "./customizations.js";
 import { CliError } from "./json-output.js";
 import { CanaryError, subscribeTracker } from "./prompt.js";
 import { mintTicket } from "./tickets.js";
+import { waitForDispatch } from "./tracker.js";
 import type { SessionTracker } from "./archive.js";
 
 /** Sanity bounds for a bundle directory: a plugin tree is small; a
@@ -181,8 +185,7 @@ export function mintPublishTicket(dir: string, e: PublishTicketEnvelope): string
 /** Undo the host's client-URI wrapping, if present: the host rewrites a
  *  published bundle URI as
  *  `vscode-agent-client://<clientId>/<scheme>!/<authority-or-"-">/<path>`
- *  when it asks the client for the bundle's files. Returns the
- *  unwrapped URI, or the input unchanged. */
+ *  when it asks the client for the bundle's files. Returns the unwrapped URI, or the input unchanged. */
 export function unwrapClientUri(uri: string, clientId: string): string {
   const prefix = `vscode-agent-client://${clientId}/`;
   if (!uri.startsWith(prefix)) return uri;
@@ -203,24 +206,74 @@ export function locateInBundle(uri: string, bundle: LoadedBundle, clientId: stri
   return undefined;
 }
 
+/** A serving refusal the host can act on. The package client answers
+ *  a handler throw by its type: an RpcError keeps its code, anything
+ *  else becomes -32603 InternalError with the semantics discarded
+ *  (dist/client/client.js, handleServerRequest) — so every refusal
+ *  below throws RpcError with the resource family's own codes:
+ *  NotFound (-32008) for what is not this bundle's / not there / not
+ *  a file, PermissionDenied (-32009) for a path escaping the bundle
+ *  root. The message is reset to the bare sentence after
+ *  construction: the RpcError constructor prefixes it ("RPC error
+ *  <code>: …") and the client puts err.message on the wire verbatim,
+ *  so without the reset the host's own RpcError would prefix it a
+ *  second time (ahpc's seam fix, its CONFORMANCE.md). */
+export function bundleRefusal(code: number, message: string): RpcError {
+  const err = new RpcError(code, message);
+  err.message = message;
+  return err;
+}
+
 function safeJoin(root: string, rel: string): string {
   const p = resolve(join(root, rel));
-  if (p !== root && !p.startsWith(root + sep)) throw new Error(`path escapes bundle root: ${rel}`);
+  if (p !== root && !p.startsWith(root + sep)) throw bundleRefusal(AhpErrorCodes.PermissionDenied, `path escapes bundle root: ${rel}`);
   return p;
 }
 
 /** Serve the bundle's files to the host for the life of the publish
  *  run: `resourceList` enumerates one directory level, `resourceRead`
  *  returns one file (utf-8 for text, base64 for binary or when the
- *  host asked for base64). Anything outside the bundle URI is refused. */
+ *  host asked for base64), and `resourceResolve` stats a path (the
+ *  protocol's stat+realpath). Anything outside the bundle URI is
+ *  refused.
+ *
+ *  resourceResolve is load-bearing, not decorative (diagnosed live against the VS Code standalone host): that host's
+ *  plugin manager resolves the bundle ROOT with resourceResolve
+ *  before it ever lists or reads, and a MethodNotFound answer makes
+ *  it report the bundle "nonexistent" and abandon the sync — the reference
+ *  host never sends resolve (it lists first), which is why publish worked
+ *  there and silently never landed here. The reference client's publish handlers
+ *  answer resolve the same way this does. */
 export function bundleResourceHandlers(bundle: LoadedBundle, clientId: string): ResourceRequestHandlers {
   type ReadResult = Awaited<ReturnType<NonNullable<ResourceRequestHandlers["resourceRead"]>>>;
+  type ResolveResult = Awaited<ReturnType<NonNullable<ResourceRequestHandlers["resourceResolve"]>>>;
   return {
+    resourceResolve: (params) => {
+      const loc = locateInBundle(String(params.uri), bundle, clientId);
+      if (!loc) throw bundleRefusal(AhpErrorCodes.NotFound, `not a bundle URI: ${params.uri}`);
+      const path = safeJoin(bundle.dir, loc.rel);
+      const follow = params.followSymlinks !== false;
+      let st;
+      try { st = follow ? statSync(path) : lstatSync(path); }
+      catch { throw bundleRefusal(AhpErrorCodes.NotFound, `not in the bundle: ${params.uri}`); }
+      const type = !follow && st.isSymbolicLink() ? "symlink" : st.isDirectory() ? "directory" : "file";
+      const canonical = loc.rel ? `${bundle.uri}/${loc.rel}` : bundle.uri;
+      return {
+        uri: canonical,
+        type,
+        size: st.size,
+        mtime: st.mtime.toISOString(),
+        ...(type === "file" ? { etag: `W/"${st.size}-${Math.floor(st.mtimeMs)}"` } : {}),
+      } as ResolveResult;
+    },
     resourceList: (params) => {
       const loc = locateInBundle(String(params.uri), bundle, clientId);
-      if (!loc) throw new Error(`not a bundle URI: ${params.uri}`);
+      if (!loc) throw bundleRefusal(AhpErrorCodes.NotFound, `not a bundle URI: ${params.uri}`);
       const dir = safeJoin(bundle.dir, loc.rel);
-      const entries = readdirSync(dir, { withFileTypes: true }).map((e) => ({
+      let dirents;
+      try { dirents = readdirSync(dir, { withFileTypes: true }); }
+      catch { throw bundleRefusal(AhpErrorCodes.NotFound, `not a listable bundle path: ${params.uri}`); }
+      const entries = dirents.map((e) => ({
         name: e.name,
         type: e.isDirectory() ? ("directory" as const) : ("file" as const),
       }));
@@ -228,9 +281,11 @@ export function bundleResourceHandlers(bundle: LoadedBundle, clientId: string): 
     },
     resourceRead: (params) => {
       const loc = locateInBundle(String(params.uri), bundle, clientId);
-      if (!loc) throw new Error(`not a bundle URI: ${params.uri}`);
+      if (!loc) throw bundleRefusal(AhpErrorCodes.NotFound, `not a bundle URI: ${params.uri}`);
       const file = safeJoin(bundle.dir, loc.rel);
-      if (!statSync(file).isFile()) throw new Error(`not a file: ${params.uri}`);
+      let isFile = false;
+      try { isFile = statSync(file).isFile(); } catch { isFile = false; }
+      if (!isFile) throw bundleRefusal(AhpErrorCodes.NotFound, `not a file: ${params.uri}`);
       const bytes = readFileSync(file);
       const binary = bytes.subarray(0, 8192).includes(0);
       // The encoding literal is asserted to the SDK's ContentEncoding
@@ -285,7 +340,7 @@ export async function dispatchPublish(
   client: AhpClient,
   planned: { plan: PublishPlan; tracker: SessionTracker },
   args: { clientId: string; enabled: boolean; verifyTimeoutMs?: number; holdMs?: number },
-): Promise<{ clientSeq: number; verified: boolean; pluginId: string | null; children: number }> {
+): Promise<{ clientSeq: number; verified: boolean; rejection?: string; pluginId: string | null; children: number }> {
   const { plan, tracker } = planned;
   client.setResourceRequestHandlers(bundleResourceHandlers(plan.bundle, args.clientId));
   try {
@@ -296,15 +351,16 @@ export async function dispatchPublish(
       if (!row) return null;
       return { id: row.id, children: rows.filter((r) => r.parentId === row.id).length };
     };
-    const verified = await tracker.waitFor((s) => {
+    const outcome = await waitForDispatch(tracker, (s) => {
       const rb = readback(s);
       return rb !== null && (!plan.bundle.childrenExpected || rb.children > 0);
-    }, args.verifyTimeoutMs ?? 30000);
+    }, { clientSeq: handle.clientSeq, clientId: args.clientId, timeoutMs: args.verifyTimeoutMs ?? 30000 });
+    const verified = outcome.verified;
     const rb = readback(tracker.state);
     if (verified && (args.holdMs ?? 0) > 0) {
       await new Promise((r) => setTimeout(r, args.holdMs));
     }
-    return { clientSeq: handle.clientSeq, verified, pluginId: rb?.id ?? null, children: rb?.children ?? 0 };
+    return { clientSeq: handle.clientSeq, verified, ...(outcome.rejection !== undefined ? { rejection: outcome.rejection } : {}), pluginId: rb?.id ?? null, children: rb?.children ?? 0 };
   } finally {
     client.setResourceRequestHandlers(null);
   }

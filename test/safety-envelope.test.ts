@@ -18,7 +18,13 @@ import { mintArchiveTicket } from "../src/archive.js";
 import { mintToggleTicket } from "../src/toggle.js";
 import { mintPublishTicket } from "../src/publish.js";
 import { mintDisposeTicket } from "../src/dispose.js";
+import { mintUnqueueTicket } from "../src/unqueue.js";
+import { mintDisposeChatTicket } from "../src/dispose-chat.js";
+import { mintReorderTicket } from "../src/reorder.js";
+import { mintMarkReadTicket } from "../src/mark-read.js";
+import { mintDraftTicket } from "../src/draft.js";
 import { mintAnswerTicket } from "../src/gates.js";
+import { mintFilesTicket } from "../src/files.js";
 import { consumeTicket, mintTicket, verifyTicket } from "../src/tickets.js";
 import { TOKEN_ENV } from "../src/direct.js";
 import { assertExplicitTarget, buildSendTicketEnvelope, canonicalJson, declaredHostFor, hostBoundPreimage, latchedDir, loadTargetPolicy, MUTATING_COMMANDS, READ_ONLY_FILE, sendTicketPreimage, TARGET_POLICY_FILE, EnvelopeRefusal, type HostBound } from "../src/envelope.js";
@@ -275,7 +281,13 @@ test("policy: off-policy target refused with zero token/transport calls — ever
     ["toggle", S1, "plug1", "--confirm-sha256", "0".repeat(64)],
     ["publish", "--session", S1, "--bundle", "bundle-dir", "--confirm-sha256", "0".repeat(64)],
     ["dispose", "--session", S1, "--confirm-sha256", "0".repeat(64)],
+    ["unqueue", "--session", S1, "--pending-id", "p1", "--confirm-sha256", "0".repeat(64)],
+    ["mark-read", "--session", S1, "--confirm-sha256", "0".repeat(64)],
+    ["draft", "--session", S1, "--clear", "--confirm-sha256", "0".repeat(64)],
+    ["dispose-chat", "--session", S1, "--confirm-sha256", "0".repeat(64)],
+    ["reorder", "--session", S1, "--order", "a,b", "--confirm-sha256", "0".repeat(64)],
     ["exec", "hello?", "--ticket-sha256", sha256Hex("exec")],
+    ["files", "delete", "--uri", "file:///ws/x", "--confirm-sha256", "0".repeat(64)],
   ];
   for (const argv of argvs) {
     const jsonFlag = argv[0] === "watch" ? [] : ["--json"];
@@ -363,7 +375,13 @@ test("mutations without --tunnel/--url are refused even when discovery would res
     ["toggle", S1, "plug1", "--confirm-sha256", "0".repeat(64)],
     ["publish", "--session", S1, "--bundle", "bundle-dir", "--confirm-sha256", "0".repeat(64)],
     ["dispose", "--session", S1, "--confirm-sha256", "0".repeat(64)],
+    ["unqueue", "--session", S1, "--pending-id", "p1", "--confirm-sha256", "0".repeat(64)],
+    ["mark-read", "--session", S1, "--confirm-sha256", "0".repeat(64)],
+    ["draft", "--session", S1, "--clear", "--confirm-sha256", "0".repeat(64)],
+    ["dispose-chat", "--session", S1, "--confirm-sha256", "0".repeat(64)],
+    ["reorder", "--session", S1, "--order", "a,b", "--confirm-sha256", "0".repeat(64)],
     ["exec", "hello?", "--ticket-sha256", sha256Hex("exec")],
+    ["files", "delete", "--uri", "file:///ws/x", "--confirm-sha256", "0".repeat(64)],
   ];
   assert.deepEqual(new Set(cases.map((c) => c[0])), MUTATING_COMMANDS);
   for (const argv of cases) {
@@ -398,7 +416,13 @@ test("latch: every live mutating command is refused pre-gate (no gate files, no 
     (dir) => ["toggle", ...D(), S1, "plug1", "--confirm-sha256", mintToggleTicket(dir, { v: 1, command: "toggle", hostScope: NURL(), sessionUri: S1, customizationId: "plug1", enabled: true })],
     (dir) => ["publish", ...D(), "--session", S1, "--bundle", "bundle-dir", "--confirm-sha256", mintPublishTicket(dir, { v: 1, command: "publish", hostScope: NURL(), sessionUri: S1, bundleUri: "ahp-devtunnel-cli://bundle/x", bundleName: "x", nonce: "0".repeat(64), enabled: true, holdMs: 0 })],
     (dir) => ["dispose", ...D(), "--session", S1, "--confirm-sha256", mintDisposeTicket(dir, { v: 1, command: "dispose", hostScope: NURL(), sessionUri: S1, force: false })],
+    (dir) => ["unqueue", ...D(), "--session", S1, "--pending-id", "p1", "--confirm-sha256", mintUnqueueTicket(dir, { v: 1, command: "unqueue", hostScope: NURL(), sessionUri: S1, pendingId: "p1", kind: "queued" })],
+    (dir) => ["mark-read", ...D(), "--session", S1, "--confirm-sha256", mintMarkReadTicket(dir, { v: 1, command: "mark-read", hostScope: NURL(), sessionUri: S1, isRead: true })],
+    (dir) => ["draft", ...D(), "--session", S1, "--clear", "--confirm-sha256", mintDraftTicket(dir, { v: 1, command: "draft", hostScope: NURL(), sessionUri: S1, textSha256: null, clear: true })],
+    (dir) => ["dispose-chat", ...D(), "--session", S1, "--chat", "ahp-chat:/c1", "--confirm-sha256", mintDisposeChatTicket(dir, { v: 1, command: "dispose-chat", hostScope: NURL(), sessionUri: S1, chatUri: "ahp-chat:/c1", force: false })],
+    (dir) => ["reorder", ...D(), "--session", S1, "--order", "a,b", "--confirm-sha256", mintReorderTicket(dir, { v: 1, command: "reorder", hostScope: NURL(), sessionUri: S1, order: ["a", "b"] })],
     (dir) => ["exec", ...D(), "hello?", "--ticket-sha256", mintTicket(dir, "spawn-send", "{}\nhello?")],
+    (dir) => ["files", "delete", ...D(), "--uri", "file:///ws/x", "--confirm-sha256", mintFilesTicket(dir, { v: 1, command: "files", operation: "delete", hostScope: NURL(), uri: "file:///ws/x", source: null, destination: null, contentSha256: null, bytes: null, encoding: null, mode: null, createOnly: null, ifMatch: null, failIfExists: null, recursive: false })],
   ];
   for (const mk of cases) {
     const dir = home({ tokens: true, readOnly: true, allow: [S1] });

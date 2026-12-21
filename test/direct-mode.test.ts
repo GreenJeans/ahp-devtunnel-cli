@@ -154,7 +154,7 @@ test("--url accepts: loopback/private/100.64/10 literals over ws://, any host ov
     ["wss://host.example:8443/ahp", "wss://host.example:8443", "wss://host.example:8443/ahp"],
     ["wss://8.8.8.8:9443", "wss://8.8.8.8:9443", "wss://8.8.8.8:9443/"],
   ];
-  for (const [raw, label, url] of ok) assert.deepEqual(parseDirectUrl(raw), { label, url }, raw);
+  for (const [raw, label, url] of ok) assert.deepEqual(parseDirectUrl(raw), { label, url, socketUrl: url }, raw);
 });
 
 test("--url rejects: ws:// to names or public/link-local addresses, other schemes, userinfo, query, fragment, junk", () => {

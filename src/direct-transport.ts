@@ -2,8 +2,12 @@
  *  Same frame handling and capability check as the tunnel transport (the
  *  send path refuses anything outside the READ tier unless a WriteGate
  *  allows it), minus the Dev Tunnels parts: no gateway handshake, no
- *  tunnel auth header. The host's token rides as `Authorization: Bearer`;
- *  with no token, only a loopback IP literal may be reached.
+ *  tunnel auth header. The host's token rides as `Authorization: Bearer`
+ *  — or, for a target whose URL carried `?tkn=` (the VS Code standalone
+ *  host, which refuses Bearer), in the socket URL's query, which is
+ *  that host's only accepted transport; the token-free `target.url`
+ *  remains the only form that reaches scopes and logs. With no token,
+ *  only a loopback IP literal may be reached.
  *  No proxy: the socket goes straight to the URL's host and port. */
 import WebSocket from "ws";
 import type { AhpTransport } from "@microsoft/agent-host-protocol/client";
@@ -32,7 +36,11 @@ export async function openDirectTransport(target: DirectTarget, opts: DirectOpen
     throw new CliError("usage", `${target.label}: no connection token — an unauthenticated connection is allowed only to a loopback IP literal (127.0.0.0/8, ::1); pass --token-file <path> or set ${TOKEN_ENV}`);
   }
   const timeoutMs = opts.timeoutMs ?? 30000;
-  const ws = new WebSocket(target.url, opts.token ? { headers: { Authorization: `Bearer ${opts.token.reveal()}` } } : {});
+  // The socket opens socketUrl (which carries ?tkn= when the target has
+  // a query token); a Bearer header is sent only for a token that did
+  // NOT arrive by query — a host that takes ?tkn= refuses Bearer (403),
+  // and sending both would present two credentials for one connection.
+  const ws = new WebSocket(target.socketUrl, opts.token && !target.queryToken ? { headers: { Authorization: `Bearer ${opts.token.reveal()}` } } : {});
   const queued: string[] = [];
   ws.on("message", (data: WebSocket.RawData) => { queued.push(data.toString()); });
   let timer: NodeJS.Timeout | undefined;

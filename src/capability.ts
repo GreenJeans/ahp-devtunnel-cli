@@ -7,32 +7,77 @@
  *  carrying only the WRITE_ACTION_TYPES below, and only when a WriteGate is supplied
  *  with enabled=true and the exact target channel in its channel set. The
  *  gate is constructed per-connection by the prompt/archive commands after canary
- *  checks; with no gate (every other command) writes stay denied. */
+ *  checks; with no gate (every other command) writes stay denied.
+ *  Resource writes are the same tier keyed differently: their
+ *  channel is the constant root, so the gate checks the exact target
+ *  URI(s) against its `resourceUris` set instead (RESOURCE_WRITE_METHODS). */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 export const READ_METHODS = new Set([
   "initialize", "reconnect", "ping", "subscribe", "unsubscribe",
   "listSessions", "fetchTurns", "resourceRead",
+  // The file channel's read half (src/files.ts). resourceList /
+  // resourceResolve join resourceRead: listing and stat-ing a host
+  // resource changes nothing on the host. The write half of the
+  // family is RESOURCE_WRITE_METHODS below, URI-gated.
+  "resourceList", "resourceResolve",
+  // Watch leg: createResourceWatch allocates a watch channel
+  // (subscribe/unsubscribe above carry its lifecycle; the watcher
+  // releases on last unsubscribe). It mutates no file — the host's
+  // file:watch grant + folder bounds refuse it host-side (-32009).
+  "createResourceWatch",
+  // Spawn pre-flight (resolve a spec against the host without
+  // creating anything; src/resolve.ts) and the automations read half
+  // (src/automations.ts). fetchAutomationRuns is a request whose
+  // payload arrives as state on the automations channel; it creates
+  // nothing and starts nothing — runAutomation stays refused (the
+  // 2026-12-27 row-10 revisit owns the substrate question).
+  "resolveSessionConfig", "sessionConfigCompletions",
+  "listAutomationTriggerDefinitions", "fetchAutomationRuns",
 ]);
 export const WRITE_METHODS = new Set(["dispatchAction"]);
 /** Client-dispatchable actions the WRITE tier permits: turnStarted
  *  (immediate send), pendingMessageSet (queue/steer send modes),
+ *  pendingMessageRemoved (unqueue a pending message; src/unqueue.ts),
  *  turnCancelled (stop-and-send), and session/isArchivedChanged
  *  (archive/unarchive), chat/inputCompleted (answer an input request) and
  *  chat/toolCallConfirmed (approve/deny a pending tool call) and
  *  session/titleChanged (the spawn label, on the just-created session) and
  *  session/customizationToggled (toggle one customization's enablement in
  *  a session; src/toggle.ts) and session/activeClientSet (publish this
- *  client's customization bundle into a session; src/publish.ts). Same gate
+ *  client's customization bundle into a session; src/publish.ts) and
+ *  session/isReadChanged (mark a session read/unread; src/mark-read.ts)
+ *  and chat/draftChanged (set/clear a chat's host-held draft;
+ *  src/draft.ts) and chat/queuedMessagesReordered (reorder a chat's
+ *  pending queue; src/reorder.ts). Same gate
  *  for all: flag + exact target channel allowlist, per connection. */
-export const WRITE_ACTION_TYPES = new Set(["chat/turnStarted", "chat/pendingMessageSet", "chat/turnCancelled", "session/isArchivedChanged", "chat/inputCompleted", "chat/toolCallConfirmed", "session/titleChanged", "session/customizationToggled", "session/activeClientSet"]);
+export const WRITE_ACTION_TYPES = new Set(["chat/turnStarted", "chat/pendingMessageSet", "chat/pendingMessageRemoved", "chat/turnCancelled", "session/isArchivedChanged", "chat/inputCompleted", "chat/toolCallConfirmed", "session/titleChanged", "session/customizationToggled", "session/activeClientSet", "session/isReadChanged", "chat/draftChanged", "chat/queuedMessagesReordered"]);
 /** Request methods (not dispatchAction) the WRITE tier permits, each
  *  gated exactly like a spawn: gate enabled + the exact target channel
  *  (params.channel) in the gate's channel set. `disposeSession` is the
  *  protocol's session DELETE — a request, not an action (archive is the
- *  state action; dispose is the removal). src/dispose.ts. */
-export const WRITE_REQUEST_METHODS = new Set(["disposeSession"]);
+ *  state action; dispose is the removal). src/dispose.ts. `disposeChat`
+ *  is the chat-level counterpart (src/dispose-chat.ts), same discipline. */
+export const WRITE_REQUEST_METHODS = new Set(["disposeSession", "disposeChat"]);
+/** Resource write requests (src/files.ts): the file channel's
+ *  mutating half. These do NOT fit WRITE_REQUEST_METHODS' channel
+ *  discipline — every resource request carries the constant channel
+ *  `ahp-root://` and names its target by URI (`params.uri`, or
+ *  `params.source` + `params.destination` for move/copy), so a gate
+ *  keyed on the channel would admit any URI the moment it opened.
+ *  The gate therefore keys on the exact target URI(s): a frame is
+ *  admitted only when the gate is enabled, the channel is exactly
+ *  the root, and EVERY target URI the frame names is in the gate's
+ *  `resourceUris` allowlist (populated per-connection from the
+ *  verified ticket envelope, after the canary). A ticket for one
+ *  URI cannot write another — the refusal happens here, before
+ *  bytes reach the socket. `resourceRequest` is deliberately NOT
+ *  in this set (or any set): converting a host refusal into granted
+ *  access is not a verb this client performs. */
+export const RESOURCE_WRITE_METHODS = new Set([
+  "resourceWrite", "resourceDelete", "resourceMkdir", "resourceMove", "resourceCopy",
+]);
 /** Spawn tier (2026-12-03, a one-off probe approval): `createSession` and
  *  `createChat`, only when the gate is enabled and the exact client-minted
  *  URIs are in the gate's channel set (createSession: params.channel;
@@ -47,6 +92,12 @@ export interface WriteGate {
    *  the prompt command adds the one canary-verified chat URI after
    *  resolving it over the read path, before dispatching. */
   channels: Set<string>;
+  /** Exact resource URIs a RESOURCE_WRITE_METHODS frame may target
+   *  . Mutable the same way: the files verbs add exactly the
+   *  ticket envelope's URI(s) after the canary, before sending.
+   *  Absent = no resource write is admitted (every earlier gate
+   *  construction stays exactly as strict as it was). */
+  resourceUris?: Set<string>;
 }
 
 export class CapabilityDeniedError extends Error {
@@ -56,7 +107,7 @@ export class CapabilityDeniedError extends Error {
   }
 }
 
-interface ParsedMessage { method?: unknown; id?: unknown; result?: unknown; error?: unknown; params?: { channel?: string; action?: { type?: string } } }
+interface ParsedMessage { method?: unknown; id?: unknown; result?: unknown; error?: unknown; params?: { channel?: string; uri?: string; source?: string; destination?: string; action?: { type?: string } } }
 
 /** Fail-closed frame parse: unparseable strings, non-objects
  *  (null, primitives) and array batches are all rejected — the policy below
@@ -104,6 +155,23 @@ export function assertAllowed(message: unknown, gate?: WriteGate): void {
     if (!gate?.enabled) throw new CapabilityDeniedError(method, "WRITE tier disabled");
     const channel = parsed.params?.channel;
     if (!channel || !gate.channels.has(channel)) throw new CapabilityDeniedError(method, `channel not in write allowlist: ${channel ?? "(none)"}`);
+    return;
+  }
+  if (RESOURCE_WRITE_METHODS.has(method)) {
+    if (!gate?.enabled) throw new CapabilityDeniedError(method, "WRITE tier disabled");
+    // The channel is a constant for this family, not a target: it
+    // must be exactly the root (anything else is a malformed frame,
+    // not a wider grant), and admission turns on the URI(s).
+    const channel = parsed.params?.channel;
+    if (channel !== "ahp-root://") throw new CapabilityDeniedError(method, `resource writes ride the root channel, not: ${channel ?? "(none)"}`);
+    const targets = method === "resourceMove" || method === "resourceCopy"
+      ? [parsed.params?.source, parsed.params?.destination]
+      : [parsed.params?.uri];
+    for (const target of targets) {
+      if (!target || !gate.resourceUris?.has(target)) {
+        throw new CapabilityDeniedError(method, `resource URI not in write allowlist: ${target ?? "(none)"}`);
+      }
+    }
     return;
   }
   if (SPAWN_METHODS.has(method)) {

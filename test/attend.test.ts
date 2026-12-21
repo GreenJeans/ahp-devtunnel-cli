@@ -101,7 +101,7 @@ test("composed answerer: human-ticketed sessions derive human with basis 'policy
   assert.deepEqual(deriveAnswerer("tool-confirmation", { humanTicketed: true }), { answerer: "human", basis: "policy" });
   assert.deepEqual(deriveAnswerer("tool-confirmation", { humanTicketed: false }), { answerer: "attend", basis: "kind" });
   assert.deepEqual(deriveAnswerer("tool-confirmation"), { answerer: "attend", basis: "kind" });
-  const obs = { status: "input_needed" as const, title: null, activeTurn: { id: "t" }, lastTurn: null, gates: [{ kind: "tool-confirmation" as const, id: "g", turnId: "t" }] };
+  const obs = { status: "input_needed" as const, lifecycle: null, title: null, activeTurn: { id: "t" }, lastTurn: null, gates: [{ kind: "tool-confirmation" as const, id: "g", turnId: "t" }] };
   assert.deepEqual([composeStatus(obs, undefined, new Date(), { humanTicketed: true }).composed.waiting?.answerer, composeStatus(obs, undefined, new Date(), { humanTicketed: true }).composed.waiting?.answererBasis], ["human", "policy"]);
   assert.equal(composeStatus(obs, undefined).composed.waiting?.answererBasis, "kind");
 });

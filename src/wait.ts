@@ -36,11 +36,12 @@ export interface WaitResult {
 export async function waitForSessionStatus(
   client: AhpClient,
   sessionUri: string,
-  opts: { until?: WaitTarget; timeoutMs?: number; pollMs?: number } = {},
+  opts: { until?: WaitTarget; timeoutMs?: number; pollMs?: number; refreshMs?: number } = {},
 ): Promise<WaitResult> {
   const until = opts.until ?? "any";
   const timeoutMs = opts.timeoutMs ?? 600_000;
   const pollMs = opts.pollMs ?? 250;
+  const refreshMs = opts.refreshMs ?? 1000;
   const { result, subscription } = await client.subscribe(sessionUri);
   let state = (result as { snapshot: { state: SessionState } }).snapshot.state;
   const pump = (async () => {
@@ -54,6 +55,7 @@ export async function waitForSessionStatus(
   })();
   void pump;
   const t0 = Date.now();
+  let lastRefresh = t0;
   try {
     for (;;) {
       const status = decodeStatus(state.status as unknown as number).ahpStatus;
@@ -62,6 +64,27 @@ export async function waitForSessionStatus(
       }
       if (Date.now() - t0 >= timeoutMs) {
         return { reached: false, status, title: state.title ?? "", waitedMs: Date.now() - t0 };
+      }
+      // Readback refresh: the reduced action stream is only
+      // one host's dialect of the truth. On the SDK demo host a turn's
+      // completion never moved the reduced session status at all —
+      // wait polled 100 s past a finished turn while `state` read the
+      // truth throughout (demo-host-conformance F1). So wait also
+      // re-reads the snapshot on a slow cadence and adopts it: a fresh
+      // subscribe returns the host's current snapshot, which is the
+      // durable truth on every host (the protocol's own recovery
+      // path). The refresh subscription is a second local consumer on
+      // the same channel; closing it does not unsubscribe the main
+      // one. A failed refresh keeps the prior state — the action pump
+      // may still be carrying the truth.
+      if (Date.now() - lastRefresh >= refreshMs) {
+        lastRefresh = Date.now();
+        try {
+          const again = await client.subscribe(sessionUri);
+          const snap = (again.result as { snapshot?: { state: SessionState } }).snapshot?.state;
+          if (snap) state = snap;
+          await again.subscription.close().catch(() => {});
+        } catch { /* keep prior state */ }
       }
       await new Promise((r) => setTimeout(r, pollMs));
     }

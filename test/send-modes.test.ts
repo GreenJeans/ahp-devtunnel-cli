@@ -55,8 +55,8 @@ test("modeGateReason: stop-and-send requires a turn in flight", () => {
 
 const dispatchMsg = (channel: string, type: string) => ({ jsonrpc: "2.0", method: "dispatchAction", params: { channel, clientSeq: 1, action: { type } } });
 
-test("WRITE tier allows exactly the send, archive, gate-answer, toggle, and publish action types under gate", () => {
-  assert.deepEqual([...WRITE_ACTION_TYPES].sort(), ["chat/inputCompleted", "chat/pendingMessageSet", "chat/toolCallConfirmed", "chat/turnCancelled", "chat/turnStarted", "session/activeClientSet", "session/customizationToggled", "session/isArchivedChanged", "session/titleChanged"]);
+test("WRITE tier allows exactly the send, archive, gate-answer, toggle, publish, and queue action types under gate", () => {
+  assert.deepEqual([...WRITE_ACTION_TYPES].sort(), ["chat/draftChanged", "chat/inputCompleted", "chat/pendingMessageRemoved", "chat/pendingMessageSet", "chat/queuedMessagesReordered", "chat/toolCallConfirmed", "chat/turnCancelled", "chat/turnStarted", "session/activeClientSet", "session/customizationToggled", "session/isArchivedChanged", "session/isReadChanged", "session/titleChanged"]);
   const gate: WriteGate = { enabled: true, channels: new Set(["ahp-chat:/c1"]) };
   for (const type of WRITE_ACTION_TYPES) assert.doesNotThrow(() => assertAllowed(dispatchMsg("ahp-chat:/c1", type), gate));
 });
@@ -64,8 +64,13 @@ test("WRITE tier allows exactly the send, archive, gate-answer, toggle, and publ
 test("WRITE tier still denies unknown action types and ungated writes", () => {
   const gate: WriteGate = { enabled: true, channels: new Set(["ahp-chat:/c1"]) };
   assert.throws(() => assertAllowed(dispatchMsg("ahp-chat:/c1", "chat/turnCompleted"), gate), CapabilityDeniedError);
-  assert.throws(() => assertAllowed(dispatchMsg("ahp-chat:/c1", "chat/pendingMessageRemoved"), gate), CapabilityDeniedError);
-  assert.throws(() => assertAllowed(dispatchMsg("ahp-chat:/c1", "chat/queuedMessagesReordered"), gate), CapabilityDeniedError);
+  // chat/isReadChanged (the chat-channel read mark) stays denied; only
+  // session/isReadChanged is gated, by mark-read.
+  assert.throws(() => assertAllowed(dispatchMsg("ahp-chat:/c1", "chat/isReadChanged"), gate), CapabilityDeniedError);
+  // chat/queuedMessagesReordered was denied before reorder landed; the reorder
+  // verb admitted it to the WRITE tier (gate + exact channel still apply).
+  assert.doesNotThrow(() => assertAllowed(dispatchMsg("ahp-chat:/c1", "chat/queuedMessagesReordered"), gate));
+  assert.throws(() => assertAllowed(dispatchMsg("ahp-chat:/c1", "chat/queuedMessagesReordered")), CapabilityDeniedError);
   for (const type of ["chat/pendingMessageSet", "chat/turnCancelled"]) {
     assert.throws(() => assertAllowed(dispatchMsg("ahp-chat:/c1", type)), CapabilityDeniedError);
     assert.throws(() => assertAllowed(dispatchMsg("ahp-chat:/c1", type), { enabled: false, channels: new Set(["ahp-chat:/c1"]) }), CapabilityDeniedError);

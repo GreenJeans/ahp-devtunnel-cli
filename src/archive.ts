@@ -11,6 +11,7 @@ import { sessionReducer, type SessionState } from "@microsoft/agent-host-protoco
 import { decodeStatus } from "./map-session.js";
 import { CanaryError, TitleMismatchError, subscribeTracker } from "./prompt.js";
 import { mintTicket } from "./tickets.js";
+import { waitForDispatch } from "./tracker.js";
 
 export type SessionTracker = NonNullable<Awaited<ReturnType<typeof subscribeTracker<SessionState>>>>;
 
@@ -66,16 +67,19 @@ export async function planArchive(
 
 /** Dispatch the planned action and verify the IsArchived flag flips.
  *  Caller MUST have added plan.sessionUri to the transport WriteGate first.
- *  Returns verified=false on timeout (outcome unknown; do not retry). */
+ *  A host refusal settles immediately as `rejection` (the echo's
+ *  rejectionReason). Returns verified=false on timeout (outcome
+ *  unknown; do not retry). */
 export async function dispatchArchive(
   client: AhpClient,
   planned: { plan: ArchivePlan; tracker: SessionTracker },
   verifyTimeoutMs = 15000,
-): Promise<{ clientSeq: number; verified: boolean }> {
+  clientId?: string,
+): Promise<{ clientSeq: number; verified: boolean; rejection?: string }> {
   const handle = client.dispatch(planned.plan.sessionUri, planned.plan.action as never);
-  const verified = await planned.tracker.waitFor(
+  const outcome = await waitForDispatch(planned.tracker,
     (s) => decodeStatus(s.status as unknown as number).isArchived === planned.plan.isArchived,
-    verifyTimeoutMs,
+    { clientSeq: handle.clientSeq, clientId, timeoutMs: verifyTimeoutMs },
   );
-  return { clientSeq: handle.clientSeq, verified };
+  return { clientSeq: handle.clientSeq, verified: outcome.verified, ...(outcome.rejection !== undefined ? { rejection: outcome.rejection } : {}) };
 }

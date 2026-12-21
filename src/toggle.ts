@@ -26,6 +26,7 @@ import { canonicalJson } from "./envelope.js";
 import { findCustomization, flattenCustomizations, toggledEnablement, type CustRow, type EnablementDecision } from "./customizations.js";
 import { CanaryError, subscribeTracker } from "./prompt.js";
 import { mintTicket } from "./tickets.js";
+import { waitForDispatch } from "./tracker.js";
 import type { SessionTracker } from "./archive.js";
 
 export interface SessionCustomizationToggledAction {
@@ -95,20 +96,22 @@ export async function planToggle(
 /** Dispatch the planned action and verify by read-back: the entry's
  *  effective state in session state must become the target. Caller MUST
  *  have added plan.sessionUri to the transport WriteGate first.
- *  Returns verified=false on timeout or mismatch (outcome unknown or
- *  not-as-approved; do not retry). */
+ *  A host refusal settles immediately as `rejection` (the echo's
+ *  rejectionReason). Returns verified=false on timeout or mismatch
+ *  (outcome unknown or not-as-approved; do not retry). */
 export async function dispatchToggle(
   client: AhpClient,
   planned: { plan: TogglePlan; tracker: SessionTracker },
   verifyTimeoutMs = 15000,
-): Promise<{ clientSeq: number; verified: boolean; effectiveAfter: boolean | null }> {
+  clientId?: string,
+): Promise<{ clientSeq: number; verified: boolean; rejection?: string; effectiveAfter: boolean | null }> {
   const handle = client.dispatch(planned.plan.sessionUri, planned.plan.action as never);
-  const verified = await planned.tracker.waitFor((s) => {
+  const outcome = await waitForDispatch(planned.tracker, (s) => {
     const rows = flattenCustomizations((s as { customizations?: unknown[] }).customizations);
     const after = findCustomization(rows, planned.plan.customizationId);
     return after !== undefined && after.effectiveEnabled === planned.plan.enabled;
-  }, verifyTimeoutMs);
+  }, { clientSeq: handle.clientSeq, clientId, timeoutMs: verifyTimeoutMs });
   const rows = flattenCustomizations((planned.tracker.state as { customizations?: unknown[] }).customizations);
   const after = findCustomization(rows, planned.plan.customizationId);
-  return { clientSeq: handle.clientSeq, verified, effectiveAfter: after ? after.effectiveEnabled : null };
+  return { clientSeq: handle.clientSeq, verified: outcome.verified, ...(outcome.rejection !== undefined ? { rejection: outcome.rejection } : {}), effectiveAfter: after ? after.effectiveEnabled : null };
 }

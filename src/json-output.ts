@@ -102,6 +102,24 @@ export function failJson(code: ErrorCode, message: string, extra: Record<string,
   emitJson({ ...extra, error: code, message } satisfies JsonError);
 }
 
+/** The package's RpcError constructor formats its message as
+ *  `RPC error <code>: <text>` (a defect upstream records in its own
+ *  conformance notes): a host message that already carries the prefix
+ *  — every message that has made one client round trip — grows
+ *  another per trip, so a relayed refusal reads "RPC error -32002:
+ *  RPC error -32002: …". ahpc restores the bare message at its seam;
+ *  this is the same restoration for ours: strip every leading
+ *  `RPC error <code>: ` wrapper, leaving the host's own sentence.
+ *  Applied ONLY where human output renders an RpcError — the --json
+ *  error form keeps the exact pre-restoration text (see
+ *  classifyError's RpcError branch, which pins it as jsonMessage). */
+const RPC_ERROR_PREFIX = /^RPC error -?\d+:\s*/;
+export function bareRpcMessage(message: string): string {
+  let out = message;
+  while (RPC_ERROR_PREFIX.test(out)) out = out.replace(RPC_ERROR_PREFIX, "");
+  return out;
+}
+
 /** Map any thrown value to an error code + human message. */
 export interface Classified { code: ErrorCode; message: string; exitCode: number; extra?: Record<string, unknown>; jsonMessage?: string; stderrOnly?: string; quietHuman?: boolean }
 export function classifyError(e: unknown): Classified {
@@ -114,14 +132,18 @@ export function classifyError(e: unknown): Classified {
   if (e instanceof GatewayTimeout) return { code: "timeout", message, exitCode: 1 };
   if (e instanceof TitleMismatchError) return { code: "title-mismatch", message: `canary abort: ${message}`, exitCode: 1 };
   if (e instanceof CanaryError) return { code: "host-error", message: `canary abort: ${message}`, exitCode: 1 };
-  // Host refusal is its own class: the
+  // Host refusal is its own class (from the reference client's taxonomy): the
   // request REACHED the host and the host said no (an RpcError response
   // — session gone, not the owner, action not applicable). That is
   // forever, where a transport failure is transient and an absent
   // session is a read result; conflating them is what made stale-state
   // probes misdiagnose refusals as offline hosts. The RPC code rides
   // in `extra` so --json consumers can branch on it.
-  if (e instanceof RpcError) return { code: "host-refused", message: `host refused the request (RPC error ${e.code}): ${message}`, exitCode: 1, extra: { rpcCode: e.code } };
+  // Human text renders the host's bare sentence (bareRpcMessage);
+  // jsonMessage pins the exact composed text the --json form has
+  // always carried, prefix and all — the restoration is a human-
+  // output fix, not a wire-format change.
+  if (e instanceof RpcError) return { code: "host-refused", message: `host refused the request (RPC error ${e.code}): ${bareRpcMessage(message)}`, jsonMessage: `host refused the request (RPC error ${e.code}): ${message}`, exitCode: 1, extra: { rpcCode: e.code } };
   return { code: "host-error", message, exitCode: 1 };
 }
 

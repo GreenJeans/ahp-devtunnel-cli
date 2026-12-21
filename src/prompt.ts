@@ -12,7 +12,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chatReducer, sessionReducer } from "@microsoft/agent-host-protocol";
 import type { ChatState, SessionState } from "@microsoft/agent-host-protocol";
 import type { AhpClient } from "@microsoft/agent-host-protocol/client";
-import { subscribeTracker, type ChannelTracker } from "./tracker.js";
+import { subscribeTracker, waitForDispatch, type ChannelTracker } from "./tracker.js";
 
 export function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
@@ -246,6 +246,10 @@ export interface DispatchResult {
   /** False only when stop-and-send's cancel did not clear the active turn
    *  in time: the message was NOT dispatched. */
   sent: boolean;
+  /** The host's stated reason when it refused a dispatch (the message
+   *  dispatch, or stop-and-send's cancel): settled from the echo's
+   *  rejectionReason instead of a verify timeout. */
+  rejection?: string;
   /** stop-and-send: the turn the cancel targeted, and whether it cleared. */
   cancelledTurnId?: string;
   cancelCleared?: boolean;
@@ -261,22 +265,27 @@ export interface DispatchResult {
  *    stop-and-send: turnCancelled; wait (bounded) for activeTurn to clear;
  *      then turnStarted + immediate verify. If the cancel does not clear,
  *      stop and report — the message is NOT sent.
- *  Returns verified=false on timeout (outcome unknown; do not retry). */
+ *  A host refusal of any of these dispatches settles immediately as
+ *  `rejection` (the echo's rejectionReason, origin-matched) instead of
+ *  burning the verify window. Returns verified=false on timeout
+ *  (outcome unknown; do not retry). */
 export async function dispatchPrompt(
   client: AhpClient,
   planned: { plan: PromptPlan; chatTracker: ChannelTracker<ChatState> },
   verifyTimeoutMs = 15000,
+  clientId?: string,
 ): Promise<DispatchResult> {
   const { plan, chatTracker } = planned;
   const mode = plan.mode ?? "immediate";
   let cancel: { cancelledTurnId: string; cancelCleared: boolean } | undefined;
   if (mode === "stop-and-send") {
     if (!plan.cancelTurnId) throw new CanaryError("stop-and-send plan has no turn to cancel");
-    client.dispatch(plan.chatUri, buildTurnCancelledAction(plan.cancelTurnId, plan.cancelDurationMs ?? 0) as never);
-    const cleared = await chatTracker.waitFor((s) => !s.activeTurn, verifyTimeoutMs);
+    const cancelHandle = client.dispatch(plan.chatUri, buildTurnCancelledAction(plan.cancelTurnId, plan.cancelDurationMs ?? 0) as never);
+    const cancelOutcome = await waitForDispatch(chatTracker, (s) => !s.activeTurn, { clientSeq: cancelHandle.clientSeq, clientId, timeoutMs: verifyTimeoutMs });
+    const cleared = cancelOutcome.verified;
     cancel = { cancelledTurnId: plan.cancelTurnId, cancelCleared: cleared };
     const turnId = (plan.action as TurnStartedAction).turnId;
-    if (!cleared) return { mode, turnId, clientSeq: -1, verified: false, sent: false, ...cancel };
+    if (!cleared) return { mode, turnId, clientSeq: -1, verified: false, sent: false, ...(cancelOutcome.rejection !== undefined ? { rejection: cancelOutcome.rejection } : {}), ...cancel };
   }
   if (mode === "queue" || mode === "steer") {
     const action = plan.action as PendingMessageSetAction;
@@ -286,20 +295,20 @@ export async function dispatchPrompt(
     if (chatTracker.state.activeTurn) before.add(chatTracker.state.activeTurn.id);
     const isOurTurn = (t: { id: string; message?: { text?: string } } | undefined) => Boolean(t && !before.has(t.id) && t.message?.text === action.message.text);
     const handle = client.dispatch(plan.chatUri, action as never);
-    const verified = await chatTracker.waitFor(
+    const outcome = await waitForDispatch(chatTracker,
       (s) => (s.queuedMessages ?? []).some((m) => m.id === pid)
         || s.steeringMessage?.id === pid
         || (s.turns ?? []).some((t) => isOurTurn(t))
         || isOurTurn(s.activeTurn),
-      verifyTimeoutMs,
+      { clientSeq: handle.clientSeq, clientId, timeoutMs: verifyTimeoutMs },
     );
-    return { mode, turnId: pid, clientSeq: handle.clientSeq, verified, sent: true };
+    return { mode, turnId: pid, clientSeq: handle.clientSeq, verified: outcome.verified, sent: true, ...(outcome.rejection !== undefined ? { rejection: outcome.rejection } : {}) };
   }
   const turnId = (plan.action as TurnStartedAction).turnId;
   const handle = client.dispatch(plan.chatUri, plan.action as never);
-  const verified = await chatTracker.waitFor(
+  const outcome = await waitForDispatch(chatTracker,
     (s) => (s.turns ?? []).some((t) => t.id === turnId) || s.activeTurn?.id === turnId,
-    verifyTimeoutMs,
+    { clientSeq: handle.clientSeq, clientId, timeoutMs: verifyTimeoutMs },
   );
-  return { mode, turnId, clientSeq: handle.clientSeq, verified, sent: true, ...(cancel ?? {}) };
+  return { mode, turnId, clientSeq: handle.clientSeq, verified: outcome.verified, sent: true, ...(outcome.rejection !== undefined ? { rejection: outcome.rejection } : {}), ...(cancel ?? {}) };
 }

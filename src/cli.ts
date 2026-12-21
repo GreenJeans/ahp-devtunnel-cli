@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /** CLI entry point. Commands, their flags, and usage lines are defined in src/flags.ts (COMMANDS); flags are validated there before dispatch. */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url"; import { basename, join } from "node:path";
@@ -19,6 +19,14 @@ import { flattenCustomizations, formatCustRow, mergeAgentCatalogues } from "./cu
 import { dispatchToggle, mintToggleTicket, planToggle, toggleTicketPreimage, type ToggleTicketEnvelope } from "./toggle.js";
 import { buildPublishAction, dispatchPublish, loadBundle, mintPublishTicket, planPublish, publishTicketPreimage, type LoadedBundle, type PublishTicketEnvelope } from "./publish.js";
 import { dispatchDispose, mintDisposeTicket, planDispose, disposeTicketPreimage, type DisposeTicketEnvelope } from "./dispose.js";
+import { dispatchUnqueue, mintUnqueueTicket, planUnqueue, unqueueTicketPreimage, type PendingKind, type UnqueueTicketEnvelope } from "./unqueue.js";
+import { dispatchMarkRead, markReadTicketPreimage, mintMarkReadTicket, planMarkRead, type MarkReadTicketEnvelope } from "./mark-read.js";
+import { dispatchDraft, draftTicketPreimage, mintDraftTicket, planDraft, type DraftTicketEnvelope } from "./draft.js";
+import { dispatchDisposeChat, disposeChatTicketPreimage, mintDisposeChatTicket, planDisposeChat, type DisposeChatTicketEnvelope } from "./dispose-chat.js";
+import { dispatchReorder, mintReorderTicket, planReorder, reorderTicketPreimage, type ReorderTicketEnvelope } from "./reorder.js";
+import { fetchConfigCompletions, formatResolution, renderResolution, resolveConfig, type ResolveInput } from "./resolve.js";
+import { fetchAutomationRuns, formatAutomationEntry, formatAutomationRun, formatTriggerDefinition, listTriggerDefinitions, subscribeAutomations } from "./automations.js";
+import { dispatchFilesDelete, dispatchFilesMkdir, dispatchFilesMoveCopy, dispatchFilesWrite, FILES_READ_SUBCOMMANDS, FILES_WRITE_SUBCOMMANDS, filesTargetUris, filesTicketPreimage, formatDeletePlan, formatEntry, formatResolved, listResources, mintFilesTicket, planFilesDelete, planFilesMkdir, planFilesMoveCopy, planFilesWrite, readResource, resolveResource, watchResource, type FilesOperation, type FilesTicketEnvelope } from "./files.js";
 import { RpcError } from "@microsoft/agent-host-protocol/client";
 import { buildExport, renderExportMd } from "./export.js";
 import { readChangeFile, readChanges } from "./changes.js";
@@ -33,7 +41,7 @@ import { RegistryAdvancer } from "./registry-advance.js";
 import { formatStateRow, nowViewOf, readState, resolveLabel } from "./state-read.js";
 import { fetchPendingGates, fetchSessionTurns, formatTurns } from "./read.js";
 import { withSendGate, withSpawnGate, withWriteFlag } from "./gate-files.js";
-import { answerTicketPreimage, assertTunnelIdMatch, buildAnswerAction, dispatchAnswer, formatGates, mintAnswerTicket, parseAnswerPayload, planAnswer, recheckGate, tunnelHostScope } from "./gates.js";
+import { answerTicketPreimage, assertTunnelIdMatch, buildAnswerAction, collectPendingGates, dispatchAnswer, formatGates, mintAnswerTicket, parseAnswerPayload, planAnswer, recheckGate, tunnelHostScope } from "./gates.js";
 import { archiveTicketPreimage, dispatchArchive, mintArchiveTicket, planArchive } from "./archive.js";
 import { consumeTicket, isTicketConsumed, mintTicket, verifyAndConsumeTicket, verifyTicket } from "./tickets.js";
 import { WAIT_TARGETS, waitForGate, waitForSessionStatus, type WaitTarget } from "./wait.js";
@@ -62,12 +70,27 @@ const auth = new GitHubDeviceAuth(); const tunnels = new DevTunnelsClient();
 /** Offer the library's current PROTOCOL_VERSION first (AHP issue #756:
  *  SUPPORTED_PROTOCOL_VERSIONS lags at ["1.0.0","0.9.0"], so offering it
  *  verbatim negotiates 1.0.0 and the host never sends post-1.0 actions).
- *  Mirrors the mobile client's protocol-version ordering. */
-const VERSIONS = (() => {
+ *  Mirrors the mobile client's protocol-version ordering. After the
+ *  library's own list, offer the older tail the reference client offers (0.10.0, 0.8.0,
+ *  0.7.0): against the reference host the head of the list always wins, but a host
+ *  whose supported set is older (a VS Code standalone host negotiating
+ *  an older set) must still find a common version instead of failing
+ *  initialize outright. Exported for the pinning test. */
+export const PROTOCOL_VERSIONS_OFFERED: readonly string[] = (() => {
   const t = AhpTypes as { SUPPORTED_PROTOCOL_VERSIONS?: readonly string[]; PROTOCOL_VERSION?: string };
   const supported = t.SUPPORTED_PROTOCOL_VERSIONS ?? ["1.0.0", "0.9.0"];
-  return t.PROTOCOL_VERSION ? [t.PROTOCOL_VERSION, ...supported.filter((v) => v !== t.PROTOCOL_VERSION)] : [...supported];
+  // ahpc's offered list, newest first (0.10.0 before 0.9.0 — version
+  // order, not string order). The library's current version leads;
+  // anything the library lists that ahpc's list predates is appended.
+  const known = ["1.1.0", "1.0.0", "0.10.0", "0.9.0", "0.8.0", "0.7.0"];
+  const out: string[] = [];
+  const push = (v: string | undefined) => { if (v && !out.includes(v)) out.push(v); };
+  push(t.PROTOCOL_VERSION);
+  for (const v of known) push(v);
+  for (const v of supported) push(v);
+  return out;
 })();
+const VERSIONS = PROTOCOL_VERSIONS_OFFERED;
 /** AHP initialize clientId prefix (a UUID or role suffix is appended). */
 const CLIENT_ID_PREFIX = "ahp-devtunnel-cli";
 
@@ -173,7 +196,7 @@ async function listAllSessions(client: AhpClient): Promise<AhpTypes.SessionSumma
 /** Which host a command talks to: a Dev Tunnel (`--tunnel`, or none =
  *  first online tunnel where the command allows it) or a direct WebSocket
  *  URL (`--url`). Direct mode makes no Dev Tunnels or GitHub call. */
-type HostSel = { kind: "tunnel"; sel: string | undefined } | { kind: "direct"; target: DirectTarget; token: Secret };
+type HostSel = { kind: "tunnel"; sel: string | undefined } | { kind: "direct"; target: DirectTarget; token?: Secret };
 /** How a host is named in output. Direct hosts use their normalized URL
  *  (scheme + host + port) for both fields, so --json shapes stay the same. */
 type HostLabel = { name: string; tunnelId: string };
@@ -200,11 +223,34 @@ async function resolveHost(rest: string[]): Promise<HostSel> {
   // list this one.
   const ref: TargetRef = target ? { kind: "direct", url: target.url } : { kind: "tunnel", sel: tunnel };
   const command = attempt?.command ?? "(command)";
-  assertExplicitTarget(command, ref);
+  assertExplicitTarget(command, ref, isMutatingCommand(command, rest));
   activePolicy = loadTargetPolicy(resolveStateDir().dir);
   assertTargetAllowed(activePolicy, ref, command);
   if (!target) return { kind: "tunnel", sel: tunnel };
-  const { token, source } = await resolveDirectToken(tokenFile);
+  // --no-token (assess-and-record): tokenless direct mode
+  // is ALLOWED, but only as an explicit opt-in — never as the silent
+  // result of a missing token file. Rationale: an absent token is far
+  // more often an operator error than an intent to reach a tokenless
+  // host, and loopback gateways that DO require a token would
+  // otherwise fail later and stranger (a 401 at upgrade) instead of
+  // here, by name. With the opt-in, the transport still confines the
+  // connection to loopback IP literals (src/direct-transport.ts), so
+  // a tokenless connection can never leave this machine — the shape
+  // the upstream demo example ships. Combining --no-token with ANY
+  // token source is contradictory input and refuses.
+  const noToken = rest.includes("--no-token");
+  if (url === undefined && noToken) throw new CliError("usage", "--no-token applies only with --url (tunnel mode derives its own connect token)");
+  if (noToken && (tokenFile !== undefined || target.queryToken || process.env[TOKEN_ENV] !== undefined)) {
+    throw new CliError("usage", "--no-token contradicts another token source (--token-file, a ?tkn= query token, or AHP_DEVTUNNEL_TOKEN) — pass exactly one credential instruction");
+  }
+  if (noToken) return { kind: "direct", target, token: undefined };
+  // A ?tkn= query token and --token-file are two credential sources for
+  // one connection: refuse the pair rather than pick one silently.
+  if (target.queryToken && tokenFile !== undefined) {
+    throw new CliError("usage", "--url carries a ?tkn= token and --token-file was also given — pass exactly one token source (the query token is the standalone host's form; a token file is ours)");
+  }
+  if (target.queryToken) return { kind: "direct", target, token: target.queryToken };
+  const { token, source } = await resolveDirectToken(tokenFile, process.env);
   // A token file's host binding is checked before any socket exists.
   // Env tokens have no file to bind and skip the check (resolveHost is the
   // only --url path; health's rig token resolves separately and runs the
@@ -631,12 +677,14 @@ async function cmdArchive(rest: string[], out: Output): Promise<void> {
     }
     gate.channels.add(planned.plan.sessionUri); // canary passed: allow exactly this session, this connection
     attempt?.intent();
-    const result = await dispatchArchive(client, planned);
+    const result = await dispatchArchive(client, planned, 15000, currentClientId);
     if (result.verified) attempt?.verified();
-    out.line(`dispatched ${direction} clientSeq=${result.clientSeq} verified=${result.verified}`);
+    out.line(`dispatched ${direction} clientSeq=${result.clientSeq} verified=${result.verified}${result.rejection !== undefined ? ` rejected=${JSON.stringify(result.rejection)}` : ""}`);
     await planned.tracker.close();
-    const dispatched = { direction, clientSeq: result.clientSeq, verified: result.verified };
-    if (!result.verified) throw new CliError("timeout", "verify timeout: outcome UNKNOWN — do not retry without explicit approval", { extra: { ...head, dispatched } });
+    const dispatched = { direction, clientSeq: result.clientSeq, verified: result.verified, ...(result.rejection !== undefined ? { rejection: result.rejection } : {}) };
+    if (!result.verified) throw result.rejection !== undefined
+      ? new CliError("host-refused", `host refused the ${direction} dispatch: ${result.rejection}`, { extra: { ...head, dispatched } })
+      : new CliError("timeout", "verify timeout: outcome UNKNOWN — do not retry without explicit approval", { extra: { ...head, dispatched } });
     out.result({ ...head, dispatched });
   });
 }
@@ -723,20 +771,24 @@ async function runPromptFlow(out: Output, opts: { host: HostSel; sessionUri: str
     if (!gate) throw new Error("internal: dispatch requested without a write gate");
     gate.channels.add(planned.plan.chatUri); // canary passed: allow exactly this chat, this connection
     attempt?.intent();
-    const result = await dispatchPrompt(client, planned);
+    const result = await dispatchPrompt(client, planned, 15000, currentClientId);
     if (result.sent && result.verified) attempt?.verified();
     const cancel = result.cancelledTurnId ? { cancelledTurnId: result.cancelledTurnId, cancelCleared: result.cancelCleared } : {};
     if (result.cancelledTurnId) out.line(`cancel turnId=${result.cancelledTurnId} cleared=${result.cancelCleared}`);
     let failure: CliError | undefined;
     let dispatched: Record<string, unknown>;
     if (!result.sent) {
-      dispatched = { mode: result.mode, sent: false, ...cancel };
-      failure = new CliError("timeout", `stop-and-send: cancel of turn ${result.cancelledTurnId} did not clear in time — message NOT sent; cancel outcome UNKNOWN, do not retry without explicit approval`);
+      dispatched = { mode: result.mode, sent: false, ...(result.rejection !== undefined ? { rejection: result.rejection } : {}), ...cancel };
+      failure = result.rejection !== undefined
+        ? new CliError("host-refused", `host refused the cancel of turn ${result.cancelledTurnId}: ${result.rejection} — message NOT sent`)
+        : new CliError("timeout", `stop-and-send: cancel of turn ${result.cancelledTurnId} did not clear in time — message NOT sent; cancel outcome UNKNOWN, do not retry without explicit approval`);
     } else {
       const idLabel = result.mode === "queue" || result.mode === "steer" ? "pendingId" : "turnId";
-      out.line(`dispatched mode=${result.mode} ${idLabel}=${result.turnId} clientSeq=${result.clientSeq} verified=${result.verified}`);
-      dispatched = { mode: result.mode, sent: true, [idLabel]: result.turnId, clientSeq: result.clientSeq, verified: result.verified, ...cancel };
-      if (!result.verified) failure = new CliError("timeout", "verify timeout: outcome UNKNOWN — do not retry without explicit approval");
+      out.line(`dispatched mode=${result.mode} ${idLabel}=${result.turnId} clientSeq=${result.clientSeq} verified=${result.verified}${result.rejection !== undefined ? ` rejected=${JSON.stringify(result.rejection)}` : ""}`);
+      dispatched = { mode: result.mode, sent: true, [idLabel]: result.turnId, clientSeq: result.clientSeq, verified: result.verified, ...(result.rejection !== undefined ? { rejection: result.rejection } : {}), ...cancel };
+      if (!result.verified) failure = result.rejection !== undefined
+        ? new CliError("host-refused", `host refused the dispatch: ${result.rejection}`)
+        : new CliError("timeout", "verify timeout: outcome UNKNOWN — do not retry without explicit approval");
     }
     await planned.chatTracker.close(); await planned.sessionTracker.close();
     if (failure) { failure.extra = { ...head, dispatched }; throw failure; }
@@ -995,15 +1047,31 @@ async function cmdSpawn(rest: string[], out: Output): Promise<void> {
   const arg = argOf(rest);
   const specFile = arg("--spec-file"), ticketSha = arg("--ticket-sha256");
   const dryRun = rest.includes("--dry-run");
-  if (!hasTarget(rest) || !specFile || (!dryRun && !ticketSha)) {
-    throw usageError(`Usage: ${COMMANDS["spawn"].usage}`, "spawn requires --tunnel or --url, --spec-file and --ticket-sha256 (live runs; --dry-run mints the ticket)");
+  // --check: pre-flight only (src/resolve.ts) — resolve the spec
+  // against the host and render the effective config; create nothing,
+  // consume no ticket. It runs BEFORE the ticket exists in the normal
+  // flow (the rendering is what the ticket decision reads), so it
+  // needs no ticket and ignores one if passed.
+  const checkOnly = rest.includes("--check");
+  if (!hasTarget(rest) || !specFile || (!dryRun && !ticketSha && !checkOnly)) {
+    throw usageError(`Usage: ${COMMANDS["spawn"].usage}`, "spawn requires --tunnel or --url, --spec-file and --ticket-sha256 (live runs; --dry-run mints the ticket; --check resolves only)");
   }
   const host = await resolveHost(rest);
   const specText = await readCallerFile("--spec-file", specFile);
   const specSha = sha256Hex(specText);
   const connectorDir = stateDir();
-  if (ticketSha !== undefined) verifyTicket(connectorDir, ticketSha, "spawn", specText, { what: "spawn ticket" });
+  if (ticketSha !== undefined && !checkOnly) verifyTicket(connectorDir, ticketSha, "spawn", specText, { what: "spawn ticket" });
   const spec = parseSpawnSpec(specText, specFile);
+  if (checkOnly) {
+    const input: ResolveInput = { ...(spec.provider ? { provider: spec.provider } : {}), ...(spec.workingDirectories?.[0] ? { workingDirectory: spec.workingDirectories[0] } : {}), ...(spec.config !== undefined ? { config: spec.config } : {}) };
+    await withHost(host, undefined, async (client, tunnel) => {
+      const rendered = renderResolution(input, await resolveConfig(client, input));
+      out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) spawn --check specSha256=${specSha} — pre-flight only, nothing created`);
+      for (const line of formatResolution(rendered)) out.line(line);
+      out.result({ check: true, host: tunnel.name, tunnelId: tunnel.tunnelId, specSha256: specSha, resolution: rendered });
+    });
+    return;
+  }
   if (attempt) attempt.ticket = ticketSha ?? null;
   // The host-bound confirm is verified here (pre-socket) but consumed
   // only after the primary ticket is consumed — a confirm burned for a
@@ -1132,17 +1200,39 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
       // completed and titled the session while status stayed idle).
       const deadline = Date.now() + timeoutMs;
       let sawActive = false; let finalStatus = "unknown"; let timedOut = false; let status = "unknown";
+      // Park surfacing: a turn parked on a gate is a state,
+      // not a silence. The first poll that sees the session
+      // input-needed (or any open gate on the chat) prints the park —
+      // the gate ids and the verbs that clear them — and re-prints
+      // when the gate set changes; the settle wait itself is
+      // unchanged. Before this, spawn-send printed nothing for the
+      // whole park and looked hung (demo-host F4: 60 s+ of silence
+      // behind a routine tool-confirmation).
+      let parkedKey = "";
       for (;;) {
         status = decodeStatus(planned.sessionTracker.state.status as unknown as number).ahpStatus;
         const activeTurn = (planned.chatTracker.state as { activeTurn?: unknown }).activeTurn;
         if (activeTurn || status === "in_progress") sawActive = true;
+        const gates = collectPendingGates(planned.chatTracker.state, planned.plan.chatUri);
+        if (status === "input_needed" || gates.length > 0) {
+          const key = gates.map((g) => `${g.kind}:${g.id}`).join(",");
+          if (key !== parkedKey) {
+            parkedKey = key;
+            out.line(`parked session=${sessionUri} status=${status} gates=${gates.length}${gates.length ? ` (${gates.map((g) => `${g.kind}:${g.id}`).join(", ")})` : ""} — the turn waits on a gate; clear it with the gates/answer verbs (this run keeps waiting until --timeout-ms)`);
+            head.parked = { status, gates: gates.map((g) => ({ kind: g.kind, id: g.id, chat: g.chat ?? planned.plan.chatUri })) };
+          }
+        } else if (parkedKey !== "") {
+          parkedKey = "";
+          delete head.parked;
+          out.line(`unparked session=${sessionUri} status=${status} — the gate cleared, the turn is moving again`);
+        }
         if (sawActive && !activeTurn && status !== "in_progress") { finalStatus = status; break; }
         if (Date.now() >= deadline) { finalStatus = `${status} (wait timeout ${timeoutMs}ms)`; timedOut = true; break; }
         await new Promise((r) => setTimeout(r, 500));
       }
       out.line(`settled session=${sessionUri} status=${finalStatus}`);
       await planned.chatTracker.close(); await planned.sessionTracker.close();
-      head.settled = { status, timedOut };
+      head.settled = { status, timedOut, ...(parkedKey !== "" ? { parked: true } : {}) };
       // Settle timeout: exit 2, no extra stderr line (human-mode behaviour).
       if (timedOut) throw new CliError("timeout", `turn did not settle within ${timeoutMs}ms (status=${status})`, { exitCode: 2, extra: head, quietHuman: true });
       return head;
@@ -1260,12 +1350,14 @@ async function cmdToggle(rest: string[], out: Output): Promise<void> {
     }
     gate.channels.add(sessionUri); // canary passed: allow exactly this session, this connection
     attempt?.intent();
-    const result = await dispatchToggle(client, planned);
+    const result = await dispatchToggle(client, planned, 15000, currentClientId);
     if (result.verified) attempt?.verified();
-    out.line(`dispatched toggle clientSeq=${result.clientSeq} verified=${result.verified} effectiveAfter=${result.effectiveAfter}`);
+    out.line(`dispatched toggle clientSeq=${result.clientSeq} verified=${result.verified} effectiveAfter=${result.effectiveAfter}${result.rejection !== undefined ? ` rejected=${JSON.stringify(result.rejection)}` : ""}`);
     await planned.tracker.close();
-    const dispatched = { clientSeq: result.clientSeq, verified: result.verified, effectiveAfter: result.effectiveAfter };
-    if (!result.verified) throw new CliError("timeout", "toggle verify failed: the read-back does not show the approved state — do not retry blindly", { extra: { ...head, dispatched } });
+    const dispatched = { clientSeq: result.clientSeq, verified: result.verified, effectiveAfter: result.effectiveAfter, ...(result.rejection !== undefined ? { rejection: result.rejection } : {}) };
+    if (!result.verified) throw result.rejection !== undefined
+      ? new CliError("host-refused", `host refused the toggle dispatch: ${result.rejection}`, { extra: { ...head, dispatched } })
+      : new CliError("timeout", "toggle verify failed: the read-back does not show the approved state — do not retry blindly", { extra: { ...head, dispatched } });
     out.result({ ...head, dispatched });
   });
 }
@@ -1323,10 +1415,12 @@ async function cmdPublish(rest: string[], out: Output): Promise<void> {
     attempt?.intent();
     const result = await dispatchPublish(client, planned, { clientId, enabled, holdMs: envelope.holdMs });
     if (result.verified) attempt?.verified();
-    out.line(`dispatched publish clientSeq=${result.clientSeq} verified=${result.verified} pluginId=${result.pluginId} children=${result.children}${envelope.holdMs ? ` heldMs=${envelope.holdMs}` : ""} (the publication lives while a client holds it; this run disconnects at exit)`);
+    out.line(`dispatched publish clientSeq=${result.clientSeq} verified=${result.verified} pluginId=${result.pluginId} children=${result.children}${result.rejection !== undefined ? ` rejected=${JSON.stringify(result.rejection)}` : ""}${envelope.holdMs ? ` heldMs=${envelope.holdMs}` : ""} (the publication lives while a client holds it; this run disconnects at exit)`);
     await planned.tracker.close();
-    const dispatched = { clientSeq: result.clientSeq, verified: result.verified, pluginId: result.pluginId, children: result.children };
-    if (!result.verified) throw new CliError("timeout", "publish verify failed: the read-back does not show the bundle published and expanded — do not retry blindly", { extra: { ...head, dispatched } });
+    const dispatched = { clientSeq: result.clientSeq, verified: result.verified, pluginId: result.pluginId, children: result.children, ...(result.rejection !== undefined ? { rejection: result.rejection } : {}) };
+    if (!result.verified) throw result.rejection !== undefined
+      ? new CliError("host-refused", `host refused the publish dispatch: ${result.rejection}`, { extra: { ...head, dispatched } })
+      : new CliError("timeout", "publish verify failed: the read-back does not show the bundle published and expanded — do not retry blindly", { extra: { ...head, dispatched } });
     out.result({ ...head, dispatched });
   });
 }
@@ -1379,6 +1473,597 @@ async function cmdDispose(rest: string[], out: Output): Promise<void> {
     const dispatched = { verified: result.verified };
     if (!result.verified) throw new CliError("timeout", "dispose verify failed: the session is still in the host's catalogue after the request — outcome unknown, do not retry blindly", { extra: { ...head, dispatched } });
     out.result({ ...head, dispatched });
+  });
+}
+/** Remove one pending message from one session's chat (WRITE tier;
+ *  src/unqueue.ts). Toggle's gate shape: keyed ticket in the unqueue
+ *  domain over the envelope (host scope, session, pending id, kind),
+ *  the write flag + the session allowlist, canary plan (the message
+ *  must exist under the ticketed kind — a kind mismatch refuses and
+ *  names the real kind), dispatch on the chat channel, verify by
+ *  read-back. --dry-run connects, plans, and mints; it dispatches
+ *  nothing. */
+async function cmdUnqueue(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const sessionUri = arg("--session"), pendingId = arg("--pending-id");
+  const kindArg = arg("--kind") ?? "queued";
+  const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256");
+  if (!hasTarget(rest) || !sessionUri || !pendingId || (kindArg !== "queued" && kindArg !== "steering") || (dryRun === (confirmSha !== undefined))) {
+    throw usageError(`Usage: ${COMMANDS.unqueue.usage}`, "unqueue requires --tunnel or --url, --session, --pending-id and exactly one of --dry-run / --confirm-sha256; --kind is queued|steering");
+  }
+  const kind = kindArg as PendingKind;
+  const host = await resolveHost(rest);
+  const connectorDir = stateDir();
+  const envelope: UnqueueTicketEnvelope = { v: 1, command: "unqueue", hostScope: scopeOf(host), sessionUri, pendingId, kind };
+  const mintedTicket = dryRun ? mintUnqueueTicket(connectorDir, envelope) : undefined;
+  if (attempt) { attempt.ticket = confirmSha ?? null; attempt.session = sessionUri; attempt.params = { pendingId, kind }; }
+  const { gate, sessionUris } = loadWriteGate(connectorDir);
+  if (!sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
+  if (!dryRun && !gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
+  if (!dryRun && confirmSha !== undefined) verifyAndConsumeTicket(connectorDir, confirmSha, "unqueue", unqueueTicketPreimage(envelope), { what: "unqueue ticket" });
+  const ticketSha = dryRun ? mintedTicket : confirmSha;
+  await withHost(host, gate, async (client, tunnel) => {
+    const planned = await planUnqueue(client, { sessionUri, pendingId, kind });
+    try {
+      out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} chat=${planned.plan.chatUri} pendingId=${pendingId} kind=${kind} ticketSha256=${ticketSha}`);
+      const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, chat: planned.plan.chatUri, pendingId, kind, hostScope: envelope.hostScope, ticketSha256: ticketSha };
+      if (dryRun) {
+        const env = { channel: planned.plan.chatUri, action: planned.plan.action };
+        if (!out.json) { console.log(JSON.stringify(env, null, 2)); console.log("dry-run: nothing dispatched"); }
+        else out.err("dry-run: nothing dispatched");
+        out.result({ ...head, envelope: env, ticket: mintedTicket });
+        return;
+      }
+      gate.channels.add(planned.plan.chatUri); // canary passed: allow exactly this chat, this connection
+      attempt?.intent();
+      const result = await dispatchUnqueue(client, planned, 15000, currentClientId);
+      if (result.verified) attempt?.verified();
+      out.line(`dispatched unqueue clientSeq=${result.clientSeq} verified=${result.verified}${result.rejection !== undefined ? ` rejected=${JSON.stringify(result.rejection)}` : ""}`);
+      const dispatched = { clientSeq: result.clientSeq, verified: result.verified, ...(result.rejection !== undefined ? { rejection: result.rejection } : {}) };
+      if (!result.verified) throw result.rejection !== undefined
+        ? new CliError("host-refused", `host refused the unqueue dispatch: ${result.rejection}`, { extra: { ...head, dispatched } })
+        : new CliError("timeout", "unqueue verify failed: the pending message is still in chat state — do not retry blindly", { extra: { ...head, dispatched } });
+      out.result({ ...head, dispatched });
+    } finally {
+      await planned.chatTracker.close().catch(() => {}); await planned.sessionTracker.close().catch(() => {});
+    }
+  });
+}
+/** Mark one session read (or --unread) (WRITE tier; src/mark-read.ts).
+ *  Archive's gate shape: keyed ticket in the mark-read domain over the
+ *  envelope (host scope, session, target), the write flag + the
+ *  session allowlist, canary plan (already in the target state
+ *  refuses), dispatch, verify by read-back. --dry-run connects, plans,
+ *  and mints; it dispatches nothing. */
+async function cmdMarkRead(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const sessionUri = arg("--session");
+  const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256");
+  const isRead = !rest.includes("--unread");
+  if (!hasTarget(rest) || !sessionUri || (dryRun === (confirmSha !== undefined))) {
+    throw usageError(`Usage: ${COMMANDS["mark-read"].usage}`, "mark-read requires --tunnel or --url, --session and exactly one of --dry-run / --confirm-sha256");
+  }
+  const host = await resolveHost(rest);
+  const connectorDir = stateDir();
+  const envelope: MarkReadTicketEnvelope = { v: 1, command: "mark-read", hostScope: scopeOf(host), sessionUri, isRead };
+  const mintedTicket = dryRun ? mintMarkReadTicket(connectorDir, envelope) : undefined;
+  if (attempt) { attempt.ticket = confirmSha ?? null; attempt.session = sessionUri; attempt.params = { isRead }; }
+  const { gate, sessionUris } = loadWriteGate(connectorDir);
+  if (!sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
+  if (!dryRun && !gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
+  if (!dryRun && confirmSha !== undefined) verifyAndConsumeTicket(connectorDir, confirmSha, "mark-read", markReadTicketPreimage(envelope), { what: "mark-read ticket" });
+  const ticketSha = dryRun ? mintedTicket : confirmSha;
+  await withHost(host, gate, async (client, tunnel) => {
+    const planned = await planMarkRead(client, { sessionUri, isRead });
+    out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} title=${JSON.stringify(planned.plan.title)} -> ${isRead ? "read" : "unread"} ticketSha256=${ticketSha}`);
+    const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, title: planned.plan.title, isRead, hostScope: envelope.hostScope, ticketSha256: ticketSha };
+    if (dryRun) {
+      const env = { channel: sessionUri, action: planned.plan.action };
+      if (!out.json) { console.log(JSON.stringify(env, null, 2)); console.log("dry-run: nothing dispatched"); }
+      else out.err("dry-run: nothing dispatched");
+      await planned.tracker.close();
+      out.result({ ...head, envelope: env, ticket: mintedTicket });
+      return;
+    }
+    gate.channels.add(sessionUri); // canary passed: allow exactly this session, this connection
+    attempt?.intent();
+    const result = await dispatchMarkRead(client, planned, 15000, currentClientId);
+    if (result.verified) attempt?.verified();
+    out.line(`dispatched mark-read clientSeq=${result.clientSeq} verified=${result.verified}${result.rejection !== undefined ? ` rejected=${JSON.stringify(result.rejection)}` : ""}`);
+    await planned.tracker.close();
+    const dispatched = { clientSeq: result.clientSeq, verified: result.verified, ...(result.rejection !== undefined ? { rejection: result.rejection } : {}) };
+    if (!result.verified) throw result.rejection !== undefined
+      ? new CliError("host-refused", `host refused the mark-read dispatch: ${result.rejection}`, { extra: { ...head, dispatched } })
+      : new CliError("timeout", "mark-read verify failed: the read-back does not show the approved read state — do not retry blindly", { extra: { ...head, dispatched } });
+    out.result({ ...head, dispatched });
+  });
+}
+/** Set or clear one chat's host-held draft (WRITE tier; src/draft.ts).
+ *  Prompt's gate shape on the chat channel: keyed ticket in the draft
+ *  domain over the envelope (host scope, session, the text's sha256 —
+ *  or null for --clear), the write flag + the session allowlist,
+ *  canary plan (setting the held text, or clearing an absent draft,
+ *  refuses), dispatch, verify by read-back. The text rides in a file
+ *  and is never printed — length + sha256 only. --dry-run connects,
+ *  plans, and mints; it dispatches nothing. */
+async function cmdDraft(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const sessionUri = arg("--session"), textFile = arg("--text-file");
+  const clear = rest.includes("--clear");
+  const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256");
+  if (!hasTarget(rest) || !sessionUri || (clear === (textFile !== undefined)) || (dryRun === (confirmSha !== undefined))) {
+    throw usageError(`Usage: ${COMMANDS.draft.usage}`, "draft requires --tunnel or --url, --session, exactly one of --text-file / --clear, and exactly one of --dry-run / --confirm-sha256");
+  }
+  const host = await resolveHost(rest);
+  const text = clear ? undefined : await readCallerFile("--text-file", textFile as string);
+  const textSha = text === undefined ? null : sha256Hex(text);
+  const connectorDir = stateDir();
+  const envelope: DraftTicketEnvelope = { v: 1, command: "draft", hostScope: scopeOf(host), sessionUri, textSha256: textSha, clear };
+  const mintedTicket = dryRun ? mintDraftTicket(connectorDir, envelope) : undefined;
+  if (attempt) { attempt.ticket = confirmSha ?? null; attempt.session = sessionUri; attempt.params = { clear, textSha256: textSha, chars: text?.length ?? null }; }
+  const { gate, sessionUris } = loadWriteGate(connectorDir);
+  if (!sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
+  if (!dryRun && !gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
+  if (!dryRun && confirmSha !== undefined) verifyAndConsumeTicket(connectorDir, confirmSha, "draft", draftTicketPreimage(envelope), { what: "draft ticket" });
+  const ticketSha = dryRun ? mintedTicket : confirmSha;
+  await withHost(host, gate, async (client, tunnel) => {
+    const planned = await planDraft(client, { sessionUri, text });
+    try {
+      out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} chat=${planned.plan.chatUri} ${clear ? "clear" : `set chars=${text?.length} textSha256=${textSha}`} ticketSha256=${ticketSha}`);
+      const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, chat: planned.plan.chatUri, clear, textSha256: textSha, chars: text?.length ?? null, hostScope: envelope.hostScope, ticketSha256: ticketSha };
+      if (dryRun) {
+        // The envelope is shown with the draft text redacted (length +
+        // sha only, like send's attachment redaction): the text is the
+        // operator's, but no output of this verb ever carries it.
+        const shownAction = clear ? planned.plan.action : { ...planned.plan.action, draft: { text: `<redacted sha256=${textSha} chars=${text?.length}>`, origin: { kind: "user" } } };
+        const env = { channel: planned.plan.chatUri, action: shownAction };
+        if (!out.json) { console.log(JSON.stringify(env, null, 2)); console.log("dry-run: nothing dispatched"); }
+        else out.err("dry-run: nothing dispatched");
+        out.result({ ...head, envelope: env, ticket: mintedTicket });
+        return;
+      }
+      gate.channels.add(planned.plan.chatUri); // canary passed: allow exactly this chat, this connection
+      attempt?.intent();
+      const result = await dispatchDraft(client, planned, 15000, currentClientId);
+      if (result.verified) attempt?.verified();
+      out.line(`dispatched draft clientSeq=${result.clientSeq} verified=${result.verified}${result.rejection !== undefined ? ` rejected=${JSON.stringify(result.rejection)}` : ""}`);
+      const dispatched = { clientSeq: result.clientSeq, verified: result.verified, ...(result.rejection !== undefined ? { rejection: result.rejection } : {}) };
+      if (!result.verified) throw result.rejection !== undefined
+        ? new CliError("host-refused", `host refused the draft dispatch: ${result.rejection}`, { extra: { ...head, dispatched } })
+        : new CliError("timeout", "draft verify failed: the read-back does not show the approved draft state — do not retry blindly", { extra: { ...head, dispatched } });
+      out.result({ ...head, dispatched });
+    } finally {
+      await planned.chatTracker.close().catch(() => {}); await planned.sessionTracker.close().catch(() => {});
+    }
+  });
+}
+/** Dispose one chat of a session (WRITE tier; src/dispose-chat.ts).
+ *  Dispose's gate shape one level down: keyed ticket in the
+ *  dispose-chat domain over the envelope (host scope, session, chat,
+ *  force), the write flag + the session allowlist, canary plan (the
+ *  chat must be one of the session's chats; a turn in flight on it
+ *  refuses without --force), the disposeChat request gated on the
+ *  exact chat channel, verified by reading the chat back out of the
+ *  session's chat list. --chat omitted = the session's default chat,
+ *  resolved at dry-run time so the ticket names the exact chat.
+ *  --dry-run connects, plans, and mints; it sends nothing. */
+async function cmdDisposeChat(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const sessionUri = arg("--session"), chatArg = arg("--chat");
+  const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256");
+  const force = rest.includes("--force");
+  if (!hasTarget(rest) || !sessionUri || (dryRun === (confirmSha !== undefined))) {
+    throw usageError(`Usage: ${COMMANDS["dispose-chat"].usage}`, "dispose-chat requires --tunnel or --url, --session and exactly one of --dry-run / --confirm-sha256");
+  }
+  const host = await resolveHost(rest);
+  const connectorDir = stateDir();
+  const { gate, sessionUris } = loadWriteGate(connectorDir);
+  if (!sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
+  if (!dryRun && !gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
+  // Live runs verify the ticket inside the connection, after the plan
+  // resolves the chat: the envelope names the exact chat URI, which a
+  // default-chat invocation only learns from the host. (Dispose's
+  // envelope needs no host fact, so it verifies before connecting;
+  // here the canary IS the resolution step, and the ticket is still
+  // verified before anything is sent.)
+  await withHost(host, gate, async (client, tunnel) => {
+    const planned = await planDisposeChat(client, { sessionUri, chatUri: chatArg ?? null, force });
+    try {
+      const envelope: DisposeChatTicketEnvelope = { v: 1, command: "dispose-chat", hostScope: scopeOf(host), sessionUri, chatUri: planned.plan.chatUri, force };
+      const mintedTicket = dryRun ? mintDisposeChatTicket(connectorDir, envelope) : undefined;
+      if (attempt) { attempt.ticket = confirmSha ?? null; attempt.session = sessionUri; attempt.params = { chat: planned.plan.chatUri, force }; }
+      if (!dryRun && confirmSha !== undefined) verifyAndConsumeTicket(connectorDir, confirmSha, "dispose-chat", disposeChatTicketPreimage(envelope), { what: "dispose-chat ticket" });
+      const ticketSha = dryRun ? mintedTicket : confirmSha;
+      out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} chat=${planned.plan.chatUri}${planned.plan.isDefault ? " (default chat)" : ""}${planned.plan.busy ? " turn-in-flight" : ""}${force ? " force" : ""} ticketSha256=${ticketSha}`);
+      const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, chat: planned.plan.chatUri, isDefault: planned.plan.isDefault, busy: planned.plan.busy, force, hostScope: envelope.hostScope, ticketSha256: ticketSha };
+      if (dryRun) {
+        const env = { channel: planned.plan.chatUri, method: "disposeChat" };
+        if (!out.json) { console.log(JSON.stringify(env, null, 2)); console.log("dry-run: nothing sent"); }
+        else out.err("dry-run: nothing sent");
+        out.result({ ...head, envelope: env, ticket: mintedTicket });
+        return;
+      }
+      gate.channels.add(planned.plan.chatUri); // canary passed: allow exactly this chat, this connection
+      attempt?.intent();
+      const result = await dispatchDisposeChat(client, planned);
+      if (result.verified) attempt?.verified();
+      out.line(`dispose-chat requested chat=${planned.plan.chatUri} verified=${result.verified} (chat ${result.verified ? "gone from the session" : "STILL PRESENT"})`);
+      const dispatched = { verified: result.verified };
+      if (!result.verified) throw new CliError("timeout", "dispose-chat verify failed: the chat is still in the session's chat list after the request — outcome unknown, do not retry blindly", { extra: { ...head, dispatched } });
+      out.result({ ...head, dispatched });
+    } finally {
+      await planned.chatTracker.close().catch(() => {}); await planned.sessionTracker.close().catch(() => {});
+    }
+  });
+}
+/** Reorder one chat's pending queue (WRITE tier; src/reorder.ts).
+ *  Unqueue's gate shape: keyed ticket in the reorder domain over the
+ *  envelope (host scope, session, the full id order — the ticket IS
+ *  the permutation approved), the write flag + the session allowlist,
+ *  canary plan (the order must be an exact permutation of the current
+ *  queue and differ from it), dispatch on the chat channel, verify by
+ *  reading the queue order back. --dry-run connects, plans, and
+ *  mints; it dispatches nothing. */
+async function cmdReorder(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const sessionUri = arg("--session"), orderArg = arg("--order");
+  const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256");
+  const order = orderArg === undefined ? [] : orderArg.split(",").map((s) => s.trim()).filter((s) => s !== "");
+  if (!hasTarget(rest) || !sessionUri || order.length === 0 || (dryRun === (confirmSha !== undefined))) {
+    throw usageError(`Usage: ${COMMANDS.reorder.usage}`, "reorder requires --tunnel or --url, --session, --order <id,id,…> and exactly one of --dry-run / --confirm-sha256");
+  }
+  const host = await resolveHost(rest);
+  const connectorDir = stateDir();
+  const envelope: ReorderTicketEnvelope = { v: 1, command: "reorder", hostScope: scopeOf(host), sessionUri, order };
+  const mintedTicket = dryRun ? mintReorderTicket(connectorDir, envelope) : undefined;
+  if (attempt) { attempt.ticket = confirmSha ?? null; attempt.session = sessionUri; attempt.params = { order: order.join(",") }; }
+  const { gate, sessionUris } = loadWriteGate(connectorDir);
+  if (!sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
+  if (!dryRun && !gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
+  if (!dryRun && confirmSha !== undefined) verifyAndConsumeTicket(connectorDir, confirmSha, "reorder", reorderTicketPreimage(envelope), { what: "reorder ticket" });
+  const ticketSha = dryRun ? mintedTicket : confirmSha;
+  await withHost(host, gate, async (client, tunnel) => {
+    const planned = await planReorder(client, { sessionUri, order });
+    try {
+      out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} chat=${planned.plan.chatUri} current=${planned.plan.current.join(",")} -> order=${order.join(",")} ticketSha256=${ticketSha}`);
+      const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, chat: planned.plan.chatUri, current: planned.plan.current, order, hostScope: envelope.hostScope, ticketSha256: ticketSha };
+      if (dryRun) {
+        const env = { channel: planned.plan.chatUri, action: planned.plan.action };
+        if (!out.json) { console.log(JSON.stringify(env, null, 2)); console.log("dry-run: nothing dispatched"); }
+        else out.err("dry-run: nothing dispatched");
+        out.result({ ...head, envelope: env, ticket: mintedTicket });
+        return;
+      }
+      gate.channels.add(planned.plan.chatUri); // canary passed: allow exactly this chat, this connection
+      attempt?.intent();
+      const result = await dispatchReorder(client, planned, 15000, currentClientId);
+      if (result.verified) attempt?.verified();
+      out.line(`dispatched reorder clientSeq=${result.clientSeq} verified=${result.verified}${result.rejection !== undefined ? ` rejected=${JSON.stringify(result.rejection)}` : ""}`);
+      const dispatched = { clientSeq: result.clientSeq, verified: result.verified, ...(result.rejection !== undefined ? { rejection: result.rejection } : {}) };
+      if (!result.verified) throw result.rejection !== undefined
+        ? new CliError("host-refused", `host refused the reorder dispatch: ${result.rejection}`, { extra: { ...head, dispatched } })
+        : new CliError("timeout", "reorder verify failed: the read-back queue order is not the ticketed order — do not retry blindly", { extra: { ...head, dispatched } });
+      out.result({ ...head, dispatched });
+    } finally {
+      await planned.chatTracker.close().catch(() => {}); await planned.sessionTracker.close().catch(() => {});
+    }
+  });
+}
+/** Spawn pre-flight (READ tier; src/resolve.ts): resolve a spawn spec
+ *  against the host and render the effective config — provider, model,
+ *  resolved defaults, host-unknown fields named — WITHOUT creating a
+ *  session. From a spec file (--spec-file, the spawn spec shape) or
+ *  from loose flags (--provider / --working-directory / --config-file).
+ *  With --property, answers that schema property's dynamic values
+ *  (sessionConfigCompletions) instead. A host refusal of the resolve
+ *  classifies host-refused like any other request's. */
+async function cmdResolve(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const specFile = arg("--spec-file"), configFile = arg("--config-file"), property = arg("--property");
+  if (!hasTarget(rest) || (specFile !== undefined && (arg("--provider") !== undefined || arg("--working-directory") !== undefined || configFile !== undefined))) {
+    throw usageError(`Usage: ${COMMANDS.resolve.usage}`, "resolve requires --tunnel or --url, and either --spec-file or the loose flags (--provider / --working-directory / --config-file), not both");
+  }
+  const host = await resolveHost(rest);
+  let input: ResolveInput;
+  if (specFile !== undefined) {
+    const spec = parseSpawnSpec(await readCallerFile("--spec-file", specFile), specFile);
+    input = { ...(spec.provider ? { provider: spec.provider } : {}), ...(spec.workingDirectories?.[0] ? { workingDirectory: spec.workingDirectories[0] } : {}), ...(spec.config !== undefined ? { config: spec.config } : {}) };
+  } else {
+    let config: Record<string, unknown> | undefined;
+    if (configFile !== undefined) {
+      const text = await readCallerFile("--config-file", configFile);
+      try { config = JSON.parse(text) as Record<string, unknown>; } catch { throw new CliError("usage", `--config-file ${configFile}: not valid JSON`); }
+      if (typeof config !== "object" || config === null || Array.isArray(config)) throw new CliError("usage", `--config-file ${configFile}: must be a JSON object`);
+    }
+    input = { ...(arg("--provider") ? { provider: arg("--provider") } : {}), ...(arg("--working-directory") ? { workingDirectory: arg("--working-directory") } : {}), ...(config !== undefined ? { config } : {}) };
+  }
+  await withHost(host, undefined, async (client, tunnel) => {
+    if (property !== undefined) {
+      const items = await fetchConfigCompletions(client, { ...input, property, ...(arg("--query") !== undefined ? { query: arg("--query") } : {}) });
+      out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) property=${property} values=${items.length}`);
+      for (const it of items) out.line(`  ${it.value} — ${it.label}${it.description ? ` (${it.description})` : ""}`);
+      out.result({ host: tunnel.name, tunnelId: tunnel.tunnelId, property, items });
+      return;
+    }
+    const rendered = renderResolution(input, await resolveConfig(client, input));
+    out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) resolved${input.provider ? ` provider=${input.provider}` : " (no provider in spec)"}${input.workingDirectory ? ` workingDirectory=${input.workingDirectory}` : ""}`);
+    for (const line of formatResolution(rendered)) out.line(line);
+    out.result({ host: tunnel.name, tunnelId: tunnel.tunnelId, input: { provider: input.provider ?? null, workingDirectory: input.workingDirectory ?? null, configKeys: Object.keys(input.config ?? {}) }, resolution: rendered });
+  });
+}
+/** Automations read half (READ tier; src/automations.ts): visibility
+ *  into host-side work no client spawned. Three forms:
+ *  `automations list` — the saved catalogue (definition, enabled,
+ *  next run, run counts); `automations triggers [--provider]` — the
+ *  event-trigger types available for authoring; `automations runs
+ *  --automation <uri>` — one automation's retained run window, after
+ *  a fetchAutomationRuns page load. No automation writes exist. */
+async function cmdAutomations(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const [sub] = positionalsOf("automations", rest);
+  if (!hasTarget(rest) || (sub !== "list" && sub !== "triggers" && sub !== "runs") || (sub === "runs" && arg("--automation") === undefined)) {
+    throw usageError(`Usage: ${COMMANDS.automations.usage}`, "automations requires --tunnel or --url and a subcommand: list | triggers [--provider] | runs --automation <ahp-automation:/…>");
+  }
+  const host = await resolveHost(rest);
+  await withHost(host, undefined, async (client, tunnel) => {
+    if (sub === "triggers") {
+      const defs = await listTriggerDefinitions(client, { ...(arg("--provider") ? { provider: arg("--provider") } : {}) });
+      out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) triggerDefinitions=${defs.length}`);
+      for (const d of defs) out.line(formatTriggerDefinition(d));
+      out.result({ host: tunnel.name, tunnelId: tunnel.tunnelId, triggerDefinitions: defs });
+      return;
+    }
+    const tracker = await subscribeAutomations(client);
+    if (!tracker) throw new CliError("host-error", "no automations snapshot from the host (the ahp-automations:// channel returned no state)");
+    try {
+      if (sub === "list") {
+        const entries = tracker.state.entries ?? [];
+        out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) automations=${entries.length}`);
+        for (const e of entries) out.line(formatAutomationEntry(e));
+        out.result({ host: tunnel.name, tunnelId: tunnel.tunnelId, automations: entries });
+        return;
+      }
+      const uri = arg("--automation") as string;
+      const { entry, pageLanded } = await fetchAutomationRuns(client, tracker, uri);
+      if (!entry) throw new CliError("host-error", `no automation ${uri} in the host's catalogue`);
+      out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) automation=${uri} runs=${entry.runs.length} pageLanded=${pageLanded}${entry.runsNextCursor ? " (older runs remain — rerun to page further)" : ""}`);
+      for (const r of entry.runs) out.line(formatAutomationRun(r));
+      out.result({ host: tunnel.name, tunnelId: tunnel.tunnelId, automation: uri, pageLanded, runs: entry.runs, runsNextCursor: entry.runsNextCursor ?? null });
+    } finally { await tracker.close().catch(() => {}); }
+  });
+}
+/** The file channel (src/files.ts): host-side resources by URI.
+ *  Read subcommands (list/resolve/read) are READ tier. Write
+ *  subcommands (write/mkdir/move/copy/delete) are WRITE tier with
+ *  the family shape: keyed ticket in the `files` domain over the
+ *  envelope (host scope, operation, exact URI(s), content sha256,
+ *  every conditional guard), the write flag, canary plan, the
+ *  transport gate keyed on the exact target URI(s) — never the
+ *  constant root channel — and verify by readback. No session
+ *  allowlist applies (there is no session); the ticket + URI gate
+ *  are the authorization, and the host's own grant/fileAccess
+ *  refusal (-32009) surfaces as host-refused, never retried around.
+ *  --dry-run connects, canaries, and mints; it sends no write. For
+ *  delete the dry-run names the actual contents. */
+async function cmdFiles(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const [sub] = positionalsOf("files", rest);
+  const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256");
+  const isRead = (FILES_READ_SUBCOMMANDS as readonly string[]).includes(sub ?? "");
+  const isWrite = (FILES_WRITE_SUBCOMMANDS as readonly string[]).includes(sub ?? "");
+  const uri = arg("--uri"), source = arg("--source"), destination = arg("--destination");
+  const fromFile = arg("--from-file"), outFile = arg("--out");
+  const createOnly = rest.includes("--create-only"), ifMatch = arg("--if-match") ?? null;
+  const failIfExists = rest.includes("--fail-if-exists"), recursive = rest.includes("--recursive");
+  const usage = (reason: string) => usageError(`Usage: ${COMMANDS.files.usage}`, reason);
+  if (!hasTarget(rest) || (!isRead && !isWrite)) {
+    throw usage("files requires --tunnel or --url and a subcommand: list | resolve | read | watch | write | mkdir | move | copy | delete");
+  }
+  if (isRead && (dryRun || confirmSha !== undefined)) throw usage(`files ${sub} is READ tier — --dry-run/--confirm-sha256 apply only to the write subcommands`);
+  if (isWrite && (dryRun === (confirmSha !== undefined))) throw usage(`files ${sub} requires exactly one of --dry-run / --confirm-sha256`);
+  // Per-subcommand flag discipline: a flag the subcommand does not
+  // take is a usage error, never silently ignored (a --recursive on
+  // a write, a --fail-if-exists on a delete, would otherwise read as
+  // a guard the ticket does not carry).
+  const COMMON = ["--tunnel", "--url", "--token-file", "--wire", "--allow-host-mismatch", "--no-token", "--json"];
+  const ALLOWED: Record<string, string[]> = {
+    list: ["--uri"], resolve: ["--uri"], read: ["--uri", "--out"],
+    watch: ["--uri", "--recursive", "--timeout"],
+    write: ["--uri", "--from-file", "--create-only", "--if-match", "--dry-run", "--confirm-sha256"],
+    mkdir: ["--uri", "--dry-run", "--confirm-sha256"],
+    move: ["--source", "--destination", "--fail-if-exists", "--dry-run", "--confirm-sha256"],
+    copy: ["--source", "--destination", "--fail-if-exists", "--dry-run", "--confirm-sha256"],
+    delete: ["--uri", "--recursive", "--dry-run", "--confirm-sha256"],
+  };
+  for (const tok of rest) {
+    if (tok.startsWith("--") && !COMMON.includes(tok) && !ALLOWED[sub].includes(tok)) {
+      throw usage(`files ${sub} does not take ${tok}`);
+    }
+  }
+  if ((sub === "list" || sub === "resolve" || sub === "read" || sub === "watch" || sub === "write" || sub === "mkdir" || sub === "delete") && !uri) {
+    throw usage(`files ${sub} requires --uri <uri>`);
+  }
+  if (sub === "write" && !fromFile) throw usage("files write requires --from-file <path> (content rides in a file, never argv)");
+  if (sub === "write" && createOnly && ifMatch !== null) throw usage("files write takes --create-only or --if-match <etag>, not both");
+  if ((sub === "move" || sub === "copy") && (!source || !destination)) throw usage(`files ${sub} requires --source <uri> and --destination <uri>`);
+
+  const host = await resolveHost(rest);
+
+  if (isRead) {
+    await withHost(host, undefined, async (client, tunnel) => {
+      if (sub === "watch") {
+        const timeoutArg = arg("--timeout");
+        const timeoutSecs = timeoutArg === undefined ? 30 : Number.parseInt(timeoutArg, 10);
+        if (!Number.isInteger(timeoutSecs) || timeoutSecs < 1) throw usage("files watch --timeout must be a positive integer (seconds)");
+        const watched = await watchResource(client, { uri: uri as string, recursive, timeoutMs: timeoutSecs * 1000 });
+        const head = { host: tunnel.name, tunnelId: tunnel.tunnelId, uri, recursive, channel: watched.channel, rootState: watched.rootState };
+        if (watched.timedOut) {
+          throw new CliError("timeout", `files watch: no change under ${uri} within ${timeoutSecs}s`, { extra: { ...head, changes: [], timedOut: true } });
+        }
+        // Verify the batch by readback: added/updated resolve,
+        // deleted does not. A mismatch is reported, not hidden —
+        // the batch is the host's claim, the resolve is the check.
+        const readback = [];
+        for (const c of watched.changes) {
+          const resolved = await resolveResource(client, c.uri).catch(() => null);
+          readback.push({ uri: c.uri, type: c.type, resolves: resolved !== null, consistent: c.type === "deleted" ? resolved === null : resolved !== null });
+        }
+        out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) watch uri=${uri} recursive=${recursive} changes=${watched.changes.length}`);
+        for (const r of readback) out.line(`  ${r.type} ${r.uri} resolves=${r.resolves}${r.consistent ? "" : " INCONSISTENT"}`);
+        out.result({ ...head, changes: watched.changes, readback, timedOut: false });
+        return;
+      }
+      if (sub === "list") {
+        const entries = await listResources(client, uri as string);
+        out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) uri=${uri} entries=${entries.length}`);
+        for (const e of entries) out.line(formatEntry(e));
+        out.result({ host: tunnel.name, tunnelId: tunnel.tunnelId, uri, entries });
+        return;
+      }
+      if (sub === "resolve") {
+        const resolved = await resolveResource(client, uri as string);
+        out.line(resolved
+          ? `Host: ${tunnel.name} (${tunnel.tunnelId}) ${formatResolved(resolved)}`
+          : `Host: ${tunnel.name} (${tunnel.tunnelId}) absent uri=${uri}`);
+        out.result({ host: tunnel.name, tunnelId: tunnel.tunnelId, uri, resolved });
+        return;
+      }
+      // read
+      const read = await readResource(client, uri as string);
+      const head = { host: tunnel.name, tunnelId: tunnel.tunnelId, uri, bytes: read.bytes.length, sha256: read.sha256, encoding: read.encoding, contentType: read.contentType };
+      if (outFile) {
+        try { await writeFile(outFile, read.bytes); } catch (e) { throw callerPathError(e, "--out", outFile); }
+        out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) uri=${uri} bytes=${read.bytes.length} sha256=${read.sha256} -> ${outFile}`);
+        out.result({ ...head, out: outFile });
+        return;
+      }
+      out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) uri=${uri} bytes=${read.bytes.length} sha256=${read.sha256}`);
+      if (!out.json) {
+        let text: string | null = null;
+        try { text = new TextDecoder("utf-8", { fatal: true }).decode(read.bytes); } catch { text = null; }
+        if (text !== null) console.log(text);
+        else out.line(`content: binary (${read.contentType ?? "unknown type"}) — use --out <path> for the exact bytes`);
+      }
+      out.result({ ...head, dataBase64: read.bytes.toString("base64") });
+    });
+    return;
+  }
+
+  const operation = sub as FilesOperation;
+  let content: Buffer | undefined;
+  if (operation === "write") {
+    try { content = await readFile(fromFile as string); }
+    catch (e) { throw callerPathError(e, "--from-file", fromFile as string); }
+  }
+  const contentSha256 = content ? createHash("sha256").update(content).digest("hex") : null;
+  const connectorDir = stateDir();
+  const envelope: FilesTicketEnvelope = {
+    v: 1, command: "files", operation, hostScope: scopeOf(host),
+    uri: operation === "move" || operation === "copy" ? null : (uri as string),
+    source: operation === "move" || operation === "copy" ? (source as string) : null,
+    destination: operation === "move" || operation === "copy" ? (destination as string) : null,
+    contentSha256,
+    bytes: content ? content.length : null,
+    encoding: operation === "write" ? "base64" : null,
+    mode: operation === "write" ? "truncate" : null,
+    createOnly: operation === "write" ? createOnly : null,
+    ifMatch: operation === "write" ? ifMatch : null,
+    failIfExists: operation === "move" || operation === "copy" ? failIfExists : null,
+    recursive: operation === "delete" ? recursive : null,
+  };
+  const mintedTicket = dryRun ? mintFilesTicket(connectorDir, envelope) : undefined;
+  if (attempt) {
+    attempt.ticket = confirmSha ?? null;
+    attempt.params = {
+      operation, uri: envelope.uri, source: envelope.source, destination: envelope.destination,
+      contentSha256, bytes: envelope.bytes, createOnly: envelope.createOnly, ifMatch,
+      failIfExists: envelope.failIfExists, recursive: envelope.recursive,
+    };
+  }
+  const { gate } = loadWriteGate(connectorDir);
+  gate.resourceUris = new Set<string>();
+  if (!dryRun && !gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
+  if (!dryRun && confirmSha !== undefined) verifyAndConsumeTicket(connectorDir, confirmSha, "files", filesTicketPreimage(envelope), { what: "files ticket" });
+  const ticketSha = dryRun ? mintedTicket : confirmSha;
+  const targetDesc = operation === "move" || operation === "copy" ? `${source} -> ${destination}` : (uri as string);
+  const guardDesc = operation === "write" ? (createOnly ? " createOnly" : ifMatch !== null ? ` ifMatch=${ifMatch}` : " unguarded")
+    : operation === "move" || operation === "copy" ? (failIfExists ? " failIfExists" : " overwrite-allowed")
+    : operation === "delete" ? ` recursive=${recursive}` : "";
+
+  await withHost(host, gate, async (client, tunnel) => {
+    // Canary plan first (reads only); the gate opens on exactly the
+    // envelope's URI(s) only after it passes.
+    let planSummary: Record<string, unknown> = {};
+    let planLines: string[] = [];
+    let dispatch: () => Promise<Record<string, unknown>>;
+    if (operation === "write") {
+      const plan = await planFilesWrite(client, { uri: uri as string, createOnly, ifMatch });
+      planSummary = { existing: plan.existing };
+      planLines = [plan.existing ? `existing: ${formatResolved(plan.existing)} (will be replaced)` : "existing: absent (new file)"];
+      dispatch = async () => ({ ...await dispatchFilesWrite(client, { uri: uri as string, data: content as Buffer, contentSha256: contentSha256 as string, createOnly, ifMatch }) });
+    } else if (operation === "mkdir") {
+      const plan = await planFilesMkdir(client, { uri: uri as string });
+      planSummary = { existing: plan.existing };
+      dispatch = async () => ({ ...await dispatchFilesMkdir(client, { uri: uri as string }) });
+    } else if (operation === "move" || operation === "copy") {
+      const plan = await planFilesMoveCopy(client, { operation, source: source as string, destination: destination as string, failIfExists });
+      planSummary = { source: plan.source, destinationExisting: plan.destination };
+      planLines = [
+        `source: ${formatResolved(plan.source)}`,
+        plan.destination ? `destination: ${formatResolved(plan.destination)} (will be overwritten)` : "destination: absent",
+      ];
+      dispatch = async () => ({ ...await dispatchFilesMoveCopy(client, { operation, source: source as string, destination: destination as string, failIfExists, plan }) });
+    } else {
+      const plan = await planFilesDelete(client, { uri: uri as string, recursive });
+      planSummary = {
+        target: plan.target,
+        directEntries: plan.entries === null ? null : plan.entries.length,
+        entryNames: plan.entries === null ? null : plan.entries.slice(0, 50).map((e) => e.name),
+        entryNamesTruncated: plan.entries !== null && plan.entries.length > 50,
+      };
+      planLines = formatDeletePlan(plan, uri as string);
+      dispatch = async () => ({ ...await dispatchFilesDelete(client, { uri: uri as string, recursive }) });
+    }
+    out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) files ${operation} ${targetDesc}${guardDesc}${operation === "write" ? ` bytes=${envelope.bytes} contentSha256=${contentSha256}` : ""} ticketSha256=${ticketSha}`);
+    for (const l of planLines) out.line(l);
+    const head = {
+      dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, operation,
+      uri: envelope.uri, source: envelope.source, destination: envelope.destination,
+      contentSha256, bytes: envelope.bytes,
+      createOnly: envelope.createOnly, ifMatch: envelope.ifMatch,
+      failIfExists: envelope.failIfExists, recursive: envelope.recursive,
+      hostScope: envelope.hostScope, ticketSha256: ticketSha, plan: planSummary,
+    };
+    if (dryRun) {
+      const method = { write: "resourceWrite", mkdir: "resourceMkdir", move: "resourceMove", copy: "resourceCopy", delete: "resourceDelete" }[operation];
+      const params: Record<string, unknown> = operation === "move" || operation === "copy"
+        ? { channel: "ahp-root://", source, destination, ...(failIfExists ? { failIfExists: true } : {}) }
+        : operation === "write"
+          ? { channel: "ahp-root://", uri, data: `<redacted sha256=${contentSha256} bytes=${envelope.bytes}>`, encoding: "base64", mode: "truncate", ...(createOnly ? { createOnly: true } : {}), ...(ifMatch !== null ? { ifMatch } : {}) }
+          : { channel: "ahp-root://", uri, ...(operation === "delete" && recursive ? { recursive: true } : {}) };
+      const env = { method, params };
+      if (!out.json) { console.log(JSON.stringify(env, null, 2)); console.log("dry-run: nothing sent"); }
+      else out.err("dry-run: nothing sent");
+      out.result({ ...head, envelope: env, ticket: mintedTicket });
+      return;
+    }
+    for (const t of filesTargetUris(envelope)) gate.resourceUris?.add(t);
+    attempt?.intent();
+    const result = await dispatch();
+    if (result.verified === true) attempt?.verified();
+    out.line(`files ${operation} ${targetDesc} verified=${result.verified}`);
+    if (result.verified !== true) {
+      throw new CliError("timeout", `files ${operation} verify failed: the read-back does not show the ticketed end state for ${targetDesc} — outcome unknown, do not retry blindly`, { extra: { ...head, dispatched: result } });
+    }
+    out.result({ ...head, dispatched: result });
   });
 }
 /** Session changesets (READ tier): the list, or one file's content
@@ -1561,6 +2246,20 @@ async function cmdModels(rest: string[], out: Output): Promise<void> {
  *  Custom agents live on session state, not root — without --session the
  *  most recently modified session is used. Selection is per-message
  *  (Message.agent = {uri}); see docs/agent-selection.md. */
+/** The root state's active-session list, normalized defensively
+ *  The protocol type says an array, but the SDK demo host
+ *  sends a non-array shape (a keyed map) and the old spread crashed
+ *  with a raw TypeError on every root-form `agents` call. Accept an
+ *  array as-is; a plain object contributes its values; anything else
+ *  is no list at all. Entries without a string `resource` are dropped
+ *  — a malformed entry is not a session to pick. Exported for tests. */
+export function rootActiveSessions(root: unknown): Array<{ resource: string; modifiedAt?: string }> {
+  const raw = (root as { activeSessions?: unknown } | null)?.activeSessions;
+  const list = Array.isArray(raw) ? raw : raw && typeof raw === "object" ? Object.values(raw) : [];
+  return list.filter((e): e is { resource: string; modifiedAt?: string } =>
+    !!e && typeof e === "object" && typeof (e as { resource?: unknown }).resource === "string");
+}
+
 async function cmdAgents(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
   const arg = argOf(rest);
@@ -1569,9 +2268,28 @@ async function cmdAgents(rest: string[], out: Output): Promise<void> {
   await withHost(host, undefined, async (client, tunnel) => {
     if (!sessionUri) {
       const { result } = await client.subscribe("ahp-root://");
-      const root = (result as { snapshot: { state: { activeSessions?: Array<{ resource: string; modifiedAt?: string }> } } }).snapshot.state;
-      const sessions = [...(root.activeSessions ?? [])].sort((a, b) => (b.modifiedAt ?? "").localeCompare(a.modifiedAt ?? ""));
+      const root = (result as { snapshot: { state: unknown } }).snapshot.state;
+      const sessions = rootActiveSessions(root).sort((a, b) => (b.modifiedAt ?? "").localeCompare(a.modifiedAt ?? ""));
       sessionUri = sessions[0]?.resource;
+      if (!sessionUri) {
+        // The SDK host's root state carries activeSessions as a COUNT
+        // (root/activeSessionsChanged announces a number), not the
+        // summary map the host serves — no list to pick from there. The
+        // catalogue method is the next source: pick the most recently
+        // modified session it lists.
+        const listed = await listAllSessions(client).catch(() => []);
+        sessionUri = [...listed].sort((a, b) => (b.modifiedAt ?? "").localeCompare(a.modifiedAt ?? ""))[0]?.resource;
+      }
+      if (!sessionUri) {
+        // Last source: this CLI's own spawn ledger for this host. On
+        // the SDK demo host the catalogue lists only sessions the
+        // backend has persisted (a fresh spawn is invisible to it),
+        // while the ledger knows exactly what this CLI created here —
+        // the same merge the `sessions` verb enumerates by.
+        const { entries } = readSpawnLedger(stateDir());
+        const mine = ledgerForHost(entries, host, tunnel);
+        sessionUri = [...mine].sort((a, b) => b.spawnedAt.localeCompare(a.spawnedAt))[0]?.sessionUri;
+      }
       if (!sessionUri) throw new CliError("host-error", "no sessions on host to read customizations from; pass --session");
     }
     const { result } = await client.subscribe(sessionUri);
@@ -1652,7 +2370,7 @@ async function cmdWatch(rest: string[], out: Output): Promise<void> {
     // final write the same way — a closed downstream is a quiet exit 0.
     const swallowEpipe = (e: NodeJS.ErrnoException) => { if (e?.code === "EPIPE") process.exitCode = 0; };
     process.stdout.on("error", swallowEpipe);
-    emit({ type: "end", reason: end.reason, events: end.events, ...(untilArg ? { until: untilArg } : {}) });
+    emit({ type: "end", reason: end.reason, events: end.events, received: end.received, ...(untilArg ? { until: untilArg } : {}) });
     await new Promise<void>((resolve) => { process.stdout.write("", () => resolve()); }); // flush before unguarding
     process.stdout.off("error", swallowEpipe);
   });
@@ -1833,7 +2551,7 @@ function ledgerForHost(entries: LedgerEntry[], host: HostSel, label: HostLabel):
 }
 /** Concurrent composed reads per `sessions` run (subscribe/unsubscribe pairs in flight). */
 const SESSIONS_READ_CONCURRENCY = 4;
-type SessionRow = Omit<EnumeratedSession, "isArchived"> & { host: string; tunnelId: string } & (ComposedStatus | ({ [K in keyof ComposedStatus]: null } & { readError: string }));
+type SessionRow = Omit<EnumeratedSession, "isArchived"> & { host: string; tunnelId: string; hostGone?: boolean } & (ComposedStatus | ({ [K in keyof ComposedStatus]: null } & { readError: string }));
 /** Human-ticketed marker lookup for the answerer derivation (attend policy). */
 type MarkerOf = (sessionUri: string) => { humanTicketed?: boolean };
 /** One composed read per row: observe, compose against the tracked entry
@@ -1848,9 +2566,20 @@ function rowComposer(client: AhpClient, label: HostLabel, tracking: ReturnType<t
       const { composed, next } = composeStatus(obs, tracking.sessions[key], new Date(), markerOf(row.uri));
       updates[key] = next;
       gatesOut?.set(row.uri, obs.gates.map((g) => ({ kind: g.kind, id: g.id, turnId: g.turnId, commandShape: commandShapeOf(g) })));
-      return { ...base, title: row.title ?? obs.title, ...composed };
+      // Host-gone: the host's own lifecycle word is the only
+      // absence-proof signal — a ledger-only row whose snapshot reads
+      // back live is a live session (listSessions is a subset on real
+      // hosts, not the registry), but a snapshot that says "disposed"
+      // is the host declaring the session let go, however live its
+      // status bits compose.
+      return { ...base, title: row.title ?? obs.title, ...composed, ...(composed.lifecycle === "disposed" ? { hostGone: true } : {}) };
     } catch (e) {
-      return { ...base, status: null, activeTurnId: null, waiting: null, statusSince: null, statusSinceSource: null, lastTurnAt: null, readError: (e as Error).message };
+      const message = (e as Error).message;
+      // The other host-asserted form: the session channel itself
+      // refuses with "No agent for session" (the demo host's reap
+      // answered exactly this, -32001) — the host has no agent backing
+      // the session any more. Any other read failure is just unreadable.
+      return { ...base, status: null, lifecycle: null, activeTurnId: null, waiting: null, statusSince: null, statusSinceSource: null, lastTurnAt: null, readError: message, ...(/No agent for session/.test(message) ? { hostGone: true } : {}) };
     }
   };
 }
@@ -1867,6 +2596,9 @@ async function enumerateComposed(client: AhpClient, host: HostSel, label: HostLa
   const archivedSkipped = merged.sessions.filter((s) => s.isArchived && !s.ledger).length;
   const toRead = merged.sessions.filter((s) => !(s.isArchived && !s.ledger)).map(({ isArchived: _a, ...r }) => r);
   const rows = await mapLimit(toRead, SESSIONS_READ_CONCURRENCY, compose);
+  // (hostGone is marked by rowComposer from the host's own
+  // signals — a "disposed" lifecycle or a "No agent for session"
+  // channel refusal — never inferred from listing absence.)
   const enumeration = {
     mode: merged.mode, listed: listed?.length ?? null, ledger: mine.length, archivedSkipped,
     ...(malformed ? { ledgerMalformedLines: malformed } : {}),
@@ -1925,8 +2657,8 @@ async function cmdSessions(rest: string[], out: Output): Promise<void> {
     }
     const { rows, enumeration } = await enumerateComposed(client, host, label, dir, compose);
     flush();
-    const shown = blocked ? rows.filter((r) => r.waiting !== null) : rows;
-    out.line(`Host: ${label.name} (${label.tunnelId}) enumeration=${enumeration.mode} sessions=${rows.length}${blocked ? ` blocked=${shown.length}` : ""} unreadable=${rows.filter((r) => "readError" in r).length}${enumeration.archivedSkipped ? ` archivedSkipped=${enumeration.archivedSkipped}` : ""}`);
+    const shown = blocked ? rows.filter((r) => r.waiting !== null && !r.hostGone) : rows;
+    out.line(`Host: ${label.name} (${label.tunnelId}) enumeration=${enumeration.mode} sessions=${rows.length}${blocked ? ` blocked=${shown.length}` : ""} unreadable=${rows.filter((r) => "readError" in r).length}${rows.some((r) => r.hostGone) ? ` hostGone=${rows.filter((r) => r.hostGone).length}` : ""}${enumeration.archivedSkipped ? ` archivedSkipped=${enumeration.archivedSkipped}` : ""}`);
     if (enumeration.limit) out.line(`limit: ${enumeration.limit}`);
     for (const r of shown) out.line(blocked ? formatBlockedRow(r, now) : formatSessionRow(r, now));
     out.result({ host: label.name, tunnelId: label.tunnelId, enumeration, ...policyFact, ...(blocked ? { blocked: shown } : { sessions: shown }) });
@@ -1934,6 +2666,7 @@ async function cmdSessions(rest: string[], out: Output): Promise<void> {
 }
 const buildTag = (r: SessionRow): string => (r.ledger ? (r.ledger.build ? `build=${r.ledger.build.name}` : "build=null") : "build=-");
 function formatSessionRow(r: SessionRow, now: Date): string {
+  if (r.hostGone) return `host-gone ${r.uri} ${buildTag(r)} (in this state dir's ledger; absent from the host's catalogue — reaped or disposed host-side)`;
   if ("readError" in r) return `unreadable ${r.uri} ${buildTag(r)} error=${JSON.stringify(r.readError)}`;
   const w = r.waiting ? ` waiting=${r.waiting.kind}:${r.waiting.gateId} answerer=${r.waiting.answerer}${r.waiting.answererBasis === "policy" ? "(policy)" : ""} dwell=${formatDwell(r.waiting.since, now)}` : "";
   return `${statusGlyph({ ahpStatus: r.status, isRead: r.waiting !== null, isArchived: false })} ${r.status} ${r.uri} for=${formatDwell(r.statusSince, now)}${w} ${buildTag(r)} title=${JSON.stringify(r.title ?? "")}`;
@@ -2009,12 +2742,14 @@ async function cmdAnswer(rest: string[], out: Output): Promise<void> {
         writeGate.enabled = true; writeGate.channels.add(plan.chatUri); // canary passed: exactly this chat, this connection
         let r: Awaited<ReturnType<typeof dispatchAnswer>>;
         attempt?.intent();
-        try { r = await dispatchAnswer(client, planned); }
+        try { r = await dispatchAnswer(client, planned, 15000, currentClientId); }
         finally { writeGate.enabled = false; writeGate.channels.clear(); }
         if (r.verified) attempt?.verified();
-        out.line(`dispatched ${plan.action.type} clientSeq=${r.clientSeq} verified=${r.verified}${r.resolution ? ` resolution=${r.resolution}` : ""}`);
-        const dispatched = { type: plan.action.type, clientSeq: r.clientSeq, verified: r.verified, resolution: r.resolution };
-        if (!r.verified) throw new CliError("timeout", "verify timeout: gate still open after 15s — outcome UNKNOWN, do not retry without explicit approval", { extra: { ...liveHead, dispatched } });
+        out.line(`dispatched ${plan.action.type} clientSeq=${r.clientSeq} verified=${r.verified}${r.resolution ? ` resolution=${r.resolution}` : ""}${r.rejection !== undefined ? ` rejected=${JSON.stringify(r.rejection)}` : ""}`);
+        const dispatched = { type: plan.action.type, clientSeq: r.clientSeq, verified: r.verified, resolution: r.resolution, ...(r.rejection !== undefined ? { rejection: r.rejection } : {}) };
+        if (!r.verified) throw r.rejection !== undefined
+          ? new CliError("host-refused", `host refused the answer dispatch: ${r.rejection}`, { extra: { ...liveHead, dispatched } })
+          : new CliError("timeout", "verify timeout: gate still open after 15s — outcome UNKNOWN, do not retry without explicit approval", { extra: { ...liveHead, dispatched } });
         return { ...liveHead, dispatched };
       });
     } finally {
@@ -2336,6 +3071,18 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
  *  ENOENT — surfaced by ActionAttempt's loud ACTION LOG WRITE FAILED
  *  warning — rather than creating the directory just to log itself.
  *  The refusal's class and the run's exit are untouched either way. */
+/** Does this invocation mutate host state? Command-level for every
+ *  verb except `files`, the one mixed command: its read
+ *  subcommands stay usable under the read-only latch and unlogged,
+ *  its write subcommands are mutations in full. An unknown/absent
+ *  files subcommand mutates nothing — cmdFiles refuses it as usage
+ *  before any I/O, so the latch never needs to speak first. */
+export function isMutatingCommand(cmd: string, rest: string[]): boolean {
+  if (!MUTATING_COMMANDS.has(cmd)) return false;
+  if (cmd !== "files") return true;
+  const [sub] = positionalsOf("files", rest);
+  return (FILES_WRITE_SUBCOMMANDS as readonly string[]).includes(sub ?? "");
+}
 export function attemptDirFor(cmd: string): string {
   return cmd === "health" ? resolveStateDir().dir : stateDir();
 }
@@ -2356,7 +3103,7 @@ async function dispatch(cmd: string | undefined, rest: string[], out: Output): P
   if (!Object.hasOwn(COMMANDS, cmd)) throw new CliError("usage", `unknown command: ${cmd}`, { stderrOnly: generalUsage() });
   // Action log: every live mutation attempt, and every envelope refusal
   // (any command), gets an entry; see src/action-log.ts.
-  const live = MUTATING_COMMANDS.has(cmd) && !rest.includes("--dry-run");
+  const live = isMutatingCommand(cmd, rest) && !rest.includes("--dry-run");
   const a = new ActionAttempt(cmd, () => attemptDirFor(cmd), undefined, () => activePolicy !== null);
   attempt = a;
   activeWire = argOf(rest)("--wire");
@@ -2433,6 +3180,14 @@ async function runCommand(cmd: string, rest: string[], out: Output): Promise<voi
   if (cmd === "toggle") return cmdToggle(rest, out);
   if (cmd === "publish") return cmdPublish(rest, out);
   if (cmd === "dispose") return cmdDispose(rest, out);
+  if (cmd === "unqueue") return cmdUnqueue(rest, out);
+  if (cmd === "mark-read") return cmdMarkRead(rest, out);
+  if (cmd === "draft") return cmdDraft(rest, out);
+  if (cmd === "dispose-chat") return cmdDisposeChat(rest, out);
+  if (cmd === "reorder") return cmdReorder(rest, out);
+  if (cmd === "resolve") return cmdResolve(rest, out);
+  if (cmd === "automations") return cmdAutomations(rest, out);
+  if (cmd === "files") return cmdFiles(rest, out);
   if (cmd === "changes") return cmdChanges(rest, out);
   if (cmd === "models") return cmdModels(rest, out);
   if (cmd === "agents") return cmdAgents(rest, out);

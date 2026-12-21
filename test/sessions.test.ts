@@ -26,7 +26,7 @@ after(() => rmSync(ROOT_TMP, { recursive: true, force: true }));
 
 const T0 = new Date("2026-12-10T12:00:00.000Z");
 const at = (secs: number) => new Date(T0.getTime() + secs * 1000);
-const obsOf = (o: Partial<Observation>): Observation => ({ status: "idle", title: null, activeTurn: null, lastTurn: null, gates: [], ...o });
+const obsOf = (o: Partial<Observation>): Observation => ({ status: "idle", lifecycle: null, title: null, activeTurn: null, lastTurn: null, gates: [], ...o });
 
 test("composeStatus assembles status + active turn + gate + turn times into one result", () => {
   const { composed } = composeStatus(obsOf({
@@ -36,7 +36,7 @@ test("composeStatus assembles status + active turn + gate + turn times into one 
     gates: [{ kind: "tool-confirmation", id: "tc-1", turnId: "turn-7" }],
   }), undefined, T0);
   assert.deepEqual(composed, {
-    status: "input_needed", activeTurnId: "turn-7",
+    status: "input_needed", lifecycle: null, activeTurnId: "turn-7",
     waiting: { kind: "tool-confirmation", gateId: "tc-1", since: T0.toISOString(), sinceSource: "first-seen", turnId: "turn-7", answerer: "attend", answererBasis: "kind", pendingGates: 1 },
     statusSince: T0.toISOString(), statusSinceSource: "first-seen",
     lastTurnAt: "2026-12-10T11:58:00.000Z",

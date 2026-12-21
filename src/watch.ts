@@ -53,7 +53,17 @@ export interface WatchOptions {
   handleProcessEvents?: boolean;
 }
 
-export interface WatchEnd { reason: WatchEndReason; events: number }
+export interface WatchEnd {
+  reason: WatchEndReason;
+  /** Action lines emitted (post-filter — what `events` has always meant). */
+  events: number;
+  /** Action envelopes the host actually sent, counted BEFORE the delta
+   *  filter: during a streaming turn the host emits a delta
+   *  every second, and a watch that reported `events: 0` for that
+   *  window read as a dead session. `received` is the liveness truth;
+   *  `events` stays the emitted-line count maxEvents bounds. */
+  received: number;
+}
 
 const errMsg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
@@ -63,7 +73,8 @@ export async function runWatch(client: AhpClient, opts: WatchOptions): Promise<W
   let resolveDone!: (end: WatchEnd) => void; let rejectDone!: (e: unknown) => void;
   const done = new Promise<WatchEnd>((res, rej) => { resolveDone = res; rejectDone = rej; });
   let emitted = 0;
-  const finish = (reason: WatchEndReason) => { if (!settled) { settled = true; resolveDone({ reason, events: emitted }); } };
+  let received = 0;
+  const finish = (reason: WatchEndReason) => { if (!settled) { settled = true; resolveDone({ reason, events: emitted, received }); } };
   const fail = (e: unknown) => { if (!settled) { settled = true; rejectDone(e); } };
 
   let session: ChannelTracker<SessionState> | null = null;
@@ -95,6 +106,7 @@ export async function runWatch(client: AhpClient, opts: WatchOptions): Promise<W
 
   const onEnvelope = (env: ActionEnvelope) => {
     if (settled) return;
+    received++;
     const a = env.action as unknown as Record<string, unknown> & { type: string };
     if (!DELTA_ACTION_TYPES.has(a.type) || opts.includeDeltas) {
       const ids: Record<string, string> = {};
@@ -169,7 +181,7 @@ export async function runWatch(client: AhpClient, opts: WatchOptions): Promise<W
     if (untilReached()) finish("until");
     if (opts.timeoutMs > 0 && !settled) {
       timer = setTimeout(() => {
-        if (opts.until) fail(new CliError("timeout", `session did not reach ${opts.until} within ${opts.timeoutMs / 1000}s (status=${status()})`, { exitCode: 2, extra: { session: sessionUri, until: opts.until, status: status(), events: emitted } }));
+        if (opts.until) fail(new CliError("timeout", `session did not reach ${opts.until} within ${opts.timeoutMs / 1000}s (status=${status()}, actions received=${received}, emitted=${emitted})`, { exitCode: 2, extra: { session: sessionUri, until: opts.until, status: status(), events: emitted, received } }));
         else finish("timeout");
       }, opts.timeoutMs);
     }
