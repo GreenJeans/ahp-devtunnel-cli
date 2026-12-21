@@ -190,6 +190,16 @@ export const COMMANDS: Record<string, CommandFlags> = {
     usage: `ahp-devtunnel-cli toggle ${TGT} <sessionUri> <customizationId> [--off] --confirm-sha256 <ticket> [--dry-run] [--json]`,
     notes: "WRITE tier — the steal round's only write. Turn one customization on in a session (or off, with --off) via session/customizationToggled. The protocol replaces the entry's WHOLE enablement decision list, so the replacement is computed from a prior read (a leading session-scoped decision; existing global/workspace decisions are preserved underneath). Gates: keyed ticket in the toggle domain over the full envelope (host scope, session, customization id, target state), the write flag, and the session allowlist; canary-checked (unknown id, or already in the target state, refuses); verified by reading the effective state back — a mismatch fails the run. Mint the ticket with --dry-run (no connection is made).",
   },
+  publish: {
+    values: [...HOST, "--session", "--bundle", "--name", "--confirm-sha256", "--hold"], bools: ["--off", "--dry-run", "--json"],
+    usage: `ahp-devtunnel-cli publish ${TGT} --session <ahp-session:/…> --bundle <dir> [--name <name>] [--off] [--hold <secs>] (--dry-run | --confirm-sha256 <ticket>) [--json]`,
+    notes: "WRITE tier. Publish a customization bundle (an Open Plugins directory tree) into a session via session/activeClientSet: this client joins the session as an active client carrying the bundle as one plugin customization, and serves its files to the host over resourceList/resourceRead for the life of the run. The bundle descriptor is minimal and local: the name (from .claude-plugin/plugin.json, the directory name, or --name), the version when the manifest declares one, and a content nonce (sha256 over the file listing + contents — the protocol's change token; no manifest format or set identity is minted here). Gates: keyed ticket in the publish domain over the full envelope (host scope, session, bundle URI, name, nonce, target state, hold), the write flag, and the session allowlist; canary-checked (unknown session, or this exact bundle content already published, refuses — changed content is a new nonce and publishes as an update); verified by reading the session's customization state back (the plugin present, expanded to children when the bundle carries discoverable content) — a mismatch fails the run. A publication lives while a client holds it: --hold <secs> keeps the run connected after verification; without it the run publishes, verifies, and exits, and the host reaps the entry on its own schedule. Mint the ticket with --dry-run.",
+  },
+  dispose: {
+    values: [...HOST, "--session", "--confirm-sha256"], bools: ["--dry-run", "--force", "--json"],
+    usage: `ahp-devtunnel-cli dispose ${TGT} --session <ahp-session:/…> [--force] (--dry-run | --confirm-sha256 <ticket>) [--json]`,
+    notes: "WRITE tier. DELETE a session via the disposeSession request — not archive: archive is the reversible state flag, dispose removes the session and its server-side resources. Gates: keyed ticket in the dispose domain over the envelope (host scope, session, force), the write flag, and the session allowlist; canary-checked before the request — a session with a turn in flight (in progress, or parked on input) refuses unless --force was ticketed. Verified by reading the host's catalogue back: the session gone is the success, never the request's ack alone; still listed at the deadline fails the run. A host refusal (not the owner, already gone server-side) surfaces as the host-refused error class, distinct from a transport failure. Mint the ticket with --dry-run.",
+  },
   changes: {
     values: [...HOST, "--session", "--file"], bools: ["--json"],
     usage: `ahp-devtunnel-cli changes ${TGT} --session <ahp-session:/…> [--file <path>] [--json]`,
@@ -226,7 +236,7 @@ export const COMMANDS: Record<string, CommandFlags> = {
  *  appends an "Other" group for any command not listed here, so a new
  *  verb can never silently vanish from help. */
 export const COMMAND_GROUPS: readonly { name: string; commands: readonly string[] }[] = [
-  { name: "Sessions", commands: ["state", "sessions", "export", "archive", "toggle"] },
+  { name: "Sessions", commands: ["state", "sessions", "export", "archive", "toggle", "publish", "dispose"] },
   { name: "Turns", commands: ["prompt", "send", "steer", "spawn", "spawn-send", "exec", "wait", "watch"] },
   { name: "Answering", commands: ["gates", "answer", "attend"] },
   { name: "Harness", commands: ["models", "agents", "customizations", "changes", "read", "fanout", "term", "events", "registry-advance"] },

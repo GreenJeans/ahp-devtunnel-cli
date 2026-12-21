@@ -62,8 +62,12 @@ test("AHP clientId uses the tool's own prefix", () => {
   const cli = readFileSync(join(ROOT, "src/cli.ts"), "utf8");
   assert.match(cli, /const CLIENT_ID_PREFIX = "ahp-devtunnel-cli";/);
   const ids = [...cli.matchAll(/clientId: ([^,]+),/g)].map((m) => m[1]);
-  assert.ok(ids.length > 0);
-  for (const id of ids) assert.match(id, /^`\$\{CLIENT_ID_PREFIX\}-/);
+  // The initialize clientId is minted once and recorded (currentClientId)
+  // for publish's activeClientSet; the mint itself carries the prefix.
+  for (const m of cli.matchAll(/currentClientId = ([^;]+);/g)) ids.push(m[1]);
+  const direct = ids.filter((id) => id !== "currentClientId");
+  assert.ok(direct.length > 0);
+  for (const id of direct) assert.match(id, /^`\$\{CLIENT_ID_PREFIX\}-/);
 });
 
 test("README Node version agrees with package.json engines", () => {

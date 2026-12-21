@@ -23,9 +23,16 @@ export const WRITE_METHODS = new Set(["dispatchAction"]);
  *  chat/toolCallConfirmed (approve/deny a pending tool call) and
  *  session/titleChanged (the spawn label, on the just-created session) and
  *  session/customizationToggled (toggle one customization's enablement in
- *  a session; src/toggle.ts). Same gate
+ *  a session; src/toggle.ts) and session/activeClientSet (publish this
+ *  client's customization bundle into a session; src/publish.ts). Same gate
  *  for all: flag + exact target channel allowlist, per connection. */
-export const WRITE_ACTION_TYPES = new Set(["chat/turnStarted", "chat/pendingMessageSet", "chat/turnCancelled", "session/isArchivedChanged", "chat/inputCompleted", "chat/toolCallConfirmed", "session/titleChanged", "session/customizationToggled"]);
+export const WRITE_ACTION_TYPES = new Set(["chat/turnStarted", "chat/pendingMessageSet", "chat/turnCancelled", "session/isArchivedChanged", "chat/inputCompleted", "chat/toolCallConfirmed", "session/titleChanged", "session/customizationToggled", "session/activeClientSet"]);
+/** Request methods (not dispatchAction) the WRITE tier permits, each
+ *  gated exactly like a spawn: gate enabled + the exact target channel
+ *  (params.channel) in the gate's channel set. `disposeSession` is the
+ *  protocol's session DELETE — a request, not an action (archive is the
+ *  state action; dispose is the removal). src/dispose.ts. */
+export const WRITE_REQUEST_METHODS = new Set(["disposeSession"]);
 /** Spawn tier (2026-12-03, a one-off probe approval): `createSession` and
  *  `createChat`, only when the gate is enabled and the exact client-minted
  *  URIs are in the gate's channel set (createSession: params.channel;
@@ -91,6 +98,12 @@ export function assertAllowed(message: unknown, gate?: WriteGate): void {
     if (!channel || !gate.channels.has(channel)) throw new CapabilityDeniedError(method, `channel not in write allowlist: ${channel ?? "(none)"}`);
     const actionType = parsed.params?.action?.type;
     if (!actionType || !WRITE_ACTION_TYPES.has(actionType)) throw new CapabilityDeniedError(method, `action type not allowed: ${actionType ?? "(none)"}`);
+    return;
+  }
+  if (WRITE_REQUEST_METHODS.has(method)) {
+    if (!gate?.enabled) throw new CapabilityDeniedError(method, "WRITE tier disabled");
+    const channel = parsed.params?.channel;
+    if (!channel || !gate.channels.has(channel)) throw new CapabilityDeniedError(method, `channel not in write allowlist: ${channel ?? "(none)"}`);
     return;
   }
   if (SPAWN_METHODS.has(method)) {

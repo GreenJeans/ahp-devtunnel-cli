@@ -17,6 +17,9 @@ import type { SessionState } from "@microsoft/agent-host-protocol";
 import { collectTurnTexts, enrichSessions, type EnrichmentEntry } from "./enrich.js";
 import { flattenCustomizations, formatCustRow, mergeAgentCatalogues } from "./customizations.js";
 import { dispatchToggle, mintToggleTicket, planToggle, toggleTicketPreimage, type ToggleTicketEnvelope } from "./toggle.js";
+import { buildPublishAction, dispatchPublish, loadBundle, mintPublishTicket, planPublish, publishTicketPreimage, type LoadedBundle, type PublishTicketEnvelope } from "./publish.js";
+import { dispatchDispose, mintDisposeTicket, planDispose, disposeTicketPreimage, type DisposeTicketEnvelope } from "./dispose.js";
+import { RpcError } from "@microsoft/agent-host-protocol/client";
 import { buildExport, renderExportMd } from "./export.js";
 import { readChangeFile, readChanges } from "./changes.js";
 import { loadTokens, saveTokens, freshAccessToken } from "./token-store.js";
@@ -73,10 +76,16 @@ const CLIENT_ID_PREFIX = "ahp-devtunnel-cli";
  * request. Without this, hosts fall back to a wrong client label
  * (observed: sessions tagged "Ahp-android-client", 2026-12-06). */
 const CLIENT_INFO = { name: "ahp-devtunnel-cli", version: "0.8.0", title: "AHP DevTunnel CLI" };
+/** The clientId of the most recent initialize on this run's
+ *  connection. `publish` needs it: an activeClientSet must name the
+ *  connection's own clientId (the host matches them). Set by
+ *  initClient, read by cmdPublish inside its withHost callback. */
+let currentClientId: string | undefined;
 async function initClient(client: AhpClient, role?: string): Promise<unknown> {
+  currentClientId = `${CLIENT_ID_PREFIX}-${role ? `${role}-` : ""}${randomUUID()}`;
   return client.request("initialize", {
     channel: "ahp-root://",
-    clientId: `${CLIENT_ID_PREFIX}-${role ? `${role}-` : ""}${randomUUID()}`,
+    clientId: currentClientId,
     protocolVersions: [...VERSIONS],
     clientInfo: CLIENT_INFO,
     initialSubscriptions: ["ahp-root://"],
@@ -1260,6 +1269,118 @@ async function cmdToggle(rest: string[], out: Output): Promise<void> {
     out.result({ ...head, dispatched });
   });
 }
+/** Publish a customization bundle into one session (WRITE tier;
+ *  src/publish.ts). Toggle's gate shape: keyed ticket in the publish
+ *  domain over the full envelope (host scope, session, bundle URI,
+ *  name, content nonce, enablement, hold), the write flag + the
+ *  session allowlist checked before any network I/O, canary plan,
+ *  dispatch, verify by read-back. The bundle directory is read BEFORE
+ *  the ticket is minted (its nonce is in the envelope) but AFTER
+ *  target resolution, so an off-policy target refuses before any
+ *  bundle byte is read. --dry-run connects, plans, and mints; it
+ *  dispatches nothing. --hold <secs> stays connected after the
+ *  verified publish, serving the bundle's files — a publication lives
+ *  while a client holds it. */
+async function cmdPublish(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const sessionUri = arg("--session"), bundleDir = arg("--bundle"), nameOverride = arg("--name");
+  const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256");
+  const enabled = !rest.includes("--off");
+  const holdRaw = arg("--hold");
+  const holdSecs = holdRaw === undefined ? 0 : Number(holdRaw);
+  if (!hasTarget(rest) || !sessionUri || !bundleDir || (dryRun === (confirmSha !== undefined)) || !Number.isInteger(holdSecs) || holdSecs < 0) {
+    throw usageError(`Usage: ${COMMANDS.publish.usage}`, "publish requires --tunnel or --url, --session, --bundle <dir> and exactly one of --dry-run / --confirm-sha256");
+  }
+  const host = await resolveHost(rest);
+  let bundle: LoadedBundle;
+  try { bundle = loadBundle(bundleDir, nameOverride); }
+  catch (e) { throw callerPathError(e, "--bundle", bundleDir) as Error; }
+  const connectorDir = stateDir();
+  const envelope: PublishTicketEnvelope = { v: 1, command: "publish", hostScope: scopeOf(host), sessionUri, bundleUri: bundle.uri, bundleName: bundle.name, nonce: bundle.nonce, enabled, holdMs: holdSecs * 1000 };
+  const mintedTicket = dryRun ? mintPublishTicket(connectorDir, envelope) : undefined;
+  if (attempt) { attempt.ticket = confirmSha ?? null; attempt.session = sessionUri; attempt.params = { bundleUri: bundle.uri, bundleName: bundle.name, nonce: bundle.nonce, enabled, holdMs: envelope.holdMs }; }
+  const { gate, sessionUris } = loadWriteGate(connectorDir);
+  if (!sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
+  if (!dryRun && !gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
+  if (!dryRun && confirmSha !== undefined) verifyAndConsumeTicket(connectorDir, confirmSha, "publish", publishTicketPreimage(envelope), { what: "publish ticket" });
+  const ticketSha = dryRun ? mintedTicket : confirmSha;
+  await withHost(host, gate, async (client, tunnel) => {
+    const clientId = currentClientId;
+    if (!clientId) throw new CliError("host-error", "internal: no clientId from initialize");
+    const planned = await planPublish(client, { sessionUri, bundle });
+    out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} bundle=${bundle.uri} name=${JSON.stringify(bundle.name)} files=${bundle.files.length} nonce=${bundle.nonce.slice(0, 12)}… ${enabled ? "on" : "off"}${planned.plan.existingNonce ? ` replaces nonce=${planned.plan.existingNonce.slice(0, 12)}…` : ""} ticketSha256=${ticketSha}`);
+    const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, bundleUri: bundle.uri, bundleName: bundle.name, nonce: bundle.nonce, files: bundle.files.length, enabled, holdMs: envelope.holdMs, hostScope: envelope.hostScope, ticketSha256: ticketSha };
+    if (dryRun) {
+      const env = { channel: sessionUri, action: buildPublishAction(clientId, bundle, enabled) };
+      if (!out.json) { console.log(JSON.stringify(env, null, 2)); console.log("dry-run: nothing dispatched"); }
+      else out.err("dry-run: nothing dispatched");
+      await planned.tracker.close();
+      out.result({ ...head, envelope: env, ticket: mintedTicket });
+      return;
+    }
+    gate.channels.add(sessionUri); // canary passed: allow exactly this session, this connection
+    attempt?.intent();
+    const result = await dispatchPublish(client, planned, { clientId, enabled, holdMs: envelope.holdMs });
+    if (result.verified) attempt?.verified();
+    out.line(`dispatched publish clientSeq=${result.clientSeq} verified=${result.verified} pluginId=${result.pluginId} children=${result.children}${envelope.holdMs ? ` heldMs=${envelope.holdMs}` : ""} (the publication lives while a client holds it; this run disconnects at exit)`);
+    await planned.tracker.close();
+    const dispatched = { clientSeq: result.clientSeq, verified: result.verified, pluginId: result.pluginId, children: result.children };
+    if (!result.verified) throw new CliError("timeout", "publish verify failed: the read-back does not show the bundle published and expanded — do not retry blindly", { extra: { ...head, dispatched } });
+    out.result({ ...head, dispatched });
+  });
+}
+/** Dispose (delete) one session (WRITE tier; src/dispose.ts).
+ *  Toggle's gate shape with archive's target: keyed ticket in the
+ *  dispose domain over the envelope (host scope, session, force), the
+ *  write flag + the session allowlist, canary plan (a busy session
+ *  refuses without --force, which the ticket covers), the
+ *  disposeSession request, and verify by read-back — the session gone
+ *  from the catalogue, not the request's ack. A host refusal surfaces
+ *  as host-refused. --dry-run connects, plans, and mints; it sends
+ *  nothing. */
+async function cmdDispose(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const sessionUri = arg("--session");
+  const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256");
+  const force = rest.includes("--force");
+  if (!hasTarget(rest) || !sessionUri || (dryRun === (confirmSha !== undefined))) {
+    throw usageError(`Usage: ${COMMANDS.dispose.usage}`, "dispose requires --tunnel or --url, --session and exactly one of --dry-run / --confirm-sha256");
+  }
+  const host = await resolveHost(rest);
+  const connectorDir = stateDir();
+  const envelope: DisposeTicketEnvelope = { v: 1, command: "dispose", hostScope: scopeOf(host), sessionUri, force };
+  const mintedTicket = dryRun ? mintDisposeTicket(connectorDir, envelope) : undefined;
+  if (attempt) { attempt.ticket = confirmSha ?? null; attempt.session = sessionUri; attempt.params = { force }; }
+  const { gate, sessionUris } = loadWriteGate(connectorDir);
+  if (!sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
+  if (!dryRun && !gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
+  if (!dryRun && confirmSha !== undefined) verifyAndConsumeTicket(connectorDir, confirmSha, "dispose", disposeTicketPreimage(envelope), { what: "dispose ticket" });
+  const ticketSha = dryRun ? mintedTicket : confirmSha;
+  await withHost(host, gate, async (client, tunnel) => {
+    const planned = await planDispose(client, { sessionUri, force });
+    out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} title=${JSON.stringify(planned.plan.title)} status=${planned.plan.status}${planned.plan.busy ? " turn-in-flight" : ""}${force ? " force" : ""} ticketSha256=${ticketSha}`);
+    const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, title: planned.plan.title, status: planned.plan.status, busy: planned.plan.busy, force, hostScope: envelope.hostScope, ticketSha256: ticketSha };
+    if (dryRun) {
+      const env = { channel: sessionUri, method: "disposeSession" };
+      if (!out.json) { console.log(JSON.stringify(env, null, 2)); console.log("dry-run: nothing sent"); }
+      else out.err("dry-run: nothing sent");
+      await planned.tracker.close();
+      out.result({ ...head, envelope: env, ticket: mintedTicket });
+      return;
+    }
+    gate.channels.add(sessionUri); // canary passed: allow exactly this session, this connection
+    attempt?.intent();
+    const result = await dispatchDispose(client, planned);
+    if (result.verified) attempt?.verified();
+    out.line(`dispose requested session=${sessionUri} verified=${result.verified} (session ${result.verified ? "gone from the catalogue" : "STILL LISTED"})`);
+    await planned.tracker.close();
+    const dispatched = { verified: result.verified };
+    if (!result.verified) throw new CliError("timeout", "dispose verify failed: the session is still in the host's catalogue after the request — outcome unknown, do not retry blindly", { extra: { ...head, dispatched } });
+    out.result({ ...head, dispatched });
+  });
+}
 /** Session changesets (READ tier): the list, or one file's content
  *  with --file. See src/changes.ts. */
 async function cmdChanges(rest: string[], out: Output): Promise<void> {
@@ -2262,8 +2383,11 @@ async function dispatch(cmd: string | undefined, rest: string[], out: Output): P
  *  from the stage reached); before it, the CLI's own refusals (envelope,
  *  flags, gates, allowlist, tickets, kill switch, canary) are "refused",
  *  anything else (host/transport failures) is "error". */
-const REFUSAL_CODES = new Set(["usage", "disconnected", "gate-disabled", "not-allowlisted", "sha-mismatch", "title-mismatch"]);
+const REFUSAL_CODES = new Set(["usage", "disconnected", "gate-disabled", "not-allowlisted", "sha-mismatch", "title-mismatch", "host-refused"]);
 function outcomeOf(e: unknown, a: ActionAttempt): ActionResult {
+  // A host refusal (an RpcError response) is a refusal at any stage:
+  // the host declined the request, so nothing was mutated by it.
+  if (e instanceof RpcError) return "refused";
   if (a.stage !== "pre") return "error";
   if (e instanceof EnvelopeRefusal || e instanceof FlagError || e instanceof GateFilesError || e instanceof DisconnectedError || e instanceof CapabilityDeniedError || e instanceof CanaryError) return "refused";
   if (e instanceof CliError && REFUSAL_CODES.has(e.code)) return "refused";
@@ -2307,6 +2431,8 @@ async function runCommand(cmd: string, rest: string[], out: Output): Promise<voi
   if (cmd === "export") return cmdExport(rest, out);
   if (cmd === "customizations") return cmdCustomizations(rest, out);
   if (cmd === "toggle") return cmdToggle(rest, out);
+  if (cmd === "publish") return cmdPublish(rest, out);
+  if (cmd === "dispose") return cmdDispose(rest, out);
   if (cmd === "changes") return cmdChanges(rest, out);
   if (cmd === "models") return cmdModels(rest, out);
   if (cmd === "agents") return cmdAgents(rest, out);
