@@ -44,6 +44,7 @@ import { withSendGate, withSpawnGate, withWriteFlag } from "./gate-files.js";
 import { answerTicketPreimage, assertTunnelIdMatch, buildAnswerAction, collectPendingGates, dispatchAnswer, formatGates, mintAnswerTicket, parseAnswerPayload, planAnswer, recheckGate, tunnelHostScope } from "./gates.js";
 import { archiveTicketPreimage, dispatchArchive, mintArchiveTicket, planArchive } from "./archive.js";
 import { consumeTicket, isTicketConsumed, mintTicket, verifyAndConsumeTicket, verifyTicket } from "./tickets.js";
+import { envelopeRevoked, envelopeSpendCount, envelopeStatus, listEnvelopeIds, mintStandingEnvelope, readStandingEnvelope, revokeStandingEnvelope, StandingEnvelopeError } from "./standing-envelope.js";
 import { WAIT_TARGETS, waitForGate, waitForSessionStatus, type WaitTarget } from "./wait.js";
 import { collectFanout, formatFanout } from "./fanout.js";
 import { formatProbeLine } from "./probe.js";
@@ -64,7 +65,14 @@ import { GateFilesError } from "./gate-files.js";
 import { appendSpawnLedger, assertArtifactFamily, assertNameFree, buildRecord, buildsDir, deriveAhpdHost, hostClassOf, isoLocal, localHostLabel, localOsClass, parseBuildBlock, readSpawnLedger, recordPathOf, writeBuildRecord, type BuildBlock, type DerivedHost, type LedgerEntry } from "./build-registry.js";
 import { acquireLock, assertHeartbeatFree, ATTEND_ACTIONS_FILE, commandShapeOf, EXCLUDED_KINDS, FollowInbox, isHumanTicketed, loadAttendPolicy, readPolicyMarker, resolvePolicyPath, runAttendLoop, subprocessAnswerRunner, type AnswerRunner, type CycleRead, type ObservedGate } from "./attend.js";
 import { runRootFollower, type FollowConnection } from "./attend-follow.js";
+import { buildCreateSessionParams, labelOfSpec, parseSpawnSpec, type SpawnSpec } from "./spawn-spec.js";
+export { buildCreateSessionParams, labelOfSpec, parseSpawnSpec, type SpawnSpec } from "./spawn-spec.js";
 import { composeStatus, formatDwell, loadTracking, mapLimit, mergeEnumeration, observeSession, saveTracking, trackingKey, type ComposedStatus, type EnumeratedSession, type TrackedSession } from "./session-status.js";
+import { cancelTicketPreimage, dispatchCancel, mintCancelTicket, planCancel, type CancelTicketEnvelope } from "./cancel.js";
+import { McpCore } from "./mcp/core.js";
+import { McpContext, type HostConfig, type HostConnection } from "./mcp/context.js";
+import { buildTools } from "./mcp/tools.js";
+import { serveStdio } from "./mcp/stdio.js";
 
 const auth = new GitHubDeviceAuth(); const tunnels = new DevTunnelsClient();
 /** Offer the library's current PROTOCOL_VERSION first (AHP issue #756:
@@ -113,6 +121,18 @@ async function initClient(client: AhpClient, role?: string): Promise<unknown> {
     clientInfo: CLIENT_INFO,
     initialSubscriptions: ["ahp-root://"],
   });
+}
+
+async function initClientWithId(client: AhpClient, role: string): Promise<string> {
+  const clientId = `${CLIENT_ID_PREFIX}-${role}-${randomUUID()}`;
+  await client.request("initialize", {
+    channel: "ahp-root://",
+    clientId,
+    protocolVersions: [...VERSIONS],
+    clientInfo: { ...CLIENT_INFO, title: "AHP DevTunnel CLI (serve-mcp)" },
+    initialSubscriptions: ["ahp-root://"],
+  });
+  return clientId;
 }
 
 async function cmdAuth(): Promise<void> {
@@ -305,6 +325,96 @@ async function cmdBindToken(rest: string[], out: Output): Promise<void> {
     ? `Re-bound ${tokenFile} from ${existing} to ${target.label} (${tokenBindingPath(tokenFile)}). Direct uses of this token file now refuse any other host origin without --allow-host-mismatch.`
     : `Bound ${tokenFile} to ${target.label} (${tokenBindingPath(tokenFile)}). Direct uses of this token file now refuse any other host origin without --allow-host-mismatch.`);
   out.result({ tokenFile, bindingFile: tokenBindingPath(tokenFile), boundTo: target.label, previous: existing ?? null, changed: true });
+}
+/** Parse an --expires-in duration: a number with an optional s/m/h/d
+ *  suffix (a bare number is hours). */
+function parseDurationMs(flag: string, s: string): number {
+  const m = /^(\d+(?:\.\d+)?)([smhd])?$/.exec(s.trim());
+  if (!m) throw new CliError("usage", `${flag} must be a duration like 30m, 12h, 2d (got ${JSON.stringify(s)})`);
+  const mult = ({ s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 } as const)[(m[2] ?? "h") as "s" | "m" | "h" | "d"];
+  return Number(m[1]) * mult;
+}
+/** envelope: the operator-side issuer/inspector for standing
+ *  envelopes (Cluster H slice 2; src/standing-envelope.ts). State-dir
+ *  only — no network, no gate files, no latch (the bind-token shape):
+ *  mint IS the approval act, so there is no --dry-run. The MCP server
+ *  only ever checks and spends what this command issues. */
+async function cmdEnvelope(rest: string[], out: Output): Promise<void> {
+  const [sub] = positionalsOf("envelope", rest);
+  const arg = argOf(rest);
+  const dir = resolveStateDir().dir;
+  const usage = `Usage: ${COMMANDS["envelope"].usage}`;
+  const csv = (v: string | undefined): string[] => (v === undefined ? [] : v.split(",").map((x) => x.trim()).filter(Boolean));
+  if (sub === "mint") {
+    const seat = arg("--seat");
+    if (!seat) throw usageError(usage, "envelope mint requires --seat <seat> (the seat the envelope is minted for)");
+    if (!hasTarget(rest) || (rest.includes("--tunnel") && rest.includes("--url"))) {
+      throw usageError(usage, "envelope mint requires exactly one host target (--tunnel <name|id> or --url <ws(s)://host:port>) — an envelope covers exactly one host");
+    }
+    const ref = targetRefOf(rest);
+    if (ref === undefined) throw usageError(usage, "envelope mint: the --url value is not a valid direct host URL");
+    const hostScope = hostScopeOf(ref);
+    if (hostScope === null) throw usageError(usage, "envelope mint requires a named host target (--tunnel <name|id> or --url <ws(s)://host:port>)");
+    // A target policy in force must list this host, as for any mutation.
+    assertTargetAllowed(loadTargetPolicy(dir), ref, "envelope mint");
+    const budgetRaw = arg("--budget");
+    const budget = budgetRaw === undefined ? undefined : Number(budgetRaw);
+    if (budgetRaw !== undefined && (!Number.isSafeInteger(budget) || (budget as number) < 1)) {
+      throw usageError(usage, `envelope mint: --budget must be a positive integer (got ${JSON.stringify(budgetRaw)})`);
+    }
+    const expiresRaw = arg("--expires-in");
+    const stored = mintStandingEnvelope(dir, {
+      seat, hostScope,
+      actions: csv(arg("--actions")), uriAllowlist: csv(arg("--uri")),
+      ...(budget !== undefined ? { budget } : {}),
+      ...(expiresRaw !== undefined ? { expiresInMs: parseDurationMs("--expires-in", expiresRaw) } : {}),
+    });
+    out.line(`Standing envelope minted: ${stored.id}`);
+    out.line(`  seat: ${stored.seat}   host: ${stored.hostScope}`);
+    out.line(`  actions: ${stored.actions.join(", ")}`);
+    if (stored.uriAllowlist.length) out.line(`  uri allowlist: ${stored.uriAllowlist.join(", ")}`);
+    out.line(`  budget: ${stored.budget} actions   expires: ${new Date(stored.expiresAtMs).toISOString()}`);
+    out.line("  Present the id as the `envelope` argument on covered serve-mcp tools. Revoke with: envelope revoke --id " + stored.id);
+    out.result({ id: stored.id, seat: stored.seat, hostScope: stored.hostScope, actions: stored.actions, uriAllowlist: stored.uriAllowlist, budget: stored.budget, issuedAtMs: stored.issuedAtMs, expiresAtMs: stored.expiresAtMs });
+    return;
+  }
+  if (sub === "show") {
+    const only = arg("--id");
+    const ids = only !== undefined ? [only] : listEnvelopeIds(dir);
+    if (ids.length === 0) { out.line("No standing envelopes in this state dir."); out.result({ envelopes: [] }); return; }
+    const rows: Record<string, unknown>[] = [];
+    for (const id of ids) {
+      try {
+        const m = readStandingEnvelope(dir, id);
+        const spent = envelopeSpendCount(dir, id);
+        const status = envelopeStatus(dir, m);
+        rows.push({ id, seat: m.seat, hostScope: m.hostScope, actions: m.actions, uriAllowlist: m.uriAllowlist, budget: m.budget, spent, remaining: m.budget - spent, status, expiresAtMs: m.expiresAtMs });
+        out.line(`${id}  [${status}]  seat ${m.seat}  host ${m.hostScope}  spent ${spent}/${m.budget}  expires ${new Date(m.expiresAtMs).toISOString()}`);
+        out.line(`    actions: ${m.actions.join(", ")}${m.uriAllowlist.length ? `   uri: ${m.uriAllowlist.join(", ")}` : ""}`);
+      } catch (e) {
+        if (!(e instanceof StandingEnvelopeError)) throw e;
+        rows.push({ id, error: e.message });
+        out.line(`${id}  [unreadable]  ${e.message}`);
+      }
+    }
+    out.result({ envelopes: rows });
+    return;
+  }
+  if (sub === "revoke") {
+    const id = arg("--id");
+    if (id === undefined) throw usageError(usage, "envelope revoke requires --id <envelope id>");
+    try { readStandingEnvelope(dir, id); }
+    catch (e) {
+      if (e instanceof StandingEnvelopeError) throw usageError(usage, `envelope revoke: ${e.message}`);
+      throw e;
+    }
+    const already = envelopeRevoked(dir, id);
+    revokeStandingEnvelope(dir, id);
+    out.line(already ? `Standing envelope ${id} was already revoked — nothing changed.` : `Standing envelope ${id} revoked. It authorizes nothing further; servers refuse it on the next call.`);
+    out.result({ id, revoked: true, alreadyRevoked: already });
+    return;
+  }
+  throw usageError(usage, "envelope requires a subcommand: mint | show | revoke");
 }
 /** Initialize over an open transport, run fn, always shut down.
  *  `initTimeoutMs` bounds the initialize round-trip (timeout error). */
@@ -864,24 +974,6 @@ async function cmdSend(rest: string[], out: Output): Promise<void> {
     runPromptFlow(out, { host, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model, agent: loadAgentArg(rest), mode, ticketGate })));
   out.result(dryRun ? { ...result, ...bound } : result);
 }
-/** Spawn spec file shape, shared by `spawn` and `spawn-send` (`agent` is
- *  read by `spawn-send` only). `config` is passed through verbatim to
- *  `createSession` (AHP `CreateSessionParams.config`): agent-specific
- *  session config values, e.g. `{autoApprove: "autoApprove"}`. No
- *  client-side schema check — the host decides what it accepts. It is
- *  covered by the spec ticket like every other spec field, so a
- *  tampered config aborts on ticket mismatch. */
-export type SpawnSpec = { title?: string; provider?: string; workingDirectories?: string[]; agent?: string; config?: Record<string, unknown>; build?: BuildBlock };
-
-/** Builds the `createSession` params for a spawn spec: channel, provider,
- *  working directories (omitted when empty), and `config` verbatim when
- *  the spec carries one (an empty object counts — explicit beats absent). */
-export function buildCreateSessionParams(sessionUri: string, spec: SpawnSpec): { channel: string; provider?: string; workingDirectories?: string[]; config?: Record<string, unknown> } {
-  return { channel: sessionUri, ...(spec.provider ? { provider: spec.provider } : {}), ...(spec.workingDirectories?.length ? { workingDirectories: spec.workingDirectories } : {}), ...(spec.config !== undefined ? { config: spec.config } : {}) };
-}
-
-/** The spawn's label: spec.title, else build.label, else build.name. */
-export const labelOfSpec = (spec: SpawnSpec): string | undefined => spec.title ?? spec.build?.label ?? spec.build?.name;
 /** Apply the label as the session's native title in the spawn act, then
  *  confirm the host shows it (bounded). Needs the session channel in the
  *  write gate (the spawn gate has it). Returns whether the host reflected it. */
@@ -894,24 +986,6 @@ async function applyLabel(client: AhpClient, sessionUri: string, label: string):
     return { label, labelled: ok, hostTitle: t.state.title ?? null };
   } finally { await t.close().catch(() => {}); }
 }
-const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-
-/** Parses and shape-checks a spawn spec file's text. Runs after the ticket
- *  hash check and before any gate write or network I/O, so a malformed spec
- *  is a usage error rather than a host-side failure. */
-export function parseSpawnSpec(specText: string, specFile: string): SpawnSpec {
-  let raw: unknown;
-  try { raw = JSON.parse(specText); } catch { throw new CliError("usage", `spec file is not valid JSON: ${specFile}`); }
-  const bad = (what: string) => new CliError("usage", `${what}: ${specFile} — aborting, nothing created, no gate files touched`);
-  if (!isPlainObject(raw)) throw bad("spec file must be a JSON object");
-  if (raw.config !== undefined && !isPlainObject(raw.config)) throw bad(`spec "config" must be a JSON object`);
-  if (raw.workingDirectories !== undefined && !(Array.isArray(raw.workingDirectories) && raw.workingDirectories.every((d) => typeof d === "string"))) throw bad(`spec "workingDirectories" must be an array of strings`);
-  if (raw.title !== undefined && !(typeof raw.title === "string" && raw.title.trim() !== "" && raw.title.length <= 200)) throw bad(`spec "title" must be a non-empty string of at most 200 characters`);
-  for (const k of ["provider", "agent"] as const) if (raw[k] !== undefined && typeof raw[k] !== "string") throw bad(`spec "${k}" must be a string`);
-  parseBuildBlock(raw.build, bad);
-  return raw as SpawnSpec;
-}
-
 /** Spawn-side registration state for one spawn / spawn-send run
  *  (src/build-registry.ts). `derived` is the ahpd_host label + class:
  *  resolved in preflight (before any I/O or ticket consumption) for a
@@ -1524,6 +1598,56 @@ async function cmdUnqueue(rest: string[], out: Output): Promise<void> {
       if (!result.verified) throw result.rejection !== undefined
         ? new CliError("host-refused", `host refused the unqueue dispatch: ${result.rejection}`, { extra: { ...head, dispatched } })
         : new CliError("timeout", "unqueue verify failed: the pending message is still in chat state — do not retry blindly", { extra: { ...head, dispatched } });
+      out.result({ ...head, dispatched });
+    } finally {
+      await planned.chatTracker.close().catch(() => {}); await planned.sessionTracker.close().catch(() => {});
+    }
+  });
+}
+/** Cancel one in-flight turn (WRITE tier; src/cancel.ts). Unqueue's
+ *  gate shape, except the ticket envelope names the exact turn: a
+ *  dry-run without --turn resolves the active turn first and mints
+ *  over it; a live run requires --turn (the ticketed turn) so the
+ *  canary can refuse a moved-on turn before the ticket is spent. */
+async function cmdCancel(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const sessionUri = arg("--session"), turnArg = arg("--turn");
+  const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256");
+  if (!hasTarget(rest) || !sessionUri || (dryRun === (confirmSha !== undefined)) || (!dryRun && !turnArg)) {
+    throw usageError(`Usage: ${COMMANDS.cancel.usage}`, "cancel requires --tunnel or --url, --session and exactly one of --dry-run / --confirm-sha256; a live run also requires --turn <turnId> (the turn the ticket names)");
+  }
+  const host = await resolveHost(rest);
+  const connectorDir = stateDir();
+  if (attempt) { attempt.ticket = confirmSha ?? null; attempt.session = sessionUri; attempt.params = { turnId: turnArg ?? null }; }
+  const { gate, sessionUris } = loadWriteGate(connectorDir);
+  if (!sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
+  if (!dryRun && !gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
+  await withHost(host, gate, async (client, tunnel) => {
+    const planned = await planCancel(client, { sessionUri, turnId: turnArg ?? null });
+    try {
+      const envelope: CancelTicketEnvelope = { v: 1, command: "cancel", hostScope: scopeOf(host), sessionUri, turnId: planned.plan.turnId };
+      const mintedTicket = dryRun ? mintCancelTicket(connectorDir, envelope) : undefined;
+      if (!dryRun && confirmSha !== undefined) verifyAndConsumeTicket(connectorDir, confirmSha, "cancel", cancelTicketPreimage(envelope), { what: "cancel ticket" });
+      const ticketSha = dryRun ? mintedTicket : confirmSha;
+      out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} chat=${planned.plan.chatUri} turnId=${planned.plan.turnId} ticketSha256=${ticketSha}`);
+      const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, chat: planned.plan.chatUri, turnId: planned.plan.turnId, hostScope: envelope.hostScope, ticketSha256: ticketSha };
+      if (dryRun) {
+        const env = { channel: planned.plan.chatUri, action: { type: "chat/turnCancelled", turnId: planned.plan.turnId, duration: planned.plan.durationMs } };
+        if (!out.json) { console.log(JSON.stringify(env, null, 2)); console.log("dry-run: nothing dispatched"); }
+        else out.err("dry-run: nothing dispatched");
+        out.result({ ...head, envelope: env, ticket: mintedTicket });
+        return;
+      }
+      gate.channels.add(planned.plan.chatUri); // canary passed: allow exactly this chat, this connection
+      attempt?.intent();
+      const result = await dispatchCancel(client, planned, 15000, currentClientId);
+      if (result.verified) attempt?.verified();
+      out.line(`dispatched cancel clientSeq=${result.clientSeq} verified=${result.verified}${result.rejection !== undefined ? ` rejected=${JSON.stringify(result.rejection)}` : ""}`);
+      const dispatched = { clientSeq: result.clientSeq, verified: result.verified, ...(result.rejection !== undefined ? { rejection: result.rejection } : {}) };
+      if (!result.verified) throw result.rejection !== undefined
+        ? new CliError("host-refused", `host refused the cancel dispatch: ${result.rejection}`, { extra: { ...head, dispatched } })
+        : new CliError("timeout", "cancel verify failed: the turn is still active in chat state — do not retry blindly", { extra: { ...head, dispatched } });
       out.result({ ...head, dispatched });
     } finally {
       await planned.chatTracker.close().catch(() => {}); await planned.sessionTracker.close().catch(() => {});
@@ -3140,6 +3264,108 @@ function outcomeOf(e: unknown, a: ActionAttempt): ActionResult {
   if (e instanceof CliError && REFUSAL_CODES.has(e.code)) return "refused";
   return "error";
 }
+/** serve-mcp (Cluster H slice 1): long-lived MCP server over stdio.
+ *  Stdout is MCP JSON-RPC only — this command never uses Output, and
+ *  every diagnostic goes to stderr. Hosts are resolved and validated
+ *  up front through the usual resolveHost path (explicit target,
+ *  target policy, token binding) so a misconfigured server fails at
+ *  start, not on first tool call; connections open lazily per host
+ *  and are held for the server's life. The seat is required
+ *  server-start configuration. */
+interface McpHostEntry { name?: string; tunnel?: string; url?: string; tokenFile?: string; noToken?: boolean; allowHostMismatch?: boolean }
+async function cmdServeMcp(rest: string[]): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const seat = arg("--seat"), hostsFile = arg("--hosts-file"), lifecycleFile = arg("--lifecycle-file");
+  const usage = `Usage: ${COMMANDS["serve-mcp"].usage}`;
+  if (!seat) throw usageError(usage, "serve-mcp requires --seat <seat> (server-start identity recorded in every action-log line)");
+  const single = hasTarget(rest);
+  if (single === (hostsFile !== undefined)) {
+    throw usageError(usage, "serve-mcp requires exactly one host configuration: --tunnel/--url, or --hosts-file <path>");
+  }
+  let entries: McpHostEntry[];
+  if (hostsFile !== undefined) {
+    const text = await readCallerFile("--hosts-file", hostsFile);
+    let parsed: unknown;
+    try { parsed = JSON.parse(text); } catch { throw new CliError("usage", `hosts file is not valid JSON: ${hostsFile}`); }
+    if (!Array.isArray(parsed) || parsed.length === 0) throw new CliError("usage", "hosts file must be a non-empty JSON array of {name?, tunnel?|url?, tokenFile?, noToken?, allowHostMismatch?}");
+    entries = parsed as McpHostEntry[];
+  } else {
+    entries = [{
+      ...(arg("--tunnel") !== undefined ? { tunnel: arg("--tunnel") } : {}),
+      ...(arg("--url") !== undefined ? { url: arg("--url") } : {}),
+      ...(arg("--token-file") !== undefined ? { tokenFile: arg("--token-file") } : {}),
+      ...(rest.includes("--no-token") ? { noToken: true } : {}),
+      ...(rest.includes("--allow-host-mismatch") ? { allowHostMismatch: true } : {}),
+    }];
+  }
+  const warn = (m: string) => console.error(m);
+  const hosts: HostConfig[] = [];
+  const seenNames = new Set<string>();
+  let policyActive = false;
+  for (const [i, e] of entries.entries()) {
+    if (!e || typeof e !== "object" || (e.tunnel === undefined) === (e.url === undefined)) {
+      throw new CliError("usage", `hosts[${i}] must name exactly one of tunnel / url`);
+    }
+    if ((e as Record<string, unknown>).token !== undefined) {
+      throw new CliError("usage", `hosts[${i}] carries a token value — token values never ride in config; use tokenFile`);
+    }
+    const fakeRest: string[] = [];
+    if (e.tunnel !== undefined) fakeRest.push("--tunnel", String(e.tunnel));
+    if (e.url !== undefined) fakeRest.push("--url", String(e.url));
+    if (e.tokenFile !== undefined) fakeRest.push("--token-file", String(e.tokenFile));
+    if (e.noToken) fakeRest.push("--no-token");
+    if (e.allowHostMismatch) fakeRest.push("--allow-host-mismatch");
+    // Explicit-target discipline: serve-mcp is not a one-shot mutation,
+    // but a configured host must still be explicit — resolveHost's
+    // mutating check keys off the global attempt, so assert here.
+    assertExplicitTarget("serve-mcp", e.url !== undefined ? { kind: "direct", url: parseDirectUrl(String(e.url)).url } : { kind: "tunnel", sel: e.tunnel === undefined ? undefined : String(e.tunnel) }, true);
+    const host = await resolveHost(fakeRest);
+    if (activePolicy) policyActive = true;
+    const scope = scopeOf(host);
+    const name = typeof e.name === "string" && e.name ? e.name : scope;
+    if (seenNames.has(name)) throw new CliError("usage", `duplicate host name in serve-mcp configuration: ${name}`);
+    seenNames.add(name);
+    hosts.push({
+      name, scope,
+      connect: async (gate: WriteGate): Promise<HostConnection> => {
+        let transport: AhpTransport;
+        let label: string; let tunnelId = "";
+        if (host.kind === "direct") {
+          transport = await openDirectTransport(host.target, { token: host.token, writeGate: gate, wireFile: activeWire });
+          label = host.target.label;
+        } else {
+          const token = await access();
+          const tunnel = pick(await tunnels.listAgentHostTunnels(token), host.sel);
+          if (!isOnline(tunnel)) throw new CliError("host-error", `tunnel offline: ${tunnel.name}`);
+          label = tunnel.name; tunnelId = tunnel.tunnelId;
+          transport = (await openTunnelTransport(await tunnels.resolveConnectTarget(token, tunnel), { writeGate: gate, wireFile: activeWire })).transport;
+        }
+        const client = new AhpClient(transport);
+        const close = async () => { await client.shutdown().catch(() => {}); };
+        try {
+          client.connect();
+          const clientId = await initClientWithId(client, "mcp");
+          return { client, clientId, label, tunnelId, scope, gate, close };
+        } catch (err) { await close(); throw err; }
+      },
+    });
+  }
+  const ctx = new McpContext({
+    seat, stateDir: stateDir(), hosts, policyActive,
+    ...(lifecycleFile !== undefined ? { lifecycleFile } : {}),
+    warn,
+  });
+  const core = new McpCore(buildTools(ctx), { name: "ahp-devtunnel-cli", version: packageVersion() }, (msg) => {
+    process.stdout.write(JSON.stringify(msg) + "\n");
+  });
+  warn(`serve-mcp: seat=${seat} hosts=${hosts.map((h) => h.name).join(",")} server=${ctx.serverId} — MCP on stdio, diagnostics on stderr`);
+  try {
+    await serveStdio(core, process.stdin, (line) => process.stdout.write(line + "\n"), warn);
+  } finally {
+    await ctx.closeAll();
+  }
+}
 async function runCommand(cmd: string, rest: string[], out: Output): Promise<void> {
   if (cmd === "auth") return cmdAuth();
   if (cmd === "hosts") return cmdHosts(out);
@@ -3167,6 +3393,7 @@ async function runCommand(cmd: string, rest: string[], out: Output): Promise<voi
     return;
   }
   if (cmd === "bind-token") return cmdBindToken(rest, out);
+  if (cmd === "envelope") return cmdEnvelope(rest, out);
   if (cmd === "probe" || cmd === "sync") return cmdProbeSync(cmd, rest, out);
   if (cmd === "enrich") return cmdEnrich(rest, out);
   if (cmd === "prompt") return cmdPrompt(rest, out);
@@ -3181,6 +3408,8 @@ async function runCommand(cmd: string, rest: string[], out: Output): Promise<voi
   if (cmd === "publish") return cmdPublish(rest, out);
   if (cmd === "dispose") return cmdDispose(rest, out);
   if (cmd === "unqueue") return cmdUnqueue(rest, out);
+  if (cmd === "cancel") return cmdCancel(rest, out);
+  if (cmd === "serve-mcp") return cmdServeMcp(rest);
   if (cmd === "mark-read") return cmdMarkRead(rest, out);
   if (cmd === "draft") return cmdDraft(rest, out);
   if (cmd === "dispose-chat") return cmdDisposeChat(rest, out);
