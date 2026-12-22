@@ -77,6 +77,7 @@ export function ticketSecret(dir: string, create: boolean): Buffer {
   if (!create) {
     throw new CliError("sha-mismatch", `ticket mismatch (no ticket secret in ${dir} — a ticket verifies only under the secret that minted it) — re-mint with --dry-run`);
   }
+  mkdirSync(dir, { recursive: true, mode: STATE_DIR_MODE });
   const secret = randomBytes(32);
   try {
     writeFileSync(path, `${secret.toString("hex")}\n`, { mode: STATE_FILE_MODE, flag: "wx" });

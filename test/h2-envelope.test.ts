@@ -1,5 +1,5 @@
 import { test } from "node:test"; import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os"; import { join } from "node:path";
 import { chatReducer, sessionReducer } from "@microsoft/agent-host-protocol";
 import { RpcError, type AhpClient } from "@microsoft/agent-host-protocol/client";
@@ -201,6 +201,23 @@ const mint = (dir: string, over: Partial<Parameters<typeof mintStandingEnvelope>
   mintStandingEnvelope(dir, { seat: SEAT, hostScope: SCOPE, actions: ["mark_read", "set_draft"], ...over });
 
 // ---- module level -----------------------------------------------------------
+
+test("module: first mint creates a private nested state dir and later mints reuse the secret", () => {
+  const root = mkdtempSync(join(tmpdir(), "ahp-h2-mod-"));
+  try {
+    const dir = join(root, "fresh", "state");
+    const first = mint(dir);
+    const path = join(dir, ".ticket-secret");
+    const secret = readFileSync(path);
+    if (process.platform !== "win32") {
+      assert.equal(statSync(dir).mode & 0o777, 0o700);
+      assert.equal(statSync(path).mode & 0o777, 0o600);
+    }
+    const second = mint(dir);
+    assert.deepEqual(readFileSync(path), secret);
+    for (const m of [first, second]) assert.deepEqual(readStandingEnvelope(dir, m.id), m);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 test("module: mint defaults, id shape, signed round-trip, tamper refuses as forged", () => {
   const dir = mkdtempSync(join(tmpdir(), "ahp-h2-mod-"));
