@@ -67,6 +67,21 @@ export const DEAD_AFTER_CADENCES = 3;
  *  one-gate-per-cycle host trips this within about a minute. */
 export const STALE_REGIME_STREAK = 3;
 export const STALE_TICKET_REGIME = "STALE-TICKET-REGIME";
+/** Bound on one cycle's read:
+ *  the composed read had no timeout at any layer, so one channel whose
+ *  subscribe a wedged host never answered stalled the loop's first read
+ *  forever — the loop never beat again while the follower kept pinging
+ *  on its own connection. On expiry the read rejects with
+ *  `read timed out after ${READ_TIMEOUT_MS}ms` and the cycle takes the
+ *  ordinary failed-cycle path; the loop lives. */
+export const READ_TIMEOUT_MS = 30_000;
+
+/** Race `p` against a deadline (attend-follow's shape): rejection reads
+ *  `${what} timed out after ${ms}ms`. */
+function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let t: NodeJS.Timeout | undefined;
+  return Promise.race([p, new Promise<never>((_, rej) => { t = setTimeout(() => rej(new Error(`${what} timed out after ${ms}ms`)), ms); })]).finally(() => clearTimeout(t));
+}
 /** The one gate kind attend can ever answer. */
 export const ANSWERABLE_KIND = "tool-confirmation";
 /** Kinds attend never answers, whatever the policy says (compile ruling:
@@ -763,6 +778,9 @@ export interface AttendDeps {
   dryRun: boolean;
   /** One composed read of the target (all sessions; the waiting ones returned). */
   read: () => Promise<CycleRead>;
+  /** Bound on one cycle's read (full or targeted); READ_TIMEOUT_MS
+   *  unless a test injects a smaller bound. */
+  readTimeoutMs?: number;
   /** Ticket for one gate, derived from the payload bytes exactly as `answer` does. */
   ticketFor: (sessionUri: string, gateId: string, payloadText: string) => string;
   answer: AnswerRunner;
@@ -951,7 +969,7 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
       const via: ObservedVia = cyclePlan.kind === "targeted" ? "stream" : cyclePlan.via;
       let read: CycleRead;
       try {
-        read = cyclePlan.kind === "targeted" ? await d.follow!.readSessions([...cyclePlan.wakes.keys()]) : await d.read();
+        read = await withTimeout(cyclePlan.kind === "targeted" ? d.follow!.readSessions([...cyclePlan.wakes.keys()]) : d.read(), d.readTimeoutMs ?? READ_TIMEOUT_MS, "read");
         if (read.host) { host.label = read.host.label; host.source = read.host.source; }
       } catch (e) {
         // A usage error (e.g. --tunnel given as a name, not the id the answer

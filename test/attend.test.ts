@@ -20,7 +20,7 @@ import { verifyTicket } from "../src/tickets.js";
 import { ACTION_LOG_FILE } from "../src/action-log.js";
 import {
   ATTEND_ACTIONS_FILE, ATTEND_ANSWER_PAYLOAD, ATTEND_POLICY_ENV, ATTEND_POLICY_FILE, DEFAULT_CADENCE_S, DEFAULT_HEARTBEAT_FILE,
-  STALE_TICKET_REGIME, acquireLock, answerArgv, decideGate, heartbeatDead, isHumanTicketed, lockFileFor, outcomeFromAnswerJson, parseAttendPolicy,
+  READ_TIMEOUT_MS, STALE_TICKET_REGIME, acquireLock, answerArgv, decideGate, heartbeatDead, isHumanTicketed, lockFileFor, outcomeFromAnswerJson, parseAttendPolicy,
   resolvePolicyPath, runAttendLoop, type AnswerOutcome, type AnswerRequest, type AttendAction, type Heartbeat,
   COMMAND_SHAPE_MAX, DEFAULT_GATE_EVENT_FILE, classificationOf, commandShapeOf, resolutionOf, type GateEvent, type OpenGateFacts, type GateStreamEvent, type TurnEndedEvent, diesWithTurn, sessionSettled, turnReplaced, turnOver, appendGateEventLine,
 } from "../src/attend.js";
@@ -192,6 +192,37 @@ test("runAttendLoop: a gate-disabled refusal defers (no escalation) and the gate
   assert.deepEqual(lines.map((l) => [l.decision, l.basis, l.answerOutcome?.result, l.answerOutcome?.code]),
     [["deferred", "answer-deferred", "refused", "gate-disabled"], ["answered", "policy-covered", "ok", null]]);
   assert.deepEqual(summary.decisions, { answered: 1, escalated: 0, "would-answer": 0, "would-escalate": 0, deferred: 1 });
+});
+
+test("runAttendLoop: a read that never settles fails the cycle at the read bound; the loop lives, beats, and a later healthy read completes", async () => {
+  assert.equal(READ_TIMEOUT_MS, 30_000);
+  const dir = mkdtempSync(join(ROOT_TMP, "loop-read-timeout-"));
+  const policy = parseAttendPolicy(JSON.stringify({ sessions: {} }), join(dir, "p.json"), dir);
+  const logs: string[] = [];
+  let calls = 0;
+  const beatsAfterFailure: Heartbeat[] = [];
+  const summary = await runAttendLoop({
+    policy, target: "ws://h:1", stateDir: dir, dryRun: false, maxCycles: 2, sleep: async () => {},
+    readTimeoutMs: 60,
+    read: async () => {
+      calls++;
+      if (calls === 1) return new Promise<never>(() => {}); // the wedged read: never settles
+      // Cycle 2's read: the failed cycle must already have beaten the
+      // heartbeat with the timeout as its error.
+      beatsAfterFailure.push(JSON.parse(readFileSync(policy.heartbeat, "utf8")) as Heartbeat);
+      return { sessions: 0, waiting: [] };
+    },
+    ticketFor: () => { throw new Error("no answers expected"); }, answer: async () => { throw new Error("no answers expected"); },
+    host: { label: "box", source: "config" }, log: (l) => logs.push(l),
+  });
+  assert.equal(summary.cycles, 2);
+  assert.equal(summary.failedCycles, 1);
+  assert.ok(logs.some((l) => l === "cycle 1: read failed: read timed out after 60ms"), logs.join("\n"));
+  assert.equal(beatsAfterFailure[0]?.lastCycle?.ok, false);
+  assert.equal(beatsAfterFailure[0]?.lastCycle?.error, "read timed out after 60ms");
+  const final = JSON.parse(readFileSync(policy.heartbeat, "utf8")) as Heartbeat;
+  assert.equal(final.lastCycle?.ok, true);
+  assert.equal(final.state, "stopped");
 });
 
 test("runAttendLoop: consecutive sha-mismatch refusals trip STALE-TICKET-REGIME (log + heartbeat); any other outcome resets the streak", async () => {

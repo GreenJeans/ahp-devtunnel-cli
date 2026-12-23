@@ -73,8 +73,8 @@ export interface SessionChats {
 
 /** Subscribe to the session and every one of its chats (READ tier). The
  *  caller MUST `close()`. Throws when the host returns no session snapshot. */
-export async function openSessionChats(client: AhpClient, sessionUri: string, opts: { only?: (uri: string, s: SessionState) => boolean } = {}): Promise<SessionChats> {
-  const sessionTracker = await subscribeTracker<SessionState>(client, sessionUri, (s, a) => sessionReducer(s, a as never));
+export async function openSessionChats(client: AhpClient, sessionUri: string, opts: { only?: (uri: string, s: SessionState) => boolean; subscribeTimeoutMs?: number } = {}): Promise<SessionChats> {
+  const sessionTracker = await subscribeTracker<SessionState>(client, sessionUri, (s, a) => sessionReducer(s, a as never), undefined, opts.subscribeTimeoutMs);
   if (!sessionTracker) throw new Error(`no session snapshot for ${sessionUri}`);
   const session = sessionTracker.state;
   const trackers = new Map<string, ChannelTracker<ChatState>>();
@@ -88,7 +88,7 @@ export async function openSessionChats(client: AhpClient, sessionUri: string, op
     for (const uri of chatUrisOf(session)) {
       if (opts.only && !opts.only(uri, session)) continue;
       try {
-        const t = await subscribeTracker<ChatState>(client, uri, (s, a) => chatReducer(s, a as never));
+        const t = await subscribeTracker<ChatState>(client, uri, (s, a) => chatReducer(s, a as never), undefined, opts.subscribeTimeoutMs);
         if (!t) { unreadable.push(uri); continue; }
         trackers.set(uri, t);
         chats.push(chatFactsOf(uri, t.state, uri === (session.defaultChat ?? session.chats?.[0]?.resource)));

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Attend read bounds
+
+- **The attend cycle's read path is bounded at every layer.** One
+  channel whose subscribe a wedged host never answered could stall
+  the loop's read forever — the loop stopped heartbeating while its
+  follow stream kept pinging on a separate connection. Subscribes
+  now time out at 10s (landing on the existing no-snapshot /
+  unreadable paths), and one cycle's whole read is bounded at 30s:
+  on expiry the cycle takes the ordinary failed-cycle path and the
+  loop keeps beating. The answer dispatch was already bounded
+  (120s) and is unchanged.
+
 ### MCP server over stdio: `serve-mcp`
 
 - **`serve-mcp --seat <seat> (--tunnel <id>|--url <ws> | --hosts-file <json>)`**
