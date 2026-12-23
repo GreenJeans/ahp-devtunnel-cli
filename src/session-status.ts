@@ -232,8 +232,8 @@ export function formatDwell(sinceIso: string, now: Date = new Date()): string {
 /** Read one session's observation from the host (READ tier: subscribe to
  *  the session and its default chat, read the snapshots, unsubscribe).
  *  Throws when the host returns no session snapshot. */
-export async function observeSession(client: AhpClient, sessionUri: string): Promise<Observation> {
-  const sc = await openSessionChats(client, sessionUri);
+export async function observeSession(client: AhpClient, sessionUri: string, opts: { subscribeTimeoutMs?: number } = {}): Promise<Observation> {
+  const sc = await openSessionChats(client, sessionUri, { subscribeTimeoutMs: opts.subscribeTimeoutMs });
   try {
     const s = sc.session;
     const status = decodeStatus(s.status as unknown as number).ahpStatus;

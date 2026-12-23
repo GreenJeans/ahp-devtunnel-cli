@@ -121,10 +121,28 @@ export async function waitForDispatch<S>(
   }
 }
 
+/** Bound on one subscribe round-trip, on the follow connect timeout's
+ *  precedent (attend-follow's `FOLLOW_DEFAULTS.connectTimeoutMs`). A
+ *  host that never answers a subscribe — a wedged session channel —
+ *  must not stall a reader forever: on expiry subscribeTracker
+ *  unsubscribes best-effort and answers null, exactly as it does for a
+ *  snapshot-less reply. */
+export const SUBSCRIBE_TIMEOUT_MS = 10_000;
+
 /** Subscribe and track; null (after a best-effort unsubscribe) when the
- *  host returns no snapshot for the channel. */
-export async function subscribeTracker<S>(client: AhpClient, uri: string, reduce: Reducer<S>, hooks?: TrackerHooks): Promise<ChannelTracker<S> | null> {
-  const { result, subscription } = await client.subscribe(uri);
+ *  host returns no snapshot for the channel — or none within
+ *  `timeoutMs` (SUBSCRIBE_TIMEOUT_MS unless a test injects a bound). */
+export async function subscribeTracker<S>(client: AhpClient, uri: string, reduce: Reducer<S>, hooks?: TrackerHooks, timeoutMs: number = SUBSCRIBE_TIMEOUT_MS): Promise<ChannelTracker<S> | null> {
+  let timer: NodeJS.Timeout | undefined;
+  const raced = await Promise.race([
+    client.subscribe(uri),
+    new Promise<null>((res) => { timer = setTimeout(() => res(null), timeoutMs); }),
+  ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
+  if (raced === null) {
+    try { await client.unsubscribe(uri); } catch { /* best effort */ }
+    return null;
+  }
+  const { result, subscription } = raced;
   const snap = result.snapshot?.state as S | undefined;
   if (!snap) {
     try { await client.unsubscribe(uri); } catch { /* best effort */ }
