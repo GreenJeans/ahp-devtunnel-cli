@@ -106,7 +106,7 @@ const CLIENT_ID_PREFIX = "ahp-devtunnel-cli";
  * The SDK's initialize() helper drops clientInfo, so we send the raw
  * request. Without this, hosts fall back to a wrong client label
  * (observed: sessions tagged "Ahp-android-client", 2026-12-06). */
-const CLIENT_INFO = { name: "ahp-devtunnel-cli", version: "0.11.0", title: "AHP DevTunnel CLI" };
+const CLIENT_INFO = { name: "ahp-devtunnel-cli", version: "0.11.1", title: "AHP DevTunnel CLI" };
 /** The clientId of the most recent initialize on this run's
  *  connection. `publish` needs it: an activeClientSet must name the
  *  connection's own clientId (the host matches them). Set by
