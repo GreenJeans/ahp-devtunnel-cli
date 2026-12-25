@@ -119,6 +119,8 @@ guarded send prints the open gate and still mints the ticket. Under
 `--abort-gate` the action log names the gate on the intent line
 (`abortGate`) and, once it is seen closed, on the outcome line
 (`abortedGate`, or `gateAnswered` if another client answered it first).
+A gate that stays open is logged as `gateStillOpen`; one on a chat that
+cannot be read back, as `gateStateUnknown`.
 The MCP tools `send_turn` and `queue_turn` refuse the same way and offer
 no override.
 

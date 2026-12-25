@@ -320,8 +320,9 @@ export function recheckGates(planned: { plan: PromptPlan; chatTracker: ChannelTr
 }
 
 /** After an --abort-gate dispatch: which of the named gates it closed,
- *  which a client answered instead, and which are still open. */
-export async function observeAbortedGates(client: AhpClient, planned: { plan: PromptPlan; chatTracker: ChannelTracker<ChatState> }, timeoutMs = 5000): Promise<{ closed: OpenGate[]; answered: OpenGate[]; open: OpenGate[] }> {
+ *  which a client answered instead, which are still open, and which sit on
+ *  a chat that could not be read back. */
+export async function observeAbortedGates(client: AhpClient, planned: { plan: PromptPlan; chatTracker: ChannelTracker<ChatState> }, timeoutMs = 5000): Promise<{ closed: OpenGate[]; answered: OpenGate[]; open: OpenGate[]; unknown: OpenGate[] }> {
   return closedGates(client, planned.plan.openGates ?? [], planned.plan.chatUri, planned.chatTracker, timeoutMs, planned.plan.clientAnswered);
 }
 

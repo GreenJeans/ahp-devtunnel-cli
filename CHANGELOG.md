@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+### `serve-mcp`: a delivered send no longer reports UNKNOWN
+
+- **The lifecycle poll can no longer cut off a send's verify.** Both use
+  one connection, where an unsubscribe ends every reader of the channel,
+  so a poll finishing mid-verify made a delivered `send_turn` or
+  `queue_turn` (any mode) report `timeout` / outcome UNKNOWN. Each tool
+  call and each poll now holds its own subscription lease
+  (`src/mcp/subscriptions.ts`); the host is told to unsubscribe when the
+  last one lets go. The gate guard's last look before a send had the same
+  exposure and is covered too.
+- **Another call's failure can no longer cut it off either.** A tool call
+  failing with `host-error` (a read of a session the host does not have
+  is enough) closed the host connection under every other call on it: a
+  send mid-verify reported UNKNOWN, a `stop-and-send` could cancel the
+  running turn and never send its message, and a `send_turn` waiting on
+  its turn sat until its timeout. The next call still reconnects, but the
+  failed call's connection now closes only once the calls already on it
+  have settled. A retired connection can therefore stay open as long as
+  its longest in-flight call — up to `send_turn`'s 900-second default —
+  and the host sees two clients until it drains; the close is no longer
+  awaited.
+- **`gateStateUnknown`.** After `--abort-gate`, a gate on a chat that
+  cannot be read back is logged as `gateStateUnknown` (`--json`:
+  `gatesStateUnknown`) instead of `gateStillOpen` / `gatesStillOpen`.
+
 ### Gate guard follow-on: ticket binding, unreadable chats, timeout class
 
 - **`--abort-gate` is part of the ticket** for `send`, `steer` and

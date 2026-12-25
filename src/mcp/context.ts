@@ -28,6 +28,7 @@ import { checkStandingEnvelope, envelopeLive, spendStandingEnvelope, StandingEnv
 import { consumeTicket, isTicketConsumed, verifyTicket } from "../tickets.js";
 import { ToolRefusal } from "./core.js";
 import { LifecycleEmitter } from "./lifecycle.js";
+import { SubscriptionHub } from "./subscriptions.js";
 
 export interface HostConnection {
   client: AhpClient;
@@ -61,11 +62,24 @@ export interface McpServerOptions {
   warn?: (s: string) => void;
 }
 
+/** One connection, the lease book for its subscriptions, and who is on it. */
+interface HeldConnection {
+  conn: HostConnection;
+  hub: SubscriptionHub;
+  /** withConnection runs still in progress on this connection. */
+  users: number;
+  /** A call on it failed at transport level: no new call may join. */
+  retired: boolean;
+}
+
 interface HostSlot {
   config: HostConfig;
   gate: WriteGate;
-  conn?: HostConnection;
-  connecting?: Promise<HostConnection>;
+  /** The connection new calls join. */
+  conn?: HeldConnection;
+  connecting?: Promise<HeldConnection>;
+  /** Retired connections still open for the calls that were on them. */
+  retired: Set<HeldConnection>;
 }
 
 export class McpContext {
@@ -80,12 +94,12 @@ export class McpContext {
 
   constructor(readonly opts: McpServerOptions) {
     for (const h of opts.hosts) {
-      this.slots.set(h.name, { config: h, gate: { enabled: false, channels: new Set(), resourceUris: new Set() } });
+      this.slots.set(h.name, { config: h, gate: { enabled: false, channels: new Set(), resourceUris: new Set() }, retired: new Set() });
     }
     this.lifecycle = new LifecycleEmitter(
       opts.lifecycleFile ?? LifecycleEmitter.defaultFile(opts.stateDir),
       opts.seat, this.serverId,
-      async (hostKey) => (await this.connection(hostKey)).client,
+      (hostKey, fn) => this.withConnection(hostKey, (conn) => fn(conn.client)),
       opts.lifecyclePollMs ?? 1000,
       opts.warn,
     );
@@ -118,39 +132,81 @@ export class McpContext {
   }
 
   /** Lazy per-host connection, cached. A failed connect is not
-   *  cached; a connection invalidated after a transport failure is
-   *  re-established on the next call (never retried within the call
-   *  that failed). */
-  async connection(hostName: string): Promise<HostConnection> {
+   *  cached; a connection retired after a transport failure is
+   *  replaced on the next call (never retried within the call that
+   *  failed). Private: its client's unsubscribe is
+   *  connection-wide, so users go through withConnection. */
+  private async connection(hostName: string): Promise<HeldConnection> {
     const slot = this.slot(hostName);
     if (slot.conn) return slot.conn;
     if (!slot.connecting) {
       slot.connecting = (async () => {
         assertConnected();
         const conn = await slot.config.connect(slot.gate);
-        slot.conn = conn;
-        return conn;
+        slot.conn = { conn, hub: new SubscriptionHub(conn.client), users: 0, retired: false };
+        return slot.conn;
       })().finally(() => { slot.connecting = undefined; });
     }
     return slot.connecting;
   }
 
-  /** Drop a cached connection after a transport-level failure. The
-   *  next call reconnects; publications held on the old clientId are
-   *  gone with it (the publish tool tracks that separately). */
-  async invalidate(hostName: string): Promise<void> {
+  /** Run fn on the host's connection with its own subscription lease:
+   *  nothing else using the connection (the lifecycle poll, another
+   *  call) can end fn's subscriptions, nor fn theirs. Whatever fn left
+   *  open is closed when it settles.
+   *
+   *  When fn fails and `retires` says the error condemns the connection,
+   *  the NEXT call reconnects, but the connection fn ran on closes only
+   *  once every other run on it has settled: closing it at once ended the
+   *  verify of any send in flight there, and a delivered send reported
+   *  UNKNOWN (finding serve-mcp-runcall-close-cuts-verify). */
+  async withConnection<T>(hostName: string, fn: (conn: HostConnection) => Promise<T>, retires: (e: unknown) => boolean = () => false): Promise<T> {
     const slot = this.slot(hostName);
-    const conn = slot.conn;
-    slot.conn = undefined;
-    slot.gate.enabled = false;
-    slot.gate.channels.clear();
-    slot.gate.resourceUris?.clear();
-    if (conn) await conn.close().catch(() => {});
+    let held: HeldConnection;
+    // Another call can retire it between the lookup and here.
+    do held = await this.connection(hostName); while (held.retired);
+    held.users++;
+    const lease = held.hub.lease();
+    try { return await fn({ ...held.conn, client: lease.client }); }
+    catch (e) { if (retires(e)) this.retire(slot, held); throw e; }
+    finally {
+      lease.release();
+      held.users--;
+      this.closeIfUnused(slot, held);
+    }
   }
 
+  /** Take this connection, and no newer one, out of use for later calls.
+   *  Publications held on its clientId go when it closes (the publish tool
+   *  tracks that separately). The slot's gate is left alone: a window that
+   *  is open belongs to another call's dispatch, and withGateWindow always
+   *  closes its own. */
+  private retire(slot: HostSlot, held: HeldConnection): void {
+    held.retired = true;
+    slot.retired.add(held);
+    if (slot.conn === held) slot.conn = undefined;
+  }
+
+  /** Not awaited: a dead peer can hold a socket's close for many seconds,
+   *  and the call that happens to finish last has its own result to return. */
+  private closeIfUnused(slot: HostSlot, held: HeldConnection): void {
+    if (!held.retired || held.users > 0) return;
+    slot.retired.delete(held);
+    void held.conn.close().catch(() => {});
+  }
+
+  /** Server exit: close every connection now, whatever is still on it. */
   async closeAll(): Promise<void> {
     this.lifecycle.stopAll();
-    for (const name of this.slots.keys()) await this.invalidate(name);
+    for (const slot of this.slots.values()) {
+      const open = [...(slot.conn ? [slot.conn] : []), ...slot.retired];
+      for (const held of open) this.retire(slot, held);
+      slot.retired.clear();
+      slot.gate.enabled = false;
+      slot.gate.channels.clear();
+      slot.gate.resourceUris?.clear();
+      await Promise.all(open.map((held) => held.conn.close().catch(() => {})));
+    }
   }
 
   /** Serialize write dispatch across tools/hosts: one gate window

@@ -53,7 +53,8 @@ export class LifecycleEmitter {
     readonly file: string,
     private readonly seat: string,
     private readonly server: string,
-    private readonly getClient: (hostKey: string) => Promise<AhpClient>,
+    /** Runs one read with a client whose subscriptions are the read's own. */
+    private readonly withClient: <T>(hostKey: string, fn: (client: AhpClient) => Promise<T>) => Promise<T>,
     private readonly pollMs = 1000,
     private readonly warn: (s: string) => void = (s) => console.error(s),
   ) {}
@@ -121,8 +122,7 @@ export class LifecycleEmitter {
     const t = this.tracked.get(`${hostKey}\n${session}`);
     if (!t || t.stopped) return;
     try {
-      const client = await this.getClient(hostKey);
-      const facts = await readSessionFacts(client, session);
+      const facts = await this.withClient(hostKey, (client) => readSessionFacts(client, session));
       // First poll diffs against a synthetic tracking-start baseline,
       // not an undefined prev: a turn that starts and completes before
       // the first poll (fast scripted turns do) must still emit
