@@ -13,7 +13,7 @@ import { chatReducer, sessionReducer } from "@microsoft/agent-host-protocol";
 import type { ChatState, SessionState } from "@microsoft/agent-host-protocol";
 import type { AhpClient } from "@microsoft/agent-host-protocol/client";
 import { subscribeTracker, waitForDispatch, type ChannelTracker } from "./tracker.js";
-import { answerWatch, canAbortGate, chatLabels, closedGates, collectOpenGates, describeGates, gateLabels, gatesAtRisk, guardsMode, type GatePolicy, type OpenGate } from "./gate-guard.js";
+import { answerWatch, attributeClosures, canAbortGate, chatLabels, closedGates, collectOpenGates, describeGates, gateLabels, gatesAtRisk, guardsMode, type GatePolicy, type OpenGate, type SendIdentity, type UnattributedGate } from "./gate-guard.js";
 
 export function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
@@ -182,6 +182,13 @@ export interface PromptPlan {
   /** Gates on the target chat some client answered since the plan (live;
    *  see answerWatch). Modes --abort-gate applies to only. */
   clientAnswered?: ReadonlySet<string>;
+  /** How each gate that closed on the target chat was closed (live, same
+   *  watch), and this send's own dispatches (recorded by dispatchPrompt when
+   *  its caller names the client): what attributeClosures decides on. */
+  gateClosures?: SendIdentity["gateClosures"];
+  dispatches?: NonNullable<SendIdentity["dispatches"]>[number][];
+  /** Named gates that closed without evidence that this send closed them. */
+  unattributedGates?: UnattributedGate[];
 }
 
 export class CanaryError extends Error {
@@ -286,7 +293,7 @@ export async function planPrompt(
       ...(openGates.length ? { openGates } : {}),
       ...(unreadableChats.length ? { unreadableChats } : {}),
       gatePolicy,
-      ...(watch ? { clientAnswered: watch.answered } : {}),
+      ...(watch ? { clientAnswered: watch.answered, gateClosures: watch.closures } : {}),
     },
     chatTracker, sessionTracker,
   };
@@ -321,9 +328,19 @@ export async function observeAbortedGates(client: AhpClient, planned: { plan: Pr
 /** The CLI's verify window for one send. Mutable so a test need not wait it out. */
 export const SEND_TIMING = { verifyMs: 15_000 };
 
+/** observeAbortedGates, with `closed` narrowed to the gates this send is
+ *  shown to have aborted. The rest go to plan.unattributedGates. */
+export async function observeOwnAborts(client: AhpClient, planned: { plan: PromptPlan; chatTracker: ChannelTracker<ChatState> }, timeoutMs?: number): ReturnType<typeof observeAbortedGates> {
+  const seen = await observeAbortedGates(client, planned, timeoutMs);
+  const { aborted, unattributed } = attributeClosures(seen.closed, planned.plan);
+  planned.plan.unattributedGates = unattributed;
+  return { ...seen, closed: aborted };
+}
+
 /** Does the action log's own record settle a dispatch the verify window did
  *  not? A steer's message can be taken without ever showing in chat state,
- *  but the gate it aborted is on record (`abortedGate`): the host acted on
+ *  but the gate it aborted is on record (`abortedGate`, which holds only
+ *  closures traced to this send: attributeClosures): the host acted on
  *  the dispatch, so its outcome is not unknown (D-0808). Steer only: under
  *  stop-and-send our own cancel closes the gate, which says nothing about
  *  the message sent after it. A refusal by the host always stands. */
@@ -372,10 +389,12 @@ export async function dispatchPrompt(
 ): Promise<DispatchResult> {
   const { plan, chatTracker } = planned;
   const mode = plan.mode ?? "immediate";
+  const own = (clientSeq: number): void => { if (clientId !== undefined) (plan.dispatches ??= []).push({ clientId, clientSeq }); };
   let cancel: { cancelledTurnId: string; cancelCleared: boolean } | undefined;
   if (mode === "stop-and-send") {
     if (!plan.cancelTurnId) throw new CanaryError("stop-and-send plan has no turn to cancel");
     const cancelHandle = client.dispatch(plan.chatUri, buildTurnCancelledAction(plan.cancelTurnId, plan.cancelDurationMs ?? 0) as never);
+    own(cancelHandle.clientSeq);
     const cancelOutcome = await waitForDispatch(chatTracker, (s) => !s.activeTurn, { clientSeq: cancelHandle.clientSeq, clientId, timeoutMs: verifyTimeoutMs });
     const cleared = cancelOutcome.verified;
     cancel = { cancelledTurnId: plan.cancelTurnId, cancelCleared: cleared };
@@ -390,6 +409,7 @@ export async function dispatchPrompt(
     if (chatTracker.state.activeTurn) before.add(chatTracker.state.activeTurn.id);
     const isOurTurn = (t: { id: string; message?: { text?: string } } | undefined) => Boolean(t && !before.has(t.id) && t.message?.text === action.message.text);
     const handle = client.dispatch(plan.chatUri, action as never);
+    own(handle.clientSeq);
     const outcome = await waitForDispatch(chatTracker,
       (s) => (s.queuedMessages ?? []).some((m) => m.id === pid)
         || s.steeringMessage?.id === pid

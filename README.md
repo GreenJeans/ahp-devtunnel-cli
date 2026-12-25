@@ -132,6 +132,15 @@ log recorded `abortedGate`, the send succeeds with `verified: false` and
 `settledBy: "aborted-gate"` (log certainty `reported`) instead of failing
 as `timeout`: it was dispatched, so do not resend it.
 
+`abortedGate` needs evidence that this send closed the gate: the closing
+action carries this send's origin, or the host dropped the gate itself after
+accepting this steer and no other. A gate that closed any other way (another
+client cancelled the turn or started one over it, say, or it was on another
+chat, where the cause is not visible) is logged as `gateClosedUnattributed`, and in `--json` as
+`gatesClosedUnattributed` with a `cause` of `another-client`, `host` or
+`unseen`. It settles nothing: an unverified steer stays `timeout`.
+
+
 ## MCP server: `serve-mcp`
 
 `serve-mcp --seat <seat> (--tunnel <id> | --url <ws(s)://…>)` runs
