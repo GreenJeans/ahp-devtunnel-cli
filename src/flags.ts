@@ -147,26 +147,28 @@ export const COMMANDS: Record<string, CommandFlags> = {
     notes: "The gate is looked up on every chat of the session and the answer is dispatched to the gate's own chat. --chat restricts the lookup to one chat (needed only if two chats carry the same gate id).",
   },
   prompt: {
-    values: [...HOST, "--session", "--text-file", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run", "--json"],
-    usage: `ahp-devtunnel-cli prompt ${TGT} --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <ticket>) [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--json]`,
+    values: [...HOST, "--session", "--text-file", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run", "--abort-gate", "--json"],
+    usage: `ahp-devtunnel-cli prompt ${TGT} --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <ticket>) [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--abort-gate] [--json]`,
   },
   send: {
-    values: [...HOST, "--session", "--text-file", "--ticket-sha256", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run", "--json"],
-    usage: `ahp-devtunnel-cli send ${TGT} --session <ahp-session:/…> --text-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--dry-run] [--json]`,
+    values: [...HOST, "--session", "--text-file", "--ticket-sha256", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run", "--abort-gate", "--json"],
+    usage: `ahp-devtunnel-cli send ${TGT} --session <ahp-session:/…> --text-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--abort-gate] [--dry-run] [--json]`,
   },
   archive: {
     values: [...HOST, "--session", "--confirm-sha256", "--expect-title"], bools: ["--dry-run", "--unarchive", "--json"],
     usage: `ahp-devtunnel-cli archive ${TGT} --session <ahp-session:/…> [--unarchive] (--dry-run | --confirm-sha256 <ticket>) [--expect-title <title>] [--json]`,
   },
   steer: {
-    values: [...HOST, "--session", "--label", "--text-file", "--ticket-sha256", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run", "--json"],
-    usage: `ahp-devtunnel-cli steer ${TGT} (--session <ahp-session:/…> | --label <title>) --text-file <path> (--dry-run | --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>]) [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--json]`,
+    values: [...HOST, "--session", "--label", "--text-file", "--ticket-sha256", "--confirm-sha256", "--expect-title", ...ATTACH, ...MODEL, "--agent", "--mode"], bools: ["--dry-run", "--abort-gate", "--json"],
+    usage: `ahp-devtunnel-cli steer ${TGT} (--session <ahp-session:/…> | --label <title>) --text-file <path> (--dry-run | --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>]) [--expect-title <title>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--agent <name|id|uri>] [--mode immediate|queue|steer|stop-and-send] [--abort-gate] [--json]`,
     notes: [
       "Send a prompt to an existing session through the keyed-ticket flow, addressed by session URI or by label.",
       "Same tickets and gates as `send` (a --dry-run mints the ticket and host-bound confirm; the live run takes them; the session must be in .write-sessions).",
       "--label is the session's title as the host reports it, matched exactly among non-archived sessions; none or several matches abort before anything is sent (use --session).",
       "The label is resolved to a URI first and the URI is what the tickets cover. Default --mode is queue (runs at once on an idle chat, after the current turn otherwise).",
       "The result carries the verified receipt: dispatched, verified, the turn id.",
+      "A --mode steer or stop-and-send into a session with an open gate, or with a chat that cannot be read, is refused (gate-open: nothing sent, no ticket spent) unless --abort-gate is given; --mode queue leaves the gate alone.",
+      "The ticket covers --abort-gate: give it on the --dry-run that mints the ticket as well as on the live run, or on neither.",
     ].join("\n"),
   },
   spawn: { values: [...HOST, "--spec-file", "--ticket-sha256", "--confirm-sha256"], bools: ["--dry-run", "--check", "--json"], usage: `ahp-devtunnel-cli spawn ${TGT} --spec-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--dry-run] [--check] [--json]`, notes: "Spec \"title\" (else build.label, else build.name) is the session's label: it is applied as the session's native title (session/titleChanged) in the same act as creation, so the session is findable by it (state --label, steer --label) from birth. With a build block the registration is written in the same act too. Returns the session URI and `labelled`. --check is pre-flight only: resolve the spec against the host (resolveSessionConfig) and render the effective config — provider, resolved defaults, host-unknown fields named — creating nothing and consuming no ticket; it is the read the ticket decision is made from." },
@@ -312,8 +314,6 @@ export const COMMAND_GROUPS: readonly { name: string; commands: readonly string[
   { name: "Answering", commands: ["gates", "answer", "attend"] },
   { name: "Harness", commands: ["models", "agents", "customizations", "changes", "files", "read", "fanout", "term", "events", "registry-advance", "resolve", "automations"] },
   { name: "Hosts", commands: ["serve-mcp", "envelope", "auth", "hosts", "probe", "sync", "enrich", "health", "bind-token", "connect", "disconnect", "connection"] },
-  // This package only: the lane verbs are grouped here so the
-  // table covers every command in COMMANDS.
   { name: "Lane", commands: ["lane-init", "lane-open", "lane-status", "lane-post", "lane-propose", "lane-leg", "lane-sync", "lane-receipts", "lane-audit", "lane-attestation-post", "lane-revocation-post", "lane-render"] },
 ];
 

@@ -320,6 +320,6 @@ export function outcomeOf(e: unknown, stage: string): "refused" | "error" {
   if (e instanceof RpcError) return "refused";
   if (stage !== "pre") return "error";
   const c = classifyError(e);
-  return ["usage", "disconnected", "gate-disabled", "not-allowlisted", "sha-mismatch", "title-mismatch", "host-refused"].includes(c.code)
+  return ["usage", "disconnected", "gate-disabled", "not-allowlisted", "sha-mismatch", "title-mismatch", "host-refused", "gate-open"].includes(c.code)
     ? "refused" : "error";
 }

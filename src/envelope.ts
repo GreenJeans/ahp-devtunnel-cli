@@ -39,6 +39,7 @@ import { parseDirectUrl } from "./direct.js";
 import type { HostClass } from "./build-registry.js";
 import type { ModelSelection, SendMode } from "./prompt.js";
 import { READ_ONLY_FILE } from "./capability.js";
+import { canAbortGate } from "./gate-guard.js";
 
 export const TARGET_POLICY_FILE = ".target-policy.json";
 export { READ_ONLY_FILE };
@@ -296,7 +297,15 @@ export interface SendTicketEnvelope {
   model: { id: string; config: Record<string, string | number | boolean> | null } | null;
   /** stop-and-send only: the active turn the send cancels first. */
   cancelTurnId: string | null;
+  /** Whether --abort-gate was given (SG-2). Present only for the modes it
+   *  applies to, so queue and immediate envelopes are what they always were. */
+  abortGate?: boolean;
 }
+
+/** `prompt` tickets cover the text alone, so --abort-gate is bound by the
+ *  ticket class: one minted without the flag never verifies with it, nor
+ *  the reverse, and no message text can be written to imitate it. */
+export function promptTicketDomain(abortGate: boolean): string { return abortGate ? "prompt-abort-gate" : "prompt"; }
 
 export function sendTicketPreimage(e: SendTicketEnvelope): string {
   return canonicalJson(e);
@@ -311,6 +320,8 @@ export function buildSendTicketEnvelope(o: {
   agent: { uri: string; model?: string } | undefined;
   model: ModelSelection | undefined;
   cancelTurnId: string | undefined;
+  /** Absent = the flag was not given. */
+  abortGate?: boolean;
 }): SendTicketEnvelope {
   return {
     v: 1, command: "send", hostScope: o.hostScope, sessionUri: o.sessionUri,
@@ -318,5 +329,6 @@ export function buildSendTicketEnvelope(o: {
     agent: o.agent ? { uri: o.agent.uri, modelPin: o.agent.model ?? null } : null,
     model: o.model ? { id: o.model.id, config: o.model.config ?? null } : null,
     cancelTurnId: o.cancelTurnId ?? null,
+    ...(canAbortGate(o.mode) ? { abortGate: o.abortGate ?? false } : {}),
   };
 }

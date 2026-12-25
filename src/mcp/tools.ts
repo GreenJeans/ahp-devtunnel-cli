@@ -50,7 +50,7 @@ import { answerTicketPreimage, collectPendingGates, dispatchAnswer, parseAnswerP
 import { decodeStatus } from "../map-session.js";
 import { dispatchMarkRead, planMarkRead, markReadTicketPreimage, type MarkReadTicketEnvelope } from "../mark-read.js";
 import {
-  buildSimpleAttachment, buildTurnCancelledAction, dispatchPrompt,
+  buildSimpleAttachment, buildTurnCancelledAction, dispatchPrompt, GateOpenError, recheckGates,
   listCustomAgents, planPrompt, sha256Hex, type ModelSelection, type SendMode, type SimpleAttachment,
 } from "../prompt.js";
 import { turnText } from "../enrich.js";
@@ -461,6 +461,19 @@ const sendProps = {
   ticket: ticketProp, confirmTicket: confirmProp,
 };
 
+/** The gate guard for serve-mcp: a refusal is logged with the gate it
+ *  protected. No override here — a caller that may not answer a tool
+ *  confirmation may not abort one either; that is the operator's, through
+ *  the CLI's --abort-gate. */
+function noteGateRefusal(f: CallFrame, e: unknown): never {
+  if (e instanceof GateOpenError) f.attempt.params = { ...f.attempt.params, ...e.logParams() };
+  throw e;
+}
+/** The guard's last look, before the ticket or envelope is presented. */
+function recheckForSend(f: CallFrame, planned: Parameters<typeof recheckGates>[0]): void {
+  try { recheckGates(planned); } catch (e) { noteGateRefusal(f, e); }
+}
+
 async function planSend(ctx: McpContext, f: CallFrame, a: Args, mode: SendMode) {
   const session = str(a, "session");
   const text = str(a, "text");
@@ -472,12 +485,13 @@ async function planSend(ctx: McpContext, f: CallFrame, a: Args, mode: SendMode) 
     ...(attachments.length ? { attachments } : {}),
     ...(model ? { model } : {}),
     ...(optStr(a, "agent") !== undefined ? { agent: optStr(a, "agent") } : {}),
-  });
+  }).catch((e: unknown) => noteGateRefusal(f, e));
   const envelope = buildSendTicketEnvelope({
     hostScope: f.conn.scope, sessionUri: session, textSha256: sha256Hex(text),
     attachments: attachments.map((x) => ({ label: x.label, sha256: sha256Hex(x.modelRepresentation) })),
     mode, agent: planned.plan.agent, model,
     cancelTurnId: planned.plan.cancelTurnId,
+    abortGate: planned.plan.gatePolicy === "abort", // never here: an --abort-gate ticket does not verify
   });
   return { session, text, planned, envelope };
 }
@@ -518,7 +532,7 @@ function interactTools(ctx: McpContext): ToolDef[] {
             const { planned, envelope, text } = await planSend(ctx, f, a, mode);
             const result = await gated(ctx, f, {
               channels: [planned.plan.chatUri],
-              present: () => presentAuth(ctx, f, a, "send_turn", () => presentSend(ctx, f, a, text, envelope)),
+              present: () => { recheckForSend(f, planned); presentAuth(ctx, f, a, "send_turn", () => presentSend(ctx, f, a, text, envelope)); },
             }, () => dispatchPrompt(f.conn.client, planned));
             if (!result.verified) {
               if (result.rejection !== undefined) throw new ToolRefusal("host-refused", `host refused the send dispatch: ${result.rejection}`, { turn: result.turnId });
@@ -552,7 +566,7 @@ function interactTools(ctx: McpContext): ToolDef[] {
             const { planned, envelope, text } = await planSend(ctx, f, a, mode);
             const result = await gated(ctx, f, {
               channels: [planned.plan.chatUri],
-              present: () => presentAuth(ctx, f, a, "queue_turn", () => presentSend(ctx, f, a, text, envelope)),
+              present: () => { recheckForSend(f, planned); presentAuth(ctx, f, a, "queue_turn", () => presentSend(ctx, f, a, text, envelope)); },
             }, () => dispatchPrompt(f.conn.client, planned));
             if (!result.verified) {
               if (result.rejection !== undefined) throw new ToolRefusal("host-refused", `host refused the ${mode} dispatch: ${result.rejection}`, { pendingId: planned.plan.pendingId });

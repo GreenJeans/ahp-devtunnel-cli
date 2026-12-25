@@ -26,13 +26,14 @@ import { CapabilityDeniedError } from "./capability.js";
 import { GatewayTimeout } from "./tunnel-gateway.js";
 import { FlagError } from "./flags.js";
 import { GateFilesError } from "./gate-files.js";
-import { CanaryError, TitleMismatchError } from "./prompt.js";
+import { CanaryError, GateOpenError, TitleMismatchError } from "./prompt.js";
+import { gateRefs } from "./gate-guard.js";
 
 /** The fixed error-code set. Never extend without a README + test update. */
 export const ERROR_CODES = [
   "usage", "disconnected", "gate-disabled", "not-allowlisted",
   "sha-mismatch", "title-mismatch", "host-error", "host-refused", "timeout",
-  "registration-failed", "xdev-refused", "core-unresolved", "core-hash-mismatch",
+  "registration-failed", "gate-open", "xdev-refused", "core-unresolved", "core-hash-mismatch",
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
@@ -131,6 +132,7 @@ export function classifyError(e: unknown): Classified {
   if (e instanceof GateFilesError) return { code: "gate-disabled", message, exitCode: 1 };
   if (e instanceof GatewayTimeout) return { code: "timeout", message, exitCode: 1 };
   if (e instanceof TitleMismatchError) return { code: "title-mismatch", message: `canary abort: ${message}`, exitCode: 1 };
+  if (e instanceof GateOpenError) return { code: "gate-open", message, exitCode: 1, extra: { openGates: gateRefs(e.gates), ...(e.unreadable.length ? { unreadableChats: e.unreadable } : {}) } };
   if (e instanceof CanaryError) return { code: "host-error", message: `canary abort: ${message}`, exitCode: 1 };
   // Host refusal is its own class (from the reference client's taxonomy): the
   // request REACHED the host and the host said no (an RpcError response
