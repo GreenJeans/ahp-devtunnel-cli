@@ -132,8 +132,9 @@ interface CallFrame {
 
 /** Run one tool call with action logging. Reads and refusals write
  *  one outcome line; writes write intent (at dispatch) + outcome.
- *  Transport-level failures invalidate the cached connection so the
- *  NEXT call reconnects — this call is never retried. */
+ *  A transport-level failure retires the connection this call ran on, so
+ *  the NEXT call reconnects — this call is never retried, and other calls
+ *  still on that connection keep it until they settle. */
 async function runCall(
   ctx: McpContext, tool: string, args: Args,
   opts: { session?: string | null; ticket?: string; envelope?: string; params?: Record<string, ParamValue> },
@@ -142,17 +143,13 @@ async function runCall(
   const hostName = ctx.hostName(args.host);
   const attempt = ctx.attempt(tool, hostName, opts.session ?? null, opts.ticket, opts.params ?? {}, opts.envelope);
   try {
-    const conn = await ctx.connection(hostName);
-    const structured = await fn({ hostName, conn, attempt });
+    const structured = await ctx.withConnection(hostName, (conn) => fn({ hostName, conn, attempt }),
+      (e) => !(e instanceof ToolRefusal) && asRefusal(e).errorClass === "host-error");
     attempt.finish("ok");
     return { structured: { host: hostName, ...structured } };
   } catch (e) {
-    const refusal = asRefusal(e);
     attempt.finish(outcomeOf(e, attempt.stage));
-    if (refusal.errorClass === "host-error" && !(e instanceof ToolRefusal)) {
-      await ctx.invalidate(hostName).catch(() => {});
-    }
-    throw refusal;
+    throw asRefusal(e);
   }
 }
 
@@ -1089,15 +1086,16 @@ function manageTools(ctx: McpContext, pubs: PublicationRegistry): ToolDef[] {
                 pubs.hold(f.hostName, f.conn, bundle, holdSeconds * 1000, async () => {
                   const attempt = ctx.attempt("publish_bundle:hold-expiry", f.hostName, session, undefined, { bundle: bundle.name });
                   try {
-                    const conn = await ctx.connection(f.hostName);
-                    const replan = await planPublish(conn.client, { sessionUri: session, bundle });
-                    try {
-                      await ctx.withWriteLock(() => ctx.withGateWindow(f.hostName, [session], [], async () => {
-                        attempt.intent();
-                        try { await dispatchPublish(conn.client, replan, { clientId: conn.clientId, enabled: false }); }
-                        finally { pubs.release(f.hostName, conn, bundle.uri); }
-                      }));
-                    } finally { await replan.tracker.close().catch(() => {}); }
+                    await ctx.withConnection(f.hostName, async (conn) => {
+                      const replan = await planPublish(conn.client, { sessionUri: session, bundle });
+                      try {
+                        await ctx.withWriteLock(() => ctx.withGateWindow(f.hostName, [session], [], async () => {
+                          attempt.intent();
+                          try { await dispatchPublish(conn.client, replan, { clientId: conn.clientId, enabled: false }); }
+                          finally { pubs.release(f.hostName, conn, bundle.uri); }
+                        }));
+                      } finally { await replan.tracker.close().catch(() => {}); }
+                    });
                     attempt.finish("ok");
                   } catch (e) { attempt.finish(outcomeOf(e, attempt.stage)); }
                 });

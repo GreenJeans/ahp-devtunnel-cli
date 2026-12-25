@@ -935,14 +935,16 @@ async function runPromptFlow(out: Output, opts: { host: HostSel; sessionUri: str
     // What became of the gates named above, whether or not the message
     // itself verified: the log must say a gate was aborted.
     if (abortGate && plan.openGates) {
-      const { closed, answered, open } = await observeAbortedGates(client, planned);
+      const { closed, answered, open, unknown } = await observeAbortedGates(client, planned);
       if (closed.length) note({ abortedGate: gateLabels(closed) });
       if (answered.length) note({ gateAnswered: gateLabels(answered) });
       if (open.length) note({ gateStillOpen: gateLabels(open) });
-      out.line(`gates: ${[closed.length ? `aborted ${gateLabels(closed)}` : "", answered.length ? `answered by another client ${gateLabels(answered)}` : "", open.length ? `still open ${gateLabels(open)}` : ""].filter(Boolean).join("; ")}`);
+      if (unknown.length) note({ gateStateUnknown: gateLabels(unknown) });
+      out.line(`gates: ${[closed.length ? `aborted ${gateLabels(closed)}` : "", answered.length ? `answered by another client ${gateLabels(answered)}` : "", open.length ? `still open ${gateLabels(open)}` : "", unknown.length ? `state unknown (chat could not be read) ${gateLabels(unknown)}` : ""].filter(Boolean).join("; ")}`);
       head.abortedGates = gateRefs(closed);
       if (answered.length) head.gatesAnswered = gateRefs(answered);
       if (open.length) head.gatesStillOpen = gateRefs(open);
+      if (unknown.length) head.gatesStateUnknown = gateRefs(unknown);
     }
     // The window closed with no read-back: this dispatch's own log record
     // may still say what happened. If it does, the outcome is what it

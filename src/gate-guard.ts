@@ -253,22 +253,25 @@ function answeredInState(chat: ChatState, g: OpenGate): boolean {
 }
 
 /** Split `gates` into those closed without an answer (aborted), those some
- *  client answered meanwhile, and those still open, waiting (bounded) for
- *  the target chat's to clear. `answeredHere` is the target chat's
+ *  client answered meanwhile, those still open, and those whose chat could
+ *  not be read back (`unknown`: neither open nor closed is claimed),
+ *  waiting (bounded) for the target chat's to clear. `answeredHere` is the target chat's
  *  answerWatch record. */
-export async function closedGates(client: AhpClient, gates: readonly OpenGate[], chatUri: string, chat: ChannelTracker<ChatState>, timeoutMs: number, answeredHere: ReadonlySet<string> = new Set()): Promise<{ closed: OpenGate[]; answered: OpenGate[]; open: OpenGate[] }> {
+export async function closedGates(client: AhpClient, gates: readonly OpenGate[], chatUri: string, chat: ChannelTracker<ChatState>, timeoutMs: number, answeredHere: ReadonlySet<string> = new Set()): Promise<{ closed: OpenGate[]; answered: OpenGate[]; open: OpenGate[]; unknown: OpenGate[] }> {
   const here = gates.filter((g) => g.chat === chatUri);
   const isOpen = (s: ChatState, g: OpenGate) => collectOpenGates(s).some((n) => n.id === g.id && n.kind === g.kind);
   if (here.length) await chat.waitFor((s) => !here.some((g) => isOpen(s, g)), timeoutMs);
   const open = here.filter((g) => isOpen(chat.state, g));
   const answered = here.filter((g) => !open.includes(g) && answeredHere.has(gateKey(g.kind, g.id)));
+  const unknown: OpenGate[] = [];
   for (const uri of new Set(gates.filter((g) => g.chat !== chatUri).map((g) => g.chat as string))) {
     const now = await readChat(client, uri);
     for (const g of gates.filter((x) => x.chat === uri)) {
-      // An unreadable chat proves nothing: its gates are not reported closed.
-      if (now === null || isOpen(now, g)) open.push(g);
+      // An unreadable chat proves nothing, in either direction.
+      if (now === null) unknown.push(g);
+      else if (isOpen(now, g)) open.push(g);
       else if (answeredInState(now, g)) answered.push(g);
     }
   }
-  return { closed: gates.filter((g) => !open.includes(g) && !answered.includes(g)), answered, open };
+  return { closed: gates.filter((g) => !open.includes(g) && !answered.includes(g) && !unknown.includes(g)), answered, open, unknown };
 }

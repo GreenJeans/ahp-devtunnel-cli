@@ -1,7 +1,7 @@
 import { test } from "node:test"; import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os"; import { join } from "node:path";
+import { tmpdir } from "node:os"; import { join } from "node:path"; import { fileURLToPath } from "node:url";
 import { chatReducer, sessionReducer } from "@microsoft/agent-host-protocol";
 import { RpcError, type AhpClient } from "@microsoft/agent-host-protocol/client";
 import { mintArchiveTicket } from "../src/archive.js";
@@ -35,6 +35,8 @@ class FakeHost {
   rejectNextDispatch: string | undefined;
   refuseDispose: RpcError | undefined;
   completeTurns = true;
+  /** Runs after a dispatch is applied and before its echo goes out. */
+  beforeEcho: (() => Promise<void>) | undefined;
   private seq = 0;
   private subs = new Map<string, Set<{ queue: unknown[]; wake?: () => void; closed: boolean }>>();
 
@@ -95,7 +97,8 @@ class FakeHost {
           return { clientSeq };
         }
         host.apply(channel, action);
-        setTimeout(() => host.push(channel, action), 1);
+        if (host.beforeEcho) void host.beforeEcho().then(() => host.push(channel, action));
+        else setTimeout(() => host.push(channel, action), 1);
         if (action.type === "chat/turnStarted" && host.completeTurns) {
           setTimeout(() => {
             const chat = host.chats.get(channel)!;
@@ -163,13 +166,13 @@ class FakeHost {
   }
 }
 
-function harness(opts: { policyActive?: boolean; writeFiles?: boolean; allow?: string[] } = {}) {
+function harness(opts: { policyActive?: boolean; writeFiles?: boolean; allow?: string[]; pollMs?: number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "ahp-h1-mcp-"));
   if (opts.writeFiles !== false) writeFileSync(join(dir, ".write-enabled"), "", { mode: 0o600 });
   writeFileSync(join(dir, ".write-sessions"), (opts.allow ?? [SESSION]).join("\n") + "\n", { mode: 0o600 });
   const host = new FakeHost();
   const ctx = new McpContext({
-    seat: "seat-test", stateDir: dir, policyActive: opts.policyActive ?? false, lifecyclePollMs: 10,
+    seat: "seat-test", stateDir: dir, policyActive: opts.policyActive ?? false, lifecyclePollMs: opts.pollMs ?? 10,
     warn: () => {},
     hosts: [{
       name: "fake", scope: SCOPE,
@@ -182,10 +185,10 @@ function harness(opts: { policyActive?: boolean; writeFiles?: boolean; allow?: s
   const sent: AnyRec[] = [];
   const core = new McpCore(buildTools(ctx), { name: "test", version: "0" }, (m) => sent.push(m));
   let id = 0;
-  async function call(name: string, args: AnyRec = {}, meta?: AnyRec): Promise<AnyRec> {
+  async function call(name: string, args: AnyRec = {}, meta?: AnyRec, waitMs = 5000): Promise<AnyRec> {
     const myId = ++id;
     core.handle({ jsonrpc: "2.0", id: myId, method: "tools/call", params: { name, arguments: args, ...(meta ? { _meta: meta } : {}) } });
-    for (let i = 0; i < 1000; i++) {
+    for (const until = Date.now() + waitMs; Date.now() < until;) {
       const r = sent.find((m) => m.id === myId);
       if (r) return r;
       await new Promise((res) => setTimeout(res, 5));
@@ -234,7 +237,7 @@ test("tool table: exact slice-1 surface, forbidden tools absent, #414 vocabulary
 });
 
 test("no-mint structural property: src/mcp has no mint import or call", () => {
-  const dir = new URL("../src/mcp/", import.meta.url).pathname;
+  const dir = fileURLToPath(new URL("../src/mcp/", import.meta.url));
   for (const f of readdirSync(dir).filter((x) => x.endsWith(".ts"))) {
     const text = readFileSync(join(dir, f), "utf8");
     assert.ok(!/from\s+["'][^"']*tickets\.js["'][^;]*\bmint/i.test(text), `${f} imports a mint function`);
@@ -352,6 +355,32 @@ test("send_turn caller cancellation stops the turn it started", async () => {
     assert.ok(h.log().some((l: AnyRec) => l.command === "mcp:send_turn:cancel-on-abort" && l.seat === "seat-test"));
   } finally { await h.cleanup(); }
 });
+
+// The lifecycle poll reads the session and its chats on the send's own
+// connection and unsubscribes when done. Here that whole cycle runs between
+// the host taking the dispatch and its echo, so the send is mid-verify.
+for (const [tool, mode] of [["queue_turn", "queue"], ["queue_turn", "steer"], ["send_turn", "immediate"], ["send_turn", "stop-and-send"]] as const) {
+  test(`a status poll that unsubscribes during the verify does not cut it off: ${tool} ${mode} is verified, not UNKNOWN`, async () => {
+    const h = harness({ pollMs: 60_000 });
+    try {
+      h.host.completeTurns = false;
+      const cancelTurnId = mode === "stop-and-send" ? "turn-running" : undefined;
+      if (cancelTurnId) h.host.chats.get(CHAT)!.activeTurn = { id: cancelTurnId, startedAt: new Date().toISOString(), message: { text: "x", origin: { kind: "user" } }, responseParts: [] };
+      let polls = 0;
+      h.host.beforeEcho = async () => { await h.ctx.lifecycle.pollOnce("fake", SCOPE, SESSION); polls++; };
+      const text = "delivered exactly once";
+      const env = buildSendTicketEnvelope({ hostScope: SCOPE, sessionUri: SESSION, textSha256: sha256Hex(text), attachments: [], mode, agent: undefined, model: undefined, cancelTurnId });
+      const ticket = mintTicket(h.dir, "send", sendTicketPreimage(env));
+      // Longer than the 15 s verify window, so a cut-off verify is reported as such.
+      const r = await h.call(tool, { session: SESSION, text, mode, ticket, ...(tool === "send_turn" ? { timeoutSeconds: 1 } : {}) }, undefined, 25_000);
+      assert.equal(isError(r), false, JSON.stringify(r));
+      assert.equal(structured(r).dispatch.verified, true);
+      assert.equal(polls, cancelTurnId ? 2 : 1, "the poll ran while the verify was in flight");
+      assert.equal(h.lifecycle().some((l: AnyRec) => l.kind === "error"), false, "and read the session");
+      assert.equal(h.host.dispatched.filter((d) => d.action.message?.text === text).length, 1, "the host took the message, once");
+    } finally { await h.cleanup(); }
+  });
+}
 
 test("new_session emits created lifecycle, dispose emits disposed; ledger written", async () => {
   const h = harness();

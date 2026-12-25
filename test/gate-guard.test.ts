@@ -44,6 +44,8 @@ const TEXT_FILE = join(ROOT_TMP, "text.md"); writeFileSync(TEXT_FILE, TEXT);
 
 const states = new Map<string, AnyRec>();
 const unreadable = new Set<string>();
+/** Holds back the host's next answer to a subscribe on this chat. */
+const slowRead = new Map<string, () => Promise<void>>();
 /** Chats whose host takes a send without ever showing the message in chat
  *  state (the D-0808 shape), and what that host does instead. */
 const silent = new Map<string, () => void>();
@@ -74,7 +76,10 @@ before(async () => {
         const state = ch === "ahp-root://" ? { agents: [], activeSessions: [] } : unreadable.has(ch) ? undefined : states.get(ch);
         if (!subscribers.has(ch)) subscribers.set(ch, new Set());
         subscribers.get(ch)!.add(ws);
-        return reply(f.id, state ? { snapshot: { state, serverSeq: seq } } : {});
+        const answer = () => reply(f.id, state ? { snapshot: { state, serverSeq: seq } } : {});
+        const hold = slowRead.get(ch);
+        if (!hold) return answer();
+        slowRead.delete(ch); void hold().then(answer); return;
       }
       if (f.method === "dispatchAction") {
         const action = f.params!.action as AnyRec;
@@ -409,6 +414,27 @@ for (const gate of ["none", "tool"] as const) {
   });
 }
 
+test("--abort-gate: a gate the host lists on an unreadable chat is logged as gateStateUnknown, never as still open", async () => {
+  const s = scene({ on: "sibling", inputNeeded: true }); unreadable.add(s.sibling);
+  const { ticket } = await mint(s, "steer", "steer", "--abort-gate");
+  const r = await run(s.dir, argvOf(s, "steer", "steer", "--abort-gate", "--ticket-sha256", ticket));
+  assert.equal(r.code, 0, r.err);
+  const last = logOf(s.dir).at(-1)!; const params = last.params as AnyRec;
+  assert.equal(last.phase, "outcome"); assert.equal(params.gateStateUnknown, `tool-confirmation:${s.gate}@${s.sibling}`);
+  for (const claim of ["gateStillOpen", "abortedGate", "gateAnswered"]) assert.equal(claim in params, false, claim);
+  assert.equal(r.json.gatesStateUnknown[0].id, s.gate); assert.equal("gatesStillOpen" in r.json, false); assert.deepEqual(r.json.abortedGates, []);
+  assert.match(r.err, /state unknown \(chat could not be read\)/); assert.ok(!r.err.includes("still open"));
+});
+
+test("--abort-gate: a gate read back as still open is still logged as gateStillOpen", async () => {
+  const s = scene({ on: "sibling" }); // the steer ends the target chat's turn; the sibling's gate stays
+  const { ticket } = await mint(s, "steer", "steer", "--abort-gate");
+  const r = await run(s.dir, argvOf(s, "steer", "steer", "--abort-gate", "--ticket-sha256", ticket));
+  assert.equal(r.code, 0, r.err); assert.equal(openOnHost(s, s.sibling), true);
+  const params = logOf(s.dir).at(-1)!.params as AnyRec;
+  assert.equal(params.gateStillOpen, `tool-confirmation:${s.gate}@${s.sibling}`); assert.equal("gateStateUnknown" in params, false);
+});
+
 test("SG-1: queue mode does not look, so an unreadable chat changes nothing for it", async () => {
   const s = scene({ ghost: true });
   const { ticket, dry } = await mint(s, "steer", "queue");
@@ -673,7 +699,7 @@ test("SG-1: planPrompt itself refuses an unreadable chat, and the recheck would 
   });
 });
 
-test("closedGates: a gate that stays open is reported open; one on an unreadable chat is never called closed", async () => {
+test("closedGates: a gate that stays open is reported open; one on an unreadable chat is unknown, neither open nor closed", async () => {
   const s = scene(), far = scene({ on: "sibling" });
   await connected(async (client) => {
     const planned = await planPrompt(client, { sessionUri: s.session, text: TEXT, mode: "steer", gatePolicy: "report" });
@@ -681,7 +707,8 @@ test("closedGates: a gate that stays open is reported open; one on an unreadable
     const lost = { ...collectPendingGates(states.get(far.sibling) as unknown as ChatState, far.sibling)[0] };
     unreadable.add(far.sibling);
     const r = await closedGates(client, [planned.plan.openGates![0], gone, lost], s.chat, planned.chatTracker, 100);
-    assert.deepEqual(r.open.map(gateLabel), [`tool-confirmation:${s.gate}@${s.chat}`, `tool-confirmation:${far.gate}@${far.sibling}`]);
+    assert.deepEqual(r.open.map(gateLabel), [`tool-confirmation:${s.gate}@${s.chat}`]);
+    assert.deepEqual(r.unknown.map(gateLabel), [`tool-confirmation:${far.gate}@${far.sibling}`]);
     assert.deepEqual(r.closed.map((g) => g.id), ["answered-already"]);
   });
 });
@@ -702,14 +729,14 @@ test("closedGates: a sibling chat's snapshot separates an answered gate from an 
       const open = collectOpenGates(states.get(far.sibling) as unknown as ChatState, far.sibling);
       emit(far.sibling, action ? { ...action, turnId, toolCallId: far.gate, requestId: far.gate } : buildTurnCancelledAction(turnId, 1) as AnyRec);
       const r = await closedGates(client, open, s.chat, planned.chatTracker, 100);
-      assert.deepEqual({ closed: r.closed.length, answered: r.answered.length, open: r.open.length }, { closed: 0, answered: 0, open: 0, [expected]: 1 }, `${gate} ${action?.type ?? "turn cancelled"}`);
+      assert.deepEqual({ closed: r.closed.length, answered: r.answered.length, open: r.open.length, unknown: r.unknown.length }, { closed: 0, answered: 0, open: 0, unknown: 0, [expected]: 1 }, `${gate} ${action?.type ?? "turn cancelled"}`);
     }
   });
 });
 
 // ---- serve-mcp ----
 
-async function mcp(s: Scene, fn: (call: (name: string, args: AnyRec) => Promise<AnyRec>, scope: string) => Promise<void>, lifecyclePollMs = 10): Promise<void> {
+async function mcp(s: Scene, fn: (call: (name: string, args: AnyRec) => Promise<AnyRec>, scope: string, ctx: McpContext) => Promise<void>, lifecyclePollMs = 10): Promise<void> {
   const scope = `ws://127.0.0.1:${port}/`;
   allow(s, "prompt");
   await connected(async (client) => {
@@ -725,7 +752,7 @@ async function mcp(s: Scene, fn: (call: (name: string, args: AnyRec) => Promise<
         core.handle({ jsonrpc: "2.0", id: mine, method: "tools/call", params: { name, arguments: args } });
         for (let i = 0; i < 1000; i++) { const r = sent.find((m) => m.id === mine); if (r) return r.result; await new Promise((res) => setTimeout(res, 5)); }
         throw new Error(`${name} did not answer`);
-      }, scope);
+      }, scope, ctx);
     } finally { await ctx.closeAll(); }
   }, s.chat);
 }
@@ -782,5 +809,22 @@ test("SG-2 on serve-mcp: a CLI-minted steer ticket verifies there, one minted wi
     const last = logOf(s.dir).at(-1)!; assert.equal(last.phase, "outcome"); assert.equal(last.certainty, "verified"); assert.equal(logOf(s.dir).some((l) => l.phase === "intent"), false);
     const ok = await call("queue_turn", { session: s.session, text: TEXT, mode: "steer", ticket: plain });
     assert.notEqual(ok.isError, true, JSON.stringify(ok)); assert.equal(spent(s.dir).length, 1);
-  }, 60_000); // no lifecycle poll meanwhile: it shares this connection, and its unsubscribe ends the send's own verify
+  }); // with the lifecycle poll running every 10 ms on the same connection
+});
+
+test("serve-mcp: a poll finishing between the plan and the ticket does not blind the guard's last look", async () => {
+  const s = scene({ gate: "none", on: "sibling" }); // two readable chats, no gate
+  const { ticket } = await mint(s, "send", "steer");
+  const start = dispatched.length;
+  await mcp(s, async (call, scope, ctx) => {
+    // While the plan reads the sibling, a whole poll cycle comes and goes,
+    // and only then is a gate raised on the target chat.
+    slowRead.set(s.sibling, async () => {
+      await ctx.lifecycle.pollOnce("fake", scope, s.session);
+      raise(s);
+    });
+    const r = await call("queue_turn", { session: s.session, text: TEXT, mode: "steer", ticket });
+    assert.equal(r.structuredContent.error, "gate-open", JSON.stringify(r)); assert.ok(JSON.stringify(r).includes(s.gate));
+  }, 60_000);
+  assert.equal(dispatched.length, start, "nothing dispatched"); assert.deepEqual(spent(s.dir), []); assert.equal(openOnHost(s), true);
 });
