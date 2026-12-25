@@ -140,7 +140,9 @@ accepting this steer and no other. A gate that closed any other way (another
 client cancelled the turn or started one over it, say, or it was on another
 chat, where the cause is not visible) is logged as `gateClosedUnattributed`, and in `--json` as
 `gatesClosedUnattributed` with a `cause` of `another-client`, `host` or
-`unseen`. It settles nothing: an unverified steer stays `timeout`.
+`unseen`. It settles nothing: an unverified steer stays `timeout`. The
+`unseen` cause means the gate closed without this send seeing how — do
+not read it as "nobody answered".
 
 
 ## MCP server: `serve-mcp`
@@ -160,6 +162,22 @@ confirmations are never exposed. The server never raises the write
 gate files itself; removing `.write-enabled` or setting
 `.read-only` disables its writes immediately. Refusals return as
 MCP `isError` results carrying the error class and reason.
+
+**NOT-SENT is not UNKNOWN.** When `stop-and-send` cannot clear the
+running turn, `send_turn` never dispatches the message and says so:
+`outcome: "NOT-SENT"`, a `reason`, and `dispatch.sent: false`, under
+error class `not-sent` (the cancel did not clear in time) or
+`host-refused` (the host refused the cancel). The caller may act on it
+at once; a presented ticket is spent, an envelope unit is not. A
+`timeout` with "outcome UNKNOWN" means the message was dispatched and
+not read back: do not resend until a read-back shows it absent
+(`session_history` lists finished turns only, so check `show_session`
+for a running turn too). A `host-error` after a connection drop is
+UNKNOWN the same way — the caller gets it whether or not the message
+arrived, so read back before resending. Known issue: a bundle held by
+`publish_bundle` is served on the connection a `host-error` can
+retire, and nothing republishes it; after any host error, re-publish
+the bundle if the hold matters.
 
 ## More
 

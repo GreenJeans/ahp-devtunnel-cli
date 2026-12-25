@@ -51,7 +51,7 @@ import { decodeStatus } from "../map-session.js";
 import { dispatchMarkRead, planMarkRead, markReadTicketPreimage, type MarkReadTicketEnvelope } from "../mark-read.js";
 import {
   buildSimpleAttachment, buildTurnCancelledAction, dispatchPrompt, GateOpenError, recheckGates,
-  listCustomAgents, planPrompt, sha256Hex, type ModelSelection, type SendMode, type SimpleAttachment,
+  listCustomAgents, planPrompt, sha256Hex, type DispatchResult, type ModelSelection, type SendMode, type SimpleAttachment,
 } from "../prompt.js";
 import { turnText } from "../enrich.js";
 import { bundleResourceHandlers, dispatchPublish, loadBundle, planPublish, publishTicketPreimage, type LoadedBundle, type PublishTicketEnvelope } from "../publish.js";
@@ -162,6 +162,20 @@ function settleVerified(what: string, result: { verified: boolean; rejection?: s
     throw new ToolRefusal("host-refused", `host refused the ${what} dispatch: ${result.rejection}`, { ...extra, dispatched: result });
   }
   throw new ToolRefusal("timeout", `${what} verify failed: outcome UNKNOWN — do not retry without explicit approval`, { ...extra, dispatched: result });
+}
+
+/** A send that stopped before its message: stop-and-send's cancel was
+ *  refused, or did not clear the running turn in time, so dispatchPrompt
+ *  never dispatched the message (`sent: false`). That is known, not
+ *  UNKNOWN: `outcome: "NOT-SENT"` tells the caller it may act at once. */
+function notSent(result: DispatchResult): ToolRefusal {
+  const refused = result.rejection !== undefined;
+  const reason = refused
+    ? `host refused the cancel of turn ${result.cancelledTurnId}: ${result.rejection}`
+    : `the cancel of turn ${result.cancelledTurnId} did not clear in time (it may still take effect)`;
+  return new ToolRefusal(refused ? "host-refused" : "not-sent",
+    `message NOT SENT: ${reason}. The message was never dispatched, so sending it again cannot duplicate it; a presented ticket is spent, so that needs a new one`,
+    { outcome: "NOT-SENT", reason, dispatch: result });
 }
 
 async function rootState(client: AhpClient): Promise<Record<string, unknown>> {
@@ -508,7 +522,7 @@ function interactTools(ctx: McpContext): ToolDef[] {
   return [
     {
       name: "send_turn",
-      description: "Send a message and block until the turn completes, streaming progress. mode immediate (default) or stop-and-send (cancels the active turn first; its id is bound into the ticket). Requires a presented send ticket or a standing envelope covering send_turn. On timeout the turn keeps running and the result says so; cancelling this call stops the turn it started.",
+      description: "Send a message and block until the turn completes, streaming progress. mode immediate (default) or stop-and-send (cancels the active turn first; its id is bound into the ticket). Requires a presented send ticket or a standing envelope covering send_turn. On timeout the turn keeps running and the result says so; cancelling this call stops the turn it started. If stop-and-send cannot clear the running turn, the message is not sent: the error carries outcome NOT-SENT and the reason, and you may act on it at once. An error saying outcome UNKNOWN is different: the message may have arrived, so do not resend until a read-back shows it absent (session_history lists finished turns only; check show_session for a running turn too).",
       inputSchema: schemaE({ ...sendProps, mode: { type: "string", enum: ["immediate", "stop-and-send"] }, timeoutSeconds: { type: "number" } }, ["session", "text", "ticket"]),
       write: true,
       run: async (a, c) => {
@@ -531,6 +545,7 @@ function interactTools(ctx: McpContext): ToolDef[] {
               channels: [planned.plan.chatUri],
               present: () => { recheckForSend(f, planned); presentAuth(ctx, f, a, "send_turn", () => presentSend(ctx, f, a, text, envelope)); },
             }, () => dispatchPrompt(f.conn.client, planned));
+            if (!result.sent) throw notSent(result);
             if (!result.verified) {
               if (result.rejection !== undefined) throw new ToolRefusal("host-refused", `host refused the send dispatch: ${result.rejection}`, { turn: result.turnId });
               throw new ToolRefusal("timeout", "send verify failed: outcome UNKNOWN — do not retry without explicit approval", { turn: result.turnId });

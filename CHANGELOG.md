@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### `serve-mcp`: a message that was never sent no longer reports UNKNOWN
+
+- **`send_turn` reports `outcome: "NOT-SENT"`** when `stop-and-send`
+  could not clear the running turn, so the message was never dispatched.
+  It used to report `timeout` / outcome UNKNOWN. The error names the
+  reason and carries the `dispatch` record; its class is `not-sent`.
+- **A refused cancel is NOT-SENT too.** The class stays `host-refused`,
+  but the message now says the host refused the cancel, not the send; the
+  turn id moves from `turn` to `dispatch.turnId`.
+- UNKNOWN is unchanged for a message that was dispatched and not read
+  back: do not resend until a read-back shows it absent.
+
+### Known issue: `publish_bundle` can lose its hold on a host error
+
+`publish_bundle` promises to hold a bundle until unpublish or server
+exit, but the bundle is served on the connection a `host-error` can
+retire; nothing republishes it, so a held bundle can silently stop
+being served. Not yet reproduced deterministically. Until it is fixed,
+re-publish after any host error if the hold matters.
+
 ### `serve-mcp`: a delivered send no longer reports UNKNOWN
 
 - **The lifecycle poll can no longer cut off a send's verify.** Both use

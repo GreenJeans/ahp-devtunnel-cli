@@ -49,6 +49,8 @@ const slowRead = new Map<string, () => Promise<void>>();
 /** Chats whose host takes a send without ever showing the message in chat
  *  state (the D-0808 shape), and what that host does instead. */
 const silent = new Map<string, () => void>();
+/** Chats whose host will not cancel: it says why, or ("") says nothing. */
+const keepsTurn = new Map<string, string>();
 const dispatched: { channel: string; action: AnyRec; origin: AnyRec }[] = [];
 const subscribers = new Map<string, Set<WebSocket>>();
 let seq = 1;
@@ -84,6 +86,8 @@ before(async () => {
       if (f.method === "dispatchAction") {
         const action = f.params!.action as AnyRec;
         dispatched.push({ channel: ch, action, origin: { clientId, clientSeq: f.params!.clientSeq } });
+        const keeps = action.type === "chat/turnCancelled" ? keepsTurn.get(ch) : undefined;
+        if (keeps !== undefined) { if (keeps) ws.send(JSON.stringify({ jsonrpc: "2.0", method: "action", params: { channel: ch, action, serverSeq: ++seq, origin: { clientId, clientSeq: f.params!.clientSeq }, rejectionReason: keeps } })); return; }
         const quiet = silent.get(ch);
         if (quiet && action.type !== "chat/turnCancelled") { setTimeout(quiet, 30); return; }
         emit(ch, action, { clientId, clientSeq: f.params!.clientSeq });
@@ -619,6 +623,21 @@ test("stop-and-send: its own cancel closed the gate, which proves nothing about 
   const { r, last, params } = await silently(s, "stop-and-send", () => {});
   assert.equal(r.json.error, "timeout"); assert.equal(last.certainty, "UNKNOWN"); assert.ok(params.abortedGate.includes(s.gate));
 });
+
+for (const [what, why, code] of [["never clears", "", "timeout"], ["is refused by the host", "turn is not cancellable", "host-refused"]] as const) {
+  test(`CLI send: stop-and-send whose cancel ${what} says the message was NOT sent`, async () => {
+    const s = scene({ gate: "none" });
+    const { ticket } = await mint(s, "send", "stop-and-send");
+    keepsTurn.set(s.chat, why); SEND_TIMING.verifyMs = 200;
+    try {
+      const r = await run(s.dir, argvOf(s, "send", "stop-and-send", "--ticket-sha256", ticket));
+      assert.equal(r.code, 1); assert.equal(r.json.error, code); assert.match(r.json.message, /message NOT sent/);
+      assert.ok(!/(?<!cancel )outcome UNKNOWN/.test(r.json.message), "only the cancel's outcome may be UNKNOWN");
+      assert.equal(r.json.dispatched.sent, false); assert.ok(r.json.message.includes(why));
+      assert.deepEqual(r.writes.map((a) => a.type), ["chat/turnCancelled"], "the message never left");
+    } finally { SEND_TIMING.verifyMs = 15_000; keepsTurn.delete(s.chat); }
+  });
+}
 
 test("settledByAbort: only an unverified, unrefused steer with an abort on record", () => {
   const steer: DispatchResult = { mode: "steer", turnId: "p", clientSeq: 1, verified: false, sent: true };
