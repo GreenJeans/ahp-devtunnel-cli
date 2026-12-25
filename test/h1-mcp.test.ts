@@ -1,4 +1,4 @@
-import { test } from "node:test"; import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test"; import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os"; import { join } from "node:path"; import { fileURLToPath } from "node:url";
@@ -13,6 +13,7 @@ import { McpContext, type HostConnection } from "../src/mcp/context.js";
 import { buildTools } from "../src/mcp/tools.js";
 import { loadBundle, mintPublishTicket } from "../src/publish.js";
 import { sha256Hex } from "../src/prompt.js";
+import { envelopeSpendCount, mintStandingEnvelope } from "../src/standing-envelope.js";
 import { mintTicket, verifyTicket } from "../src/tickets.js";
 import { mintDisposeTicket } from "../src/dispose.js";
 
@@ -35,6 +36,9 @@ class FakeHost {
   rejectNextDispatch: string | undefined;
   refuseDispose: RpcError | undefined;
   completeTurns = true;
+  /** Action type the host receives and never acts on, and what runs once
+   *  the sender has begun waiting for it. */
+  ignore: { type: string; then: () => void } | undefined;
   /** Runs after a dispatch is applied and before its echo goes out. */
   beforeEcho: (() => Promise<void>) | undefined;
   private seq = 0;
@@ -91,6 +95,8 @@ class FakeHost {
       dispatch(channel: string, action: AnyRec) {
         const clientSeq = ++host.seq;
         host.dispatched.push({ channel, action });
+        const ignore = host.ignore;
+        if (ignore && ignore.type === action.type) { setImmediate(ignore.then); return { clientSeq }; }
         if (host.rejectNextDispatch) {
           const reason = host.rejectNextDispatch; host.rejectNextDispatch = undefined;
           setTimeout(() => host.push(channel, action, reason, clientSeq), 1);
@@ -380,6 +386,65 @@ for (const [tool, mode] of [["queue_turn", "queue"], ["queue_turn", "steer"], ["
       assert.equal(h.host.dispatched.filter((d) => d.action.message?.text === text).length, 1, "the host took the message, once");
     } finally { await h.cleanup(); }
   });
+}
+
+// A send the host never settles. The clock is frozen and jumps past the
+// verify window only once the sender is waiting on the ignored action, so
+// these do not depend on timing (and do not wait the 15 s out).
+type SendRun = { h: ReturnType<typeof harness>; send: () => Promise<AnyRec>; messages: () => number };
+async function unsettledSend(t: TestContext, o: { mode: "immediate" | "stop-and-send"; auth?: "ticket" | "envelope"; ignore?: string; reject?: string }, check: (r: SendRun) => Promise<void>): Promise<void> {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const h = harness({ pollMs: 60_000 });
+  try {
+    h.host.completeTurns = false;
+    const cancelTurnId = o.mode === "stop-and-send" ? "turn-running" : undefined;
+    if (cancelTurnId) h.host.chats.get(CHAT)!.activeTurn = { id: cancelTurnId, startedAt: new Date().toISOString(), message: { text: "x", origin: { kind: "user" } }, responseParts: [] };
+    if (o.ignore) h.host.ignore = { type: o.ignore, then: () => t.mock.timers.setTime(Date.now() + 16_000) };
+    h.host.rejectNextDispatch = o.reject;
+    const text = "sent or not sent";
+    const env = buildSendTicketEnvelope({ hostScope: SCOPE, sessionUri: SESSION, textSha256: sha256Hex(text), attachments: [], mode: o.mode, agent: undefined, model: undefined, cancelTurnId });
+    const auth = o.auth === "envelope" ? { envelope: mintStandingEnvelope(h.dir, { seat: "seat-test", hostScope: SCOPE, actions: ["send_turn"] }).id } : { ticket: mintTicket(h.dir, "send", sendTicketPreimage(env)) };
+    await check({
+      h, send: () => h.call("send_turn", { session: SESSION, text, mode: o.mode, ...auth }, undefined, 120_000),
+      messages: () => h.host.dispatched.filter((d) => d.action.message?.text === text).length,
+    });
+    if (auth.envelope) assert.equal(envelopeSpendCount(h.dir, auth.envelope), 0, "no envelope unit is spent");
+  } finally { await h.cleanup(); }
+}
+
+for (const auth of ["ticket", "envelope"] as const) {
+  test(`send_turn stop-and-send whose cancel never clears is NOT-SENT, not UNKNOWN (${auth})`, { timeout: 30_000 }, (t) =>
+    unsettledSend(t, { mode: "stop-and-send", auth, ignore: "chat/turnCancelled" }, async ({ h, send, messages }) => {
+      const r = await send();
+      assert.equal(isError(r), true); assert.equal(messages(), 0, "the host never got the message");
+      const s = structured(r);
+      assert.equal(s.outcome, "NOT-SENT", JSON.stringify(s)); assert.equal(s.error, "not-sent");
+      assert.match(s.message, /NOT SENT: the cancel of turn turn-running did not clear in time/); assert.match(s.reason, /did not clear in time/);
+      assert.ok(!JSON.stringify(s).includes("UNKNOWN"));
+      assert.equal(s.dispatch.sent, false); assert.equal(s.dispatch.cancelCleared, false);
+      if (auth === "ticket") {
+        h.host.ignore = undefined;
+        const again = structured(await send());
+        assert.equal(again.error, "sha-mismatch", "the ticket is spent, as the message says"); assert.equal(messages(), 0);
+      }
+    }));
+}
+
+test("send_turn stop-and-send whose cancel the host refuses is NOT-SENT and names the host's reason", { timeout: 30_000 }, (t) =>
+  unsettledSend(t, { mode: "stop-and-send", reject: "turn is not cancellable" }, async ({ send, messages }) => {
+    const s = structured(await send());
+    assert.equal(messages(), 0, "the host never got the message");
+    assert.equal(s.outcome, "NOT-SENT", JSON.stringify(s)); assert.equal(s.error, "host-refused");
+    assert.match(s.message, /host refused the cancel of turn turn-running: turn is not cancellable/); assert.equal(s.dispatch.sent, false);
+  }));
+
+for (const mode of ["immediate", "stop-and-send"] as const) {
+  test(`send_turn ${mode} dispatched and never read back stays UNKNOWN, never NOT-SENT`, { timeout: 30_000 }, (t) =>
+    unsettledSend(t, { mode, ignore: "chat/turnStarted" }, async ({ send, messages }) => {
+      const s = structured(await send());
+      assert.equal(messages(), 1, "the host did get the message");
+      assert.equal(s.error, "timeout"); assert.match(s.message, /outcome UNKNOWN/); assert.ok(!/NOT.SENT/i.test(JSON.stringify(s)));
+    }));
 }
 
 test("new_session emits created lifecycle, dispose emits disposed; ledger written", async () => {
