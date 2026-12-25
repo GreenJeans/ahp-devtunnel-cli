@@ -22,7 +22,7 @@
  *
  *  `planPrompt` applies the guard for every caller. */
 import { chatReducer } from "@microsoft/agent-host-protocol";
-import type { ChatState, SessionState } from "@microsoft/agent-host-protocol";
+import type { ActionEnvelope, ChatState, SessionState } from "@microsoft/agent-host-protocol";
 import type { AhpClient } from "@microsoft/agent-host-protocol/client";
 import { escapeGateText, formatGates, gateFromPart, plainText, type PendingGate } from "./gates.js";
 import type { SendMode } from "./prompt.js";
@@ -152,23 +152,89 @@ const ANSWERS: Record<string, (a: { toolCallId?: string; requestId?: string }) =
   "chat/inputCompleted": (a) => gateKey("input", a.requestId),
 };
 
-/** Chat reducer + hook that note which open gates some client ANSWERED. An
- *  envelope's `origin` names the dispatching client and is absent on the
- *  host's own actions, so an answer with one is a person (or another tool)
- *  settling the gate, not our send aborting it. */
-export function answerWatch(): { answered: Set<string>; reduce: Reducer<ChatState>; hooks: TrackerHooks } {
+type Origin = NonNullable<ActionEnvelope["origin"]>;
+/** How one gate on the watched chat closed. */
+export interface GateClosure {
+  /** The client whose dispatch closed it; absent when the host acted itself. */
+  origin?: Origin;
+  /** The action drops the gate (turn cancelled, call denied, question
+   *  cancelled) rather than letting it through or ending the turn normally. */
+  aborts: boolean;
+  /** Ids of the steering messages the host had accepted by then. */
+  steers: readonly string[];
+}
+
+function abortsGate(action: unknown): boolean {
+  const a = action as { type: string; approved?: boolean; response?: string };
+  if (a.type === "chat/toolCallConfirmed" || a.type === "chat/toolCallResultConfirmed") return a.approved === false;
+  return a.type === "chat/turnCancelled" || (a.type === "chat/inputCompleted" && a.response !== "accept");
+}
+
+/** Chat reducer + hook that note which open gates some client ANSWERED, and
+ *  how every gate that closed was closed. An envelope's `origin` names the
+ *  dispatching client and is absent on the host's own actions, so an answer
+ *  with one is a person (or another tool) settling the gate, not our send
+ *  aborting it. The host echoes a steer it accepts, so its id here means
+ *  accepted; the tracker drops refused dispatches before this hook. */
+export function answerWatch(): { answered: Set<string>; closures: Map<string, GateClosure>; reduce: Reducer<ChatState>; hooks: TrackerHooks } {
   const answered = new Set<string>();
-  let prior: ChatState | undefined;
+  const closures = new Map<string, GateClosure>();
+  const steers = new Set<string>();
+  let prior: ChatState | undefined, next: ChatState | undefined;
   return {
-    answered,
-    reduce: (s, a) => { prior = s; return chatReducer(s, a as never); },
+    answered, closures,
+    reduce: (s, a) => { prior = s; next = chatReducer(s, a as never); return next; },
     hooks: {
       onAction: (env) => {
         const key = env.origin ? ANSWERS[env.action.type]?.(env.action as { toolCallId?: string; requestId?: string }) : undefined;
         if (key !== undefined && collectOpenGates(prior).some((g) => gateKey(g.kind, g.id) === key)) answered.add(key);
+        const a = env.action as { type: string; kind?: string; id?: string };
+        if (a.type === "chat/pendingMessageSet" && a.kind === "steering") steers.add(String(a.id));
+        // The host removes a steer it takes; a client removing one withdraws it.
+        if (a.type === "chat/pendingMessageRemoved" && env.origin) steers.delete(String(a.id));
+        if (prior?.activeTurn === next?.activeTurn) return;
+        const open = new Set(collectOpenGates(next).map((g) => gateKey(g.kind, g.id)));
+        for (const g of collectOpenGates(prior)) {
+          const k = gateKey(g.kind, g.id);
+          if (!open.has(k)) closures.set(k, { ...(env.origin ? { origin: env.origin } : {}), aborts: abortsGate(env.action), steers: [...steers] });
+        }
       },
     },
   };
+}
+
+/** What identifies one send on the wire. */
+export interface SendIdentity {
+  chatUri: string;
+  /** A steer's message id. */
+  pendingId?: string;
+  /** The send's own dispatches, as an envelope's origin names them. */
+  dispatches?: readonly Origin[];
+  gateClosures?: ReadonlyMap<string, GateClosure>;
+}
+/** A closed gate with nothing tying it to the send. `cause` is who closed it
+ *  as far as was seen; `unseen` covers every gate on another chat, which is
+ *  read only as a snapshot. */
+export interface UnattributedGate { gate: OpenGate; cause: "another-client" | "host" | "unseen" }
+
+/** Split closed gates into those this send aborted and the rest. A gate that
+ *  is merely gone proves nothing: another client may have cancelled the turn
+ *  while our message was lost. Evidence is one of:
+ *  - the closing action carries the origin of one of our own dispatches;
+ *  - the host aborted the gate itself, having accepted our steer and no
+ *    other (another client's steer drops a gate in exactly the same way). */
+export function attributeClosures(closed: readonly OpenGate[], send: SendIdentity): { aborted: OpenGate[]; unattributed: UnattributedGate[] } {
+  const aborted: OpenGate[] = [];
+  const unattributed: UnattributedGate[] = [];
+  for (const gate of closed) {
+    const c = gate.chat === send.chatUri ? send.gateClosures?.get(gateKey(gate.kind, gate.id)) : undefined;
+    const by = c?.origin;
+    const ours = c !== undefined && c.aborts && (by
+      ? (send.dispatches ?? []).some((d) => d.clientId === by.clientId && d.clientSeq === by.clientSeq)
+      : c.steers.length === 1 && c.steers[0] === send.pendingId);
+    if (ours) aborted.push(gate); else unattributed.push({ gate, cause: !c ? "unseen" : by ? "another-client" : "host" });
+  }
+  return { aborted, unattributed };
 }
 
 /** The same question for a chat read only as a snapshot, where no origin is

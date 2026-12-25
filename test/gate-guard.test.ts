@@ -22,7 +22,7 @@ import { ACTION_LOG_FILE, type ActionLogEntry } from "../src/action-log.js";
 import { openDirectTransport } from "../src/direct-transport.js";
 import { parseDirectUrl, TOKEN_ENV } from "../src/direct.js";
 import { buildSendTicketEnvelope, sendTicketPreimage, TARGET_POLICY_FILE } from "../src/envelope.js";
-import { answerWatch, canAbortGate, closedGates, collectOpenGates, gateLabel, guardsMode } from "../src/gate-guard.js";
+import { answerWatch, attributeClosures, canAbortGate, closedGates, collectOpenGates, gateLabel, guardsMode } from "../src/gate-guard.js";
 import { collectPendingGates } from "../src/gates.js";
 import { Secret } from "../src/github-device-auth.js";
 import { McpContext, type HostConnection } from "../src/mcp/context.js";
@@ -47,7 +47,7 @@ const unreadable = new Set<string>();
 /** Chats whose host takes a send without ever showing the message in chat
  *  state (the D-0808 shape), and what that host does instead. */
 const silent = new Map<string, () => void>();
-const dispatched: { channel: string; action: AnyRec }[] = [];
+const dispatched: { channel: string; action: AnyRec; origin: AnyRec }[] = [];
 const subscribers = new Map<string, Set<WebSocket>>();
 let seq = 1;
 let wss: WebSocketServer; let port = 0;
@@ -78,7 +78,7 @@ before(async () => {
       }
       if (f.method === "dispatchAction") {
         const action = f.params!.action as AnyRec;
-        dispatched.push({ channel: ch, action });
+        dispatched.push({ channel: ch, action, origin: { clientId, clientSeq: f.params!.clientSeq } });
         const quiet = silent.get(ch);
         if (quiet && action.type !== "chat/turnCancelled") { setTimeout(quiet, 30); return; }
         emit(ch, action, { clientId, clientSeq: f.params!.clientSeq });
@@ -472,6 +472,17 @@ async function silently(s: Scene, mode: SendMode, act: () => void): Promise<{ r:
   } finally { SEND_TIMING.verifyMs = 15_000; silent.delete(s.chat); }
 }
 const turnOf = (s: Scene): string => states.get(s.chat)!.activeTurn.id;
+/** The host takes the steer as the reference host did on the drill (wire log
+ *  of run-2): it echoes the message under its sender's origin and removes it
+ *  in the same millisecond. One TCP write, so no poll sees it in between. */
+function takeSteer(s: Scene): void {
+  const { action, origin } = dispatched.at(-1)!;
+  const sockets = [...(subscribers.get(s.chat) ?? [])].map((ws) => (ws as unknown as { _socket: { cork(): void; uncork(): void } })._socket);
+  for (const k of sockets) k.cork();
+  emit(s.chat, action, origin);
+  emit(s.chat, { type: "chat/pendingMessageRemoved", kind: "steering", id: action.id });
+  for (const k of sockets) k.uncork();
+}
 const confirmed = (s: Scene, approved: boolean): AnyRec => ({ type: "chat/toolCallConfirmed", turnId: turnOf(s), toolCallId: s.gate, approved, ...(approved ? { confirmed: "user-action" } : { reason: "denied" }) });
 
 for (const [how, act] of [
@@ -480,7 +491,7 @@ for (const [how, act] of [
 ] as const) {
   test(`D-0808: gate aborted (host ${how}), log written, no settle in the window: reported as dispatched, not timeout`, async () => {
     const s = scene();
-    const { r, last, params } = await silently(s, "steer", () => act(s));
+    const { r, last, params } = await silently(s, "steer", () => { takeSteer(s); act(s); });
     assert.equal(r.code, 0, r.err); assert.equal("error" in r.json, false);
     assert.equal(r.json.dispatched.sent, true); assert.equal(r.json.dispatched.verified, false, "the message was not read back, and says so");
     assert.equal(r.json.dispatched.settledBy, "aborted-gate"); assert.equal(r.json.abortedGates[0].id, s.gate);
@@ -500,6 +511,82 @@ for (const approved of [true, false]) {
     assert.equal(r.json.gatesAnswered[0].id, s.gate); assert.deepEqual(r.json.abortedGates, []);
   });
 }
+
+// ---- a gate closed by something other than this send ----
+
+const EDITOR = { clientId: "editor", clientSeq: 1 }; // the CLI's own first clientSeq, on another client
+const cancelTurn = (s: Scene): AnyRec => buildTurnCancelledAction(turnOf(s), 1) as AnyRec;
+
+test("accepted steer + gate aborted by the host as part of it: settledBy aborted-gate is earned, and nothing is unattributed", async () => {
+  const s = scene();
+  // The drill's order: echo, removal, the host's own denial, the turn's end.
+  const { r, last, params } = await silently(s, "steer", () => { takeSteer(s); emit(s.chat, confirmed(s, false)); emit(s.chat, { type: "chat/turnComplete", turnId: turnOf(s), duration: 1 }); });
+  assert.equal(r.code, 0, r.err); assert.equal(r.json.dispatched.verified, false);
+  assert.equal(r.json.dispatched.settledBy, "aborted-gate"); assert.equal(last.result, "ok"); assert.equal(last.certainty, "reported");
+  assert.equal(params.abortedGate, `tool-confirmation:${s.gate}@${s.chat}`);
+  assert.equal("gateClosedUnattributed" in params, false); assert.equal("gatesClosedUnattributed" in r.json, false);
+});
+
+for (const [what, cause, act] of [
+  ["steer lost + another client cancels the turn", "another-client", (s: Scene) => emit(s.chat, cancelTurn(s), EDITOR)],
+  ["steer lost + another client starts a new turn over the running one", "another-client", (s: Scene) => emit(s.chat, buildTurnStartedAction("theirs") as unknown as AnyRec, EDITOR)],
+  ["steer lost + the host ends the turn for its own reasons", "host", (s: Scene) => emit(s.chat, cancelTurn(s))],
+  ["steer lost + the host takes another client's steer, dropping the gate itself", "host", (s: Scene) => {
+    emit(s.chat, { type: "chat/pendingMessageSet", kind: "steering", id: "theirs", message: { text: "x", origin: { kind: "user" } } }, EDITOR);
+    emit(s.chat, { type: "chat/pendingMessageRemoved", kind: "steering", id: "theirs" });
+    emit(s.chat, confirmed(s, false));
+  }],
+  ["steer accepted, but another client cancels the turn", "another-client", (s: Scene) => { takeSteer(s); emit(s.chat, cancelTurn(s), EDITOR); }],
+] as const) {
+  test(`${what}: the outcome stays timeout/UNKNOWN and the log claims no abort`, async () => {
+    const s = scene();
+    const { r, last, params } = await silently(s, "steer", () => act(s));
+    assert.equal(openOnHost(s), false, "the gate did close");
+    assert.equal(r.code, 1); assert.equal(r.json.error, "timeout"); assert.match(r.json.message, /UNKNOWN/);
+    assert.equal("settledBy" in r.json.dispatched, false); assert.equal(last.result, "error"); assert.equal(last.certainty, "UNKNOWN");
+    for (const claim of ["abortedGate", "gateAnswered", "gateStillOpen"]) assert.equal(claim in params, false, claim);
+    assert.deepEqual(r.json.abortedGates, []);
+    assert.equal(params.gateClosedUnattributed, `tool-confirmation:${s.gate}@${s.chat}`);
+    assert.equal(r.json.gatesClosedUnattributed[0].id, s.gate); assert.equal(r.json.gatesClosedUnattributed[0].cause, cause);
+    assert.match(r.err, /not shown to be by this send/);
+  });
+}
+
+test("attributeClosures: what does and does not count as evidence", () => {
+  const me = { clientId: "me", clientSeq: 7 };
+  const steer = (id: string): AnyRec => ({ type: "chat/pendingMessageSet", kind: "steering", id, message: { text: "x", origin: { kind: "user" } } });
+  const removed = (id: string): AnyRec => ({ type: "chat/pendingMessageRemoved", kind: "steering", id });
+  type Step = [AnyRec, AnyRec?];
+  for (const [what, gate, steps, expected] of [
+    ["host cancels the turn after our steer", "tool", (s) => [[steer("p"), me], [cancelTurn(s)]], "aborted"],
+    ["host denies the call after our steer", "tool", (s) => [[steer("p"), me], [confirmed(s, false)]], "aborted"],
+    ["host cancels the question after our steer", "input", (s) => [[steer("p"), me], [{ type: "chat/inputCompleted", requestId: s.gate, response: "cancel" }]], "aborted"],
+    ["host rejects the result after our steer", "result", (s) => [[steer("p"), me], [{ type: "chat/toolCallResultConfirmed", turnId: turnOf(s), toolCallId: s.gate, approved: false }]], "aborted"],
+    ["the closing action carries our own origin", "tool", (s) => [[cancelTurn(s), me]], "aborted"],
+    ["our clientSeq on another client", "tool", (s) => [[steer("p"), me], [cancelTurn(s), { ...me, clientId: "editor" }]], "another-client"],
+    ["another client starts a turn over ours after our steer", "tool", (s) => [[steer("p"), me], [buildTurnStartedAction("theirs") as unknown as AnyRec, EDITOR]], "another-client"],
+    ["our clientId on some other dispatch", "tool", (s) => [[steer("p"), me], [cancelTurn(s), { ...me, clientSeq: 8 }]], "another-client"],
+    ["no steer accepted", "tool", (s) => [[cancelTurn(s)]], "host"],
+    ["our steer accepted only after the gate closed", "tool", (s) => [[cancelTurn(s)], [steer("p"), me]], "host"],
+    ["another client's steer accepted as well", "tool", (s) => [[steer("p"), me], [steer("q"), EDITOR], [cancelTurn(s)]], "host"],
+    ["another client withdrew our steer", "tool", (s) => [[steer("p"), me], [removed("p"), EDITOR], [cancelTurn(s)]], "host"],
+    ["a queued message is no steer", "tool", (s) => [[{ ...steer("p"), kind: "queued" }, me], [cancelTurn(s)]], "host"],
+    ["host let the call through", "tool", (s) => [[steer("p"), me], [{ type: "chat/toolCallConfirmed", turnId: turnOf(s), toolCallId: s.gate, approved: true, confirmed: "setting" }]], "host"],
+    ["the turn failed", "tool", (s) => [[steer("p"), me], [{ type: "chat/error", turnId: turnOf(s), duration: 1, part: { kind: "error", error: { errorType: "x", message: "x" } } }]], "host"],
+    ["nothing seen", "tool", () => [], "unseen"],
+  ] as [string, "tool" | "input" | "result", (s: Scene) => Step[], string][]) {
+    const s = scene({ gate }); const w = answerWatch();
+    let state = states.get(s.chat) as unknown as ChatState;
+    const open = collectOpenGates(state, s.chat);
+    for (const [action, origin] of steps(s)) { state = w.reduce(state, action as never); w.hooks.onAction!({ channel: s.chat, action, serverSeq: 1, origin } as never); }
+    if (expected !== "unseen") assert.equal(collectOpenGates(state).length, 0, `${what}: the gate closed`);
+    const send = { chatUri: s.chat, pendingId: "p", dispatches: [me], gateClosures: w.closures };
+    const r = attributeClosures(open, send);
+    assert.deepEqual([r.aborted.length, r.unattributed.map((u) => u.cause)], expected === "aborted" ? [1, []] : [0, [expected]], what);
+    // The same gate on a chat that was not watched.
+    assert.deepEqual(attributeClosures(open.map((g) => ({ ...g, chat: s.sibling })), send).unattributed.map((u) => u.cause), ["unseen"], what);
+  }
+});
 
 test("stop-and-send: its own cancel closed the gate, which proves nothing about the message: still UNKNOWN", async () => {
   const s = scene();

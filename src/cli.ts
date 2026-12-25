@@ -33,7 +33,7 @@ import { readChangeFile, readChanges } from "./changes.js";
 import { loadTokens, saveTokens, freshAccessToken } from "./token-store.js";
 import { assertConnected, isDisconnected, setConnected, setDisconnected } from "./connection.js";
 import { loadWriteGate, type WriteGate } from "./capability.js";
-import { buildSimpleAttachment, CanaryError, dispatchPrompt, GateOpenError, isSendMode, listCustomAgents, observeAbortedGates, planPrompt, recheckGates, SEND_MODES, SEND_TIMING, settledByAbort, sha256Hex, type ModelSelection, type PromptPlan, type SendMode, type SimpleAttachment } from "./prompt.js";
+import { buildSimpleAttachment, CanaryError, dispatchPrompt, GateOpenError, isSendMode, listCustomAgents, observeOwnAborts as observeAbortedGates, planPrompt, recheckGates, SEND_MODES, SEND_TIMING, settledByAbort, sha256Hex, type ModelSelection, type PromptPlan, type SendMode, type SimpleAttachment } from "./prompt.js";
 import { sessionReducer } from "@microsoft/agent-host-protocol";
 import { subscribeTracker } from "./tracker.js";
 import { runEventStream } from "./session-events.js";
@@ -949,6 +949,14 @@ async function runPromptFlow(out: Output, opts: { host: HostSel; sessionUri: str
     // records — dispatched, certainty "reported" — never UNKNOWN.
     const byAbort = settledByAbort(result, attempt?.params.abortedGate);
     if (byAbort) attempt?.accepted();
+    // Gates that closed with nothing tying that to this send: a class of
+    // their own, never `abortedGate`, so they cannot settle it above.
+    if (plan.unattributedGates?.length) {
+      const gone = plan.unattributedGates;
+      note({ gateClosedUnattributed: gateLabels(gone.map((u) => u.gate)) });
+      head.gatesClosedUnattributed = gone.map((u) => ({ ...gateRefs([u.gate])[0], cause: u.cause }));
+      out.line(`gates closed, but not shown to be by this send: ${gone.map((u) => `${gateLabels([u.gate])} (${u.cause})`).join(", ")}`);
+    }
     const cancel = result.cancelledTurnId ? { cancelledTurnId: result.cancelledTurnId, cancelCleared: result.cancelCleared } : {};
     if (result.cancelledTurnId) out.line(`cancel turnId=${result.cancelledTurnId} cleared=${result.cancelCleared}`);
     let failure: CliError | undefined;

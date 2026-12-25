@@ -23,6 +23,16 @@
   confirmation now refuses a guarded send like any other gate. Only the
   guard sees them; `gates`, `answer` and `attend` are unchanged.
 
+### A competing cancel no longer settles a lost steer
+
+- **`abortedGate` now needs evidence that this send closed the gate.** Any
+  gate that vanished unanswered used to count, so another client cancelling
+  the turn, or starting one over it, could turn a lost `--abort-gate` steer into `settledBy:
+  "aborted-gate"`. Without evidence the gate is logged as
+  `gateClosedUnattributed` (`--json`: `gatesClosedUnattributed`, with a
+  `cause`) and the outcome stays `timeout` / UNKNOWN. This includes gates
+  on other chats of the session, where the cause cannot be seen.
+
 ### Gate guard: a send that would abort an open gate is refused
 
 - **`prompt`/`send`/`steer` in `--mode steer` or `stop-and-send`**
