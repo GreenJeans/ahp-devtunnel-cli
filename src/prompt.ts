@@ -13,6 +13,7 @@ import { chatReducer, sessionReducer } from "@microsoft/agent-host-protocol";
 import type { ChatState, SessionState } from "@microsoft/agent-host-protocol";
 import type { AhpClient } from "@microsoft/agent-host-protocol/client";
 import { subscribeTracker, waitForDispatch, type ChannelTracker } from "./tracker.js";
+import { answerWatch, canAbortGate, chatLabels, closedGates, collectOpenGates, describeGates, gateLabels, gatesAtRisk, guardsMode, type GatePolicy, type OpenGate } from "./gate-guard.js";
 
 export function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
@@ -170,6 +171,17 @@ export interface PromptPlan {
   /** Active turn to cancel first (stop-and-send mode). */
   cancelTurnId?: string;
   cancelDurationMs?: number;
+  /** Open gates this send would abort (guarded modes only; see
+   *  src/gate-guard.ts). Non-empty only under gatePolicy report/abort:
+   *  under "refuse" the plan throws GateOpenError instead. */
+  openGates?: OpenGate[];
+  /** Chats the guard could not read and the host lists no gate on. Like
+   *  openGates, non-empty only under gatePolicy report/abort. */
+  unreadableChats?: string[];
+  gatePolicy?: GatePolicy;
+  /** Gates on the target chat some client answered since the plan (live;
+   *  see answerWatch). Modes --abort-gate applies to only. */
+  clientAnswered?: ReadonlySet<string>;
 }
 
 export class CanaryError extends Error {
@@ -178,12 +190,37 @@ export class CanaryError extends Error {
 /** Canary abort because --expect-title did not match (its own --json error
  *  code, `title-mismatch`). Still a CanaryError. */
 export class TitleMismatchError extends CanaryError {}
+/** The gate guard's refusal (its own --json error code, `gate-open`): the
+ *  send would abort an open gate, or could — a chat of the session is
+ *  unreadable and nothing shows it has none. Thrown before any ticket is
+ *  consumed and before any dispatch. Still a CanaryError. */
+export class GateOpenError extends CanaryError {
+  constructor(readonly sessionUri: string, readonly mode: SendMode, readonly gates: OpenGate[], readonly unreadable: string[] = []) {
+    const why = [
+      gates.length ? `has ${gates.length} open gate(s) that a ${mode} send would abort: ${describeGates(gates)}` : "",
+      unreadable.length ? `has ${unreadable.length} chat(s) that could not be read, so a gate a ${mode} send would abort cannot be ruled out: ${chatLabels(unreadable)}` : "",
+    ].filter(Boolean).join("; and ");
+    const first = [
+      gates.length ? `answer the gate first${gates.some((g) => g.kind === "result-confirmation") ? " (a result confirmation in the host's own UI, not with this CLI)" : ""}` : "",
+      unreadable.length ? "retry once the chat can be read" : "",
+    ].filter(Boolean).join(" and ");
+    const way = mode === "immediate"
+      ? `${first}, or use --mode queue (immediate never proceeds over a running turn)`
+      : `${first}, use --mode queue, or have the operator ${gates.length ? "abort it" : "proceed"} deliberately from the CLI with --abort-gate`;
+    super(`${sessionUri} ${why} — refused, nothing sent, no ticket spent; ${way}`);
+    this.name = "GateOpenError";
+  }
+  /** What the action log records of the refusal. */
+  logParams(): Record<string, string> {
+    return { ...(this.gates.length ? { refusedGate: gateLabels(this.gates) } : {}), ...(this.unreadable.length ? { unreadableChats: chatLabels(this.unreadable) } : {}) };
+  }
+}
 
 /** Resolve + canary-check the target. Reads only; dispatches nothing.
  *  Throws CanaryError on any mismatch (caller aborts). */
 export async function planPrompt(
   client: AhpClient,
-  args: { sessionUri: string; text: string; expectTitle?: string; turnId?: string; startedAt?: string; attachments?: SimpleAttachment[]; model?: ModelSelection; agent?: string; mode?: SendMode },
+  args: { sessionUri: string; text: string; expectTitle?: string; turnId?: string; startedAt?: string; attachments?: SimpleAttachment[]; model?: ModelSelection; agent?: string; mode?: SendMode; /** Gate guard (default "refuse"): see src/gate-guard.ts. */ gatePolicy?: GatePolicy },
 ): Promise<{ plan: PromptPlan; chatTracker: ChannelTracker<ChatState>; sessionTracker: ChannelTracker<SessionState> }> {
   const mode: SendMode = args.mode ?? "immediate";
   if (!isSendMode(mode)) throw new CanaryError(`invalid send mode: ${String(mode)}`);
@@ -207,8 +244,23 @@ export async function planPrompt(
   }
   const chatUri = resolveChatUri(sessionState);
   if (!chatUri) { await sessionTracker.close(); throw new CanaryError(`session ${args.sessionUri} has no chat`); }
-  const chatTracker = await subscribeTracker<ChatState>(client, chatUri, (s, a) => chatReducer(s, a as never));
+  const watch = canAbortGate(mode) ? answerWatch() : undefined;
+  const chatTracker = await subscribeTracker<ChatState>(client, chatUri, watch?.reduce ?? ((s, a) => chatReducer(s, a as never)), watch?.hooks);
   if (!chatTracker) { await sessionTracker.close(); throw new CanaryError(`no chat snapshot for ${chatUri}`); }
+  // Gate guard: on by default for every caller, so a new sender is
+  // covered without asking. Read before the active turn is taken below —
+  // reading the sibling chats awaits, and the turn may move meanwhile.
+  const gatePolicy: GatePolicy = args.gatePolicy ?? "refuse";
+  let openGates: OpenGate[] = [];
+  let unreadableChats: string[] = [];
+  if (guardsMode(mode)) {
+    const risk = await gatesAtRisk(client, mode, sessionTracker, chatUri, chatTracker);
+    openGates = risk.gates; unreadableChats = risk.unreadable;
+    if ((openGates.length || unreadableChats.length) && (gatePolicy === "refuse" || mode === "immediate")) {
+      await chatTracker.close(); await sessionTracker.close();
+      throw new GateOpenError(args.sessionUri, mode, openGates, unreadableChats);
+    }
+  }
   const activeTurn = chatTracker.state.activeTurn as { id: string; startedAt?: string } | undefined;
   const gateReason = modeGateReason(mode, Boolean(activeTurn));
   if (gateReason) {
@@ -231,9 +283,52 @@ export async function planPrompt(
       ...(resolvedAgent ? { agent: resolvedAgent } : {}),
       ...(pendingId ? { pendingId } : {}),
       ...(mode === "stop-and-send" && activeTurn ? { cancelTurnId: activeTurn.id, cancelDurationMs } : {}),
+      ...(openGates.length ? { openGates } : {}),
+      ...(unreadableChats.length ? { unreadableChats } : {}),
+      gatePolicy,
+      ...(watch ? { clientAnswered: watch.answered } : {}),
     },
     chatTracker, sessionTracker,
   };
+}
+
+/** The guard's second look, from the live chat tracker, with no await:
+ *  callers run it immediately before the ticket is consumed, so a gate
+ *  raised between the plan's read and that point still refuses with
+ *  nothing spent. Under "abort" it refreshes plan.openGates instead, so
+ *  the action log names every gate the send is about to abort.
+ *
+ *  What stays open is the race the host alone can close: a gate the host
+ *  raises after its last frame reached us and before our dispatch reaches
+ *  it. The protocol has no conditional dispatch, so such a gate is
+ *  aborted without a refusal. */
+export function recheckGates(planned: { plan: PromptPlan; chatTracker: ChannelTracker<ChatState> }): void {
+  const { plan, chatTracker } = planned;
+  if (!guardsMode(plan.mode)) return;
+  const elsewhere = (plan.openGates ?? []).filter((g) => g.chat !== plan.chatUri);
+  const now = [...collectOpenGates(chatTracker.state, plan.chatUri), ...elsewhere];
+  const unreadable = plan.unreadableChats ?? [];
+  if ((now.length || unreadable.length) && plan.gatePolicy !== "abort") throw new GateOpenError(plan.sessionUri, plan.mode, now, unreadable);
+  if (now.length) plan.openGates = now; else delete plan.openGates;
+}
+
+/** After an --abort-gate dispatch: which of the named gates it closed,
+ *  which a client answered instead, and which are still open. */
+export async function observeAbortedGates(client: AhpClient, planned: { plan: PromptPlan; chatTracker: ChannelTracker<ChatState> }, timeoutMs = 5000): Promise<{ closed: OpenGate[]; answered: OpenGate[]; open: OpenGate[] }> {
+  return closedGates(client, planned.plan.openGates ?? [], planned.plan.chatUri, planned.chatTracker, timeoutMs, planned.plan.clientAnswered);
+}
+
+/** The CLI's verify window for one send. Mutable so a test need not wait it out. */
+export const SEND_TIMING = { verifyMs: 15_000 };
+
+/** Does the action log's own record settle a dispatch the verify window did
+ *  not? A steer's message can be taken without ever showing in chat state,
+ *  but the gate it aborted is on record (`abortedGate`): the host acted on
+ *  the dispatch, so its outcome is not unknown (D-0808). Steer only: under
+ *  stop-and-send our own cancel closes the gate, which says nothing about
+ *  the message sent after it. A refusal by the host always stands. */
+export function settledByAbort(result: DispatchResult, abortedGate: unknown): boolean {
+  return result.mode === "steer" && result.sent && !result.verified && result.rejection === undefined && typeof abortedGate === "string" && abortedGate !== "";
 }
 
 export interface DispatchResult {

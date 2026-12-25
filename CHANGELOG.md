@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+### Gate guard follow-on: ticket binding, unreadable chats, timeout class
+
+- **`--abort-gate` is part of the ticket** for `send`, `steer` and
+  `prompt`. A ticket minted without it is refused when the flag is given,
+  and the reverse; neither spends the ticket. Steer and stop-and-send
+  tickets minted by `send`/`steer` before this change no longer verify
+  (re-mint). Queue and immediate tickets are unchanged.
+- **An unreadable chat refuses**. Steer and stop-and-send used to
+  warn and proceed when a chat of the session could not be read and the
+  host listed no gate on it. They now refuse with `gate-open`, naming the
+  chat in `unreadableChats`; `--abort-gate` proceeds, and the log records
+  the chat with `abortGate: "none seen"`.
+- **A steer that aborted its gate no longer reports `timeout`.** With
+  `abortedGate` on record the send succeeds as `settledBy:
+  "aborted-gate"`, certainty `reported`. A gate another client answered
+  in the meantime is now logged as `gateAnswered`, not `abortedGate`, and
+  does not count.
+- **Result confirmations are guarded**. A tool result awaiting
+  confirmation now refuses a guarded send like any other gate. Only the
+  guard sees them; `gates`, `answer` and `attend` are unchanged.
+
+### Gate guard: a send that would abort an open gate is refused
+
+- **`prompt`/`send`/`steer` in `--mode steer` or `stop-and-send`**
+  refuse (`gate-open`) while any chat of the session holds an open
+  gate. The refusal names the gate, spends no ticket, dispatches
+  nothing, and is logged with `refusedGate`. Dry-run still mints and
+  shows the gate. `planPrompt` applies the guard by default, so
+  `exec`, `spawn-send` and `serve-mcp` are covered too.
+- **`--abort-gate`** proceeds. The action log names the gate on the
+  intent line (`abortGate`) and what became of it on the outcome line
+  (`abortedGate` / `gateStillOpen`). A usage error in any other mode;
+  `serve-mcp` has no equivalent.
+- **`immediate`** already refused over a running turn; with a gate open
+  the refusal is now `gate-open` and names it. **`queue`** (the `steer`
+  verb's default) is unchanged.
+- **`prompt`** in a guarded mode consumes its ticket after the plan
+  instead of before it, so a gate refusal leaves it unspent.
+
+### Envelope mint on a fresh state directory
+
+- **`envelope mint` creates the state directory when it does not exist
+  yet.** Minting into a brand-new state home used to fail with ENOENT on
+  the ticket secret; the mint path now creates the directory (0700)
+  before writing the secret (0600), like every other mint command.
+
 ### Attend read bounds
 
 - **The attend cycle's read path is bounded at every layer.** One

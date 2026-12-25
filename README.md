@@ -81,7 +81,7 @@ the human text goes to stderr. A failure prints
 set — never extend it without updating this list and the code in the
 same change (a test pins the two against each other):
 
-Error codes (fixed set): `usage`, `disconnected`, `gate-disabled`, `not-allowlisted`, `sha-mismatch`, `title-mismatch`, `host-error`, `host-refused`, `timeout`, `registration-failed`, `xdev-refused`, `core-unresolved`, `core-hash-mismatch`
+Error codes (fixed set): `usage`, `disconnected`, `gate-disabled`, `not-allowlisted`, `sha-mismatch`, `title-mismatch`, `host-error`, `host-refused`, `timeout`, `registration-failed`, `gate-open`, `xdev-refused`, `core-unresolved`, `core-hash-mismatch`
 
 `host-refused` is the host saying no: the request reached the host and
 came back as a JSON-RPC error response (the JSON form carries
@@ -96,6 +96,41 @@ instead of waiting out the verify window and reporting a bare
 timeout. (The human-readable form of an RPC error prints the host's
 sentence once; the JSON form keeps the exact composed message,
 `RPC error <code>:` prefix and all.)
+
+`gate-open` is the gate guard: a steer, stop-and-send, or immediate send
+was refused because it would abort an open gate (a pending tool
+confirmation, a tool result awaiting confirmation, or an unanswered input
+request), or because a chat of the session could not be read and so may
+hold one. Nothing was sent and no ticket was spent. The error carries
+`openGates` (kind, id, chat, turn, tool) and, when that is the reason,
+`unreadableChats`. The guard, per mode:
+
+| mode | with a gate open | `--abort-gate` |
+| --- | --- | --- |
+| `queue` | accepted; the gate survives | usage error (queue aborts nothing) |
+| `steer` | refused | proceeds, aborts the gate |
+| `stop-and-send` | refused | proceeds, aborts the gate |
+| `immediate` | refused | usage error (immediate never proceeds over a running turn) |
+
+Steer and stop-and-send look for gates on every chat of the session;
+immediate looks at the chat it sends to. The `steer` command defaults to
+`--mode queue`, so it needs `--mode steer` to steer. A `--dry-run` of a
+guarded send prints the open gate and still mints the ticket. Under
+`--abort-gate` the action log names the gate on the intent line
+(`abortGate`) and, once it is seen closed, on the outcome line
+(`abortedGate`, or `gateAnswered` if another client answered it first).
+The MCP tools `send_turn` and `queue_turn` refuse the same way and offer
+no override.
+
+The ticket covers `--abort-gate`. One minted without the flag is refused
+(`sha-mismatch`, unspent) when the flag is given, and the reverse, so pass
+it on the `--dry-run` that mints the ticket too.
+
+A steer that aborts a gate can be taken by the host without the message
+ever showing in chat state. When the verify window closes on one but the
+log recorded `abortedGate`, the send succeeds with `verified: false` and
+`settledBy: "aborted-gate"` (log certainty `reported`) instead of failing
+as `timeout`: it was dispatched, so do not resend it.
 
 ## MCP server: `serve-mcp`
 

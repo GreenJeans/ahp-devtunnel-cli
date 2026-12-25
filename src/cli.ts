@@ -33,7 +33,7 @@ import { readChangeFile, readChanges } from "./changes.js";
 import { loadTokens, saveTokens, freshAccessToken } from "./token-store.js";
 import { assertConnected, isDisconnected, setConnected, setDisconnected } from "./connection.js";
 import { loadWriteGate, type WriteGate } from "./capability.js";
-import { buildSimpleAttachment, CanaryError, dispatchPrompt, isSendMode, listCustomAgents, planPrompt, SEND_MODES, sha256Hex, type ModelSelection, type PromptPlan, type SendMode, type SimpleAttachment } from "./prompt.js";
+import { buildSimpleAttachment, CanaryError, dispatchPrompt, GateOpenError, isSendMode, listCustomAgents, observeAbortedGates, planPrompt, recheckGates, SEND_MODES, SEND_TIMING, settledByAbort, sha256Hex, type ModelSelection, type PromptPlan, type SendMode, type SimpleAttachment } from "./prompt.js";
 import { sessionReducer } from "@microsoft/agent-host-protocol";
 import { subscribeTracker } from "./tracker.js";
 import { runEventStream } from "./session-events.js";
@@ -57,8 +57,9 @@ import { formatWatchLine, runWatch, type WatchLine } from "./watch.js";
 import { DEFAULT_TERM_BYTES, DEFAULT_TERM_LINES, fetchTerminal, isTerminalUri, renderTerminal } from "./terminal.js";
 import type { EnrichCounts } from "./enrich.js";
 import { LANE_COMMANDS, runLaneCommand } from "./xdev/cli-xdev.js";
-import { assertExplicitTarget, assertNotLatched, assertTargetAllowed, assertUnambiguousPick, buildSendTicketEnvelope, canonicalJson, checkHostBoundTicket, declaredHostFor, EnvelopeRefusal, hostBoundPreimage, hostScopeOf, loadTargetPolicy, MUTATING_COMMANDS, sendTicketPreimage, type DeclaredHost, type HostBound, type TargetPolicy, type TargetRef } from "./envelope.js";
+import { assertExplicitTarget, assertNotLatched, assertTargetAllowed, assertUnambiguousPick, buildSendTicketEnvelope, canonicalJson, checkHostBoundTicket, declaredHostFor, EnvelopeRefusal, hostBoundPreimage, hostScopeOf, loadTargetPolicy, MUTATING_COMMANDS, promptTicketDomain, sendTicketPreimage, type DeclaredHost, type HostBound, type TargetPolicy, type TargetRef } from "./envelope.js";
 import { ActionAttempt, appendActionLog, type ActionResult } from "./action-log.js";
+import { canAbortGate, chatLabels, formatOpenGates, gateLabels, gateRefs, guardsMode } from "./gate-guard.js";
 import { DisconnectedError } from "./connection.js";
 import { CapabilityDeniedError } from "./capability.js";
 import { GateFilesError } from "./gate-files.js";
@@ -123,6 +124,9 @@ async function initClient(client: AhpClient, role?: string): Promise<unknown> {
   });
 }
 
+/** initClient with the clientId captured race-free (serve-mcp holds
+ *  several host connections at once; the module-global currentClientId
+ *  is one-shot-CLI state). */
 async function initClientWithId(client: AhpClient, role: string): Promise<string> {
   const clientId = `${CLIENT_ID_PREFIX}-${role}-${randomUUID()}`;
   await client.request("initialize", {
@@ -695,8 +699,8 @@ async function loadAttachment(rest: string[], live: boolean): Promise<{ attachme
 /** Tier 3 direct-drive: send one exact-text prompt to one allowlisted
  *  session. --dry-run resolves + canaries + prints the envelope and mints
  *  the ticket, sends nothing. Live requires --confirm-sha256 carrying a
- *  keyed ticket over the exact text (src/tickets.ts), the .write-enabled
- *  flag, and the session URI in .write-sessions. Prints hashes/counts
+ *  keyed ticket over the exact text and whether --abort-gate was given
+ *  (src/tickets.ts), the .write-enabled flag, and the session URI in .write-sessions. Prints hashes/counts
  *  only, never the text. */
 async function cmdPrompt(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
@@ -704,7 +708,7 @@ async function cmdPrompt(rest: string[], out: Output): Promise<void> {
   const sessionUri = arg("--session"), textFile = arg("--text-file");
   const dryRun = rest.includes("--dry-run"), confirmSha = arg("--confirm-sha256"), expectTitle = arg("--expect-title");
   if (!hasTarget(rest) || !sessionUri || !textFile || (dryRun === (confirmSha !== undefined))) {
-    throw usageError("Usage: ahp-devtunnel-cli prompt (--tunnel <name|id> | --url <ws(s)://host:port>) --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <ticket>) [--expect-title <title>] [--mode immediate|queue|steer|stop-and-send]", "prompt requires --tunnel or --url, --session, --text-file and exactly one of --dry-run / --confirm-sha256");
+    throw usageError("Usage: ahp-devtunnel-cli prompt (--tunnel <name|id> | --url <ws(s)://host:port>) --session <ahp-session:/…> --text-file <path> (--dry-run | --confirm-sha256 <ticket>) [--expect-title <title>] [--mode immediate|queue|steer|stop-and-send] [--abort-gate]", "prompt requires --tunnel or --url, --session, --text-file and exactly one of --dry-run / --confirm-sha256");
   }
   // prompt's ticket covers the text only; under a target policy every live
   // mutation must carry a host-bound ticket, which send has. Checked before
@@ -713,18 +717,34 @@ async function cmdPrompt(rest: string[], out: Output): Promise<void> {
   const host = await resolveHost(rest);
   const mode = parseModeArg(rest);
   if (mode instanceof Error) throw new CliError("usage", mode.message);
+  const abortGate = parseAbortGate(rest, mode);
   const connectorDir = stateDir();
   const { gate, sessionUris } = loadWriteGate(connectorDir);
   if (!sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
   if (!dryRun && !gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
   const text = await readCallerFile("--text-file", textFile);
   const textSha = sha256Hex(text);
-  if (!dryRun && confirmSha !== undefined) verifyAndConsumeTicket(connectorDir, confirmSha, "prompt", text, { what: "prompt ticket" });
+  // A guarded mode can still be refused by the gate guard, which reads the
+  // host: check the ticket now, consume it once the plan has passed. Queue
+  // is never guarded and consumes here.
+  const deferConsume = guardsMode(mode);
+  const ticketDomain = promptTicketDomain(abortGate);
+  if (!dryRun && confirmSha !== undefined) {
+    if (!deferConsume) verifyAndConsumeTicket(connectorDir, confirmSha, ticketDomain, text, { what: "prompt ticket" });
+    else {
+      verifyTicket(connectorDir, confirmSha, ticketDomain, text, { what: "prompt ticket" });
+      if (isTicketConsumed(connectorDir, confirmSha)) throw new CliError("sha-mismatch", "ticket already used — tickets are single-use; re-mint with --dry-run — aborting, nothing sent");
+    }
+  }
+  const ticketGate = (): { ticket?: string } => {
+    if (!dryRun && deferConsume && confirmSha !== undefined) verifyAndConsumeTicket(connectorDir, confirmSha, ticketDomain, text, { what: "prompt ticket" });
+    return {};
+  };
   const loaded = await loadAttachment(rest, !dryRun);
   if (attempt) { attempt.ticket = confirmSha ?? null; attempt.params = sendParams(rest, mode, loadModelSelection(rest), loaded?.attachSha); }
-  const result = await runPromptFlow(out, { host, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest), mode });
+  const result = await runPromptFlow(out, { host, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model: loadModelSelection(rest), agent: loadAgentArg(rest), mode, abortGate, ticketGate });
   if (dryRun) {
-    const ticket = mintTicket(connectorDir, "prompt", text);
+    const ticket = mintTicket(connectorDir, ticketDomain, text);
     out.line(`ticket: ${ticket}`);
     out.result({ ...result, ticket });
   } else out.result(result);
@@ -738,6 +758,14 @@ function parseModeArg(rest: string[]): SendMode | Error {
   const v = rest[rest.indexOf("--mode") + 1];
   if (isSendMode(v)) return v;
   return new Error(`invalid --mode: ${v ?? "(missing)"} (expected ${SEND_MODES.join("|")})`);
+}
+/** --abort-gate: proceed over an open gate, aborting it. Only steer and
+ *  stop-and-send can, so on any other mode it is an error rather than a
+ *  flag that quietly does nothing (`steer` itself defaults to queue). */
+function parseAbortGate(rest: string[], mode: SendMode): boolean {
+  if (!rest.includes("--abort-gate")) return false;
+  if (!canAbortGate(mode)) throw new CliError("usage", `--abort-gate applies to --mode steer or stop-and-send only; this run is --mode ${mode}, which ${mode === "queue" ? "never aborts a gate" : "never proceeds over a running turn"} — aborting, nothing sent`);
+  return true;
 }
 /** Archive (or --unarchive) one existing session. Ticket hash =
  *  sha256("<archive|unarchive>\n<sessionUri>"). --dry-run resolves +
@@ -840,10 +868,13 @@ function loadAgentArg(rest: string[]): string | undefined {
  *  consumes the supplied ticket — after the read-only canary, before any
  *  dispatch, so an unverified ticket never dispatches.
  *  Returns the --json result object; failures throw CliError/CanaryError. */
-async function runPromptFlow(out: Output, opts: { host: HostSel; sessionUri: string; text: string; textSha: string; expectTitle?: string; dryRun: boolean; gate?: WriteGate; attachments?: SimpleAttachment[]; attachSha?: string; model?: ModelSelection; agent?: string; mode?: SendMode; ticketGate?: (plan: PromptPlan) => { ticket?: string } }): Promise<Record<string, unknown>> {
-  const { host, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments, attachSha, model, agent, mode } = opts;
+async function runPromptFlow(out: Output, opts: { host: HostSel; sessionUri: string; text: string; textSha: string; expectTitle?: string; dryRun: boolean; gate?: WriteGate; attachments?: SimpleAttachment[]; attachSha?: string; model?: ModelSelection; agent?: string; mode?: SendMode; abortGate?: boolean; ticketGate?: (plan: PromptPlan) => { ticket?: string } }): Promise<Record<string, unknown>> {
+  const { host, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments, attachSha, model, agent, mode, abortGate } = opts;
+  const note = (params: Record<string, string>) => { if (attempt) attempt.params = { ...attempt.params, ...params }; };
+  // A gate refusal is logged with what it protected.
+  const noteRefusal = (e: unknown): void => { if (e instanceof GateOpenError) note(e.logParams()); };
   return withHost(host, gate, async (client, tunnel) => {
-    const planned = await planPrompt(client, { sessionUri, text, expectTitle, attachments, model, agent, mode });
+    const planned = await planPrompt(client, { sessionUri, text, expectTitle, attachments, model, agent, mode, gatePolicy: abortGate ? "abort" : dryRun ? "report" : "refuse" }).catch((e: unknown) => { noteRefusal(e); throw e; });
     const agentNote = planned.plan.agent ? ` agent=${planned.plan.agent.name} (${planned.plan.agent.uri})${planned.plan.agent.model ? ` agentModelPin=${planned.plan.agent.model}` : ""}` : "";
     const { plan } = planned;
     const modeNote = ` mode=${plan.mode}${plan.pendingId ? ` pendingId=${plan.pendingId}` : ""}${plan.cancelTurnId ? ` cancelsTurn=${plan.cancelTurnId}` : ""}`;
@@ -855,7 +886,21 @@ async function runPromptFlow(out: Output, opts: { host: HostSel; sessionUri: str
       model: modelJson(model),
       ...(plan.agent ? { agent: { name: plan.agent.name, uri: plan.agent.uri, ...(plan.agent.model ? { modelPin: plan.agent.model } : {}) } } : {}),
       ...(attachSha ? { attachSha256: attachSha, attachChars } : {}),
+      ...(plan.openGates ? { openGates: gateRefs(plan.openGates) } : {}),
+      ...(plan.unreadableChats ? { unreadableChats: plan.unreadableChats } : {}),
+      ...(plan.openGates || plan.unreadableChats ? { gateGuard: !abortGate ? "live-refuses" : plan.openGates ? "will-abort" : "may-abort" } : {}),
     };
+    if (plan.unreadableChats) out.err(`gate guard could not read ${plan.unreadableChats.length} chat(s) of this session (${chatLabels(plan.unreadableChats)}), so a gate there cannot be ruled out: ${abortGate ? `--abort-gate proceeds and may abort one` : `a live ${plan.mode} will be REFUSED without --abort-gate`}`);
+    if (dryRun && plan.openGates) {
+      out.line(`OPEN GATE on this session (${plan.openGates.length}): ${abortGate ? `a live ${plan.mode} with --abort-gate WILL ABORT it` : `a live ${plan.mode} will be REFUSED without --abort-gate`}`);
+      for (const l of formatOpenGates(plan.openGates)) out.line(l);
+    }
+    // Last look at the live chat before the ticket is spent (no await from
+    // here to the dispatch).
+    if (!dryRun) {
+      try { recheckGates(planned); }
+      catch (e) { noteRefusal(e); await planned.chatTracker.close(); await planned.sessionTracker.close(); throw e; }
+    }
     // Send ticket gate: verify (live) or mint (dry-run) against the
     // planned envelope. A refusal throws here — after the read-only
     // canary, before any dispatch — and the gate files restore exactly
@@ -880,9 +925,30 @@ async function runPromptFlow(out: Output, opts: { host: HostSel; sessionUri: str
     }
     if (!gate) throw new Error("internal: dispatch requested without a write gate");
     gate.channels.add(planned.plan.chatUri); // canary passed: allow exactly this chat, this connection
+    if (abortGate) note({
+      abortGate: gateLabels(plan.openGates ?? []) || (plan.unreadableChats ? "none seen" : "none open"),
+      ...(plan.unreadableChats ? { unreadableChats: chatLabels(plan.unreadableChats) } : {}),
+    });
     attempt?.intent();
-    const result = await dispatchPrompt(client, planned, 15000, currentClientId);
+    const result = await dispatchPrompt(client, planned, SEND_TIMING.verifyMs, currentClientId);
     if (result.sent && result.verified) attempt?.verified();
+    // What became of the gates named above, whether or not the message
+    // itself verified: the log must say a gate was aborted.
+    if (abortGate && plan.openGates) {
+      const { closed, answered, open } = await observeAbortedGates(client, planned);
+      if (closed.length) note({ abortedGate: gateLabels(closed) });
+      if (answered.length) note({ gateAnswered: gateLabels(answered) });
+      if (open.length) note({ gateStillOpen: gateLabels(open) });
+      out.line(`gates: ${[closed.length ? `aborted ${gateLabels(closed)}` : "", answered.length ? `answered by another client ${gateLabels(answered)}` : "", open.length ? `still open ${gateLabels(open)}` : ""].filter(Boolean).join("; ")}`);
+      head.abortedGates = gateRefs(closed);
+      if (answered.length) head.gatesAnswered = gateRefs(answered);
+      if (open.length) head.gatesStillOpen = gateRefs(open);
+    }
+    // The window closed with no read-back: this dispatch's own log record
+    // may still say what happened. If it does, the outcome is what it
+    // records — dispatched, certainty "reported" — never UNKNOWN.
+    const byAbort = settledByAbort(result, attempt?.params.abortedGate);
+    if (byAbort) attempt?.accepted();
     const cancel = result.cancelledTurnId ? { cancelledTurnId: result.cancelledTurnId, cancelCleared: result.cancelCleared } : {};
     if (result.cancelledTurnId) out.line(`cancel turnId=${result.cancelledTurnId} cleared=${result.cancelCleared}`);
     let failure: CliError | undefined;
@@ -894,9 +960,9 @@ async function runPromptFlow(out: Output, opts: { host: HostSel; sessionUri: str
         : new CliError("timeout", `stop-and-send: cancel of turn ${result.cancelledTurnId} did not clear in time — message NOT sent; cancel outcome UNKNOWN, do not retry without explicit approval`);
     } else {
       const idLabel = result.mode === "queue" || result.mode === "steer" ? "pendingId" : "turnId";
-      out.line(`dispatched mode=${result.mode} ${idLabel}=${result.turnId} clientSeq=${result.clientSeq} verified=${result.verified}${result.rejection !== undefined ? ` rejected=${JSON.stringify(result.rejection)}` : ""}`);
-      dispatched = { mode: result.mode, sent: true, [idLabel]: result.turnId, clientSeq: result.clientSeq, verified: result.verified, ...(result.rejection !== undefined ? { rejection: result.rejection } : {}), ...cancel };
-      if (!result.verified) failure = result.rejection !== undefined
+      out.line(`dispatched mode=${result.mode} ${idLabel}=${result.turnId} clientSeq=${result.clientSeq} verified=${result.verified}${byAbort ? ` settledBy=aborted-gate (the host aborted ${attempt?.params.abortedGate}; the message was not read back — do not resend)` : ""}${result.rejection !== undefined ? ` rejected=${JSON.stringify(result.rejection)}` : ""}`);
+      dispatched = { mode: result.mode, sent: true, [idLabel]: result.turnId, clientSeq: result.clientSeq, verified: result.verified, ...(byAbort ? { settledBy: "aborted-gate" } : {}), ...(result.rejection !== undefined ? { rejection: result.rejection } : {}), ...cancel };
+      if (!result.verified && !byAbort) failure = result.rejection !== undefined
         ? new CliError("host-refused", `host refused the dispatch: ${result.rejection}`)
         : new CliError("timeout", "verify timeout: outcome UNKNOWN — do not retry without explicit approval");
     }
@@ -928,7 +994,7 @@ async function afterGates<T extends Record<string, unknown>>(out: Output, dryRun
  *  verify → gates off (always, via withWriteGateFiles finally). The ticket
  *  is a keyed ticket (src/tickets.ts) over the full send envelope
  *  (envelope.ts: host scope, session, text hash, attachments, mode, agent,
- *  model, cancelled turn); --dry-run plans the send and mints it, the live
+ *  model, cancelled turn, --abort-gate); --dry-run plans the send and mints it, the live
  *  run verifies and consumes it against its own plan before dispatching.
  *  This command removes mechanics, not approval. --dry-run stops after the
  *  canary envelope and never opens gate files or a writeGate. */
@@ -944,6 +1010,7 @@ async function cmdSend(rest: string[], out: Output): Promise<void> {
   const host = await resolveHost(rest);
   const mode = parseModeArg(rest);
   if (mode instanceof Error) throw new CliError("usage", `${mode.message} — aborting, nothing sent, no gate files touched`);
+  const abortGate = parseAbortGate(rest, mode);
   const text = await readCallerFile("--text-file", textFile);
   const textSha = sha256Hex(text);
   if (attempt) attempt.ticket = ticketSha ?? null;
@@ -959,7 +1026,7 @@ async function cmdSend(rest: string[], out: Output): Promise<void> {
     const preimage = sendTicketPreimage(buildSendTicketEnvelope({
       hostScope: bound.hostScope, sessionUri, textSha256: textSha,
       attachments: loaded ? [{ label: loaded.attachment.label, sha256: loaded.attachSha }] : [],
-      mode: plan.mode, agent: plan.agent, model, cancelTurnId: plan.cancelTurnId,
+      mode: plan.mode, agent: plan.agent, model, cancelTurnId: plan.cancelTurnId, abortGate: plan.gatePolicy === "abort",
     }));
     if (dryRun) {
       if (ticketSha !== undefined) verifyTicket(connectorDir, ticketSha, "send", preimage, { what: "send ticket" });
@@ -971,7 +1038,7 @@ async function cmdSend(rest: string[], out: Output): Promise<void> {
     return {};
   };
   const result = await afterGates(out, dryRun, GATES_OFF_SEND, () => withSendGate(connectorDir, sessionUri, dryRun, (gate) =>
-    runPromptFlow(out, { host, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model, agent: loadAgentArg(rest), mode, ticketGate })));
+    runPromptFlow(out, { host, sessionUri, text, textSha, expectTitle, dryRun, gate, attachments: loaded ? [loaded.attachment] : undefined, attachSha: loaded?.attachSha, model, agent: loadAgentArg(rest), mode, abortGate, ticketGate })));
   out.result(dryRun ? { ...result, ...bound } : result);
 }
 /** Apply the label as the session's native title in the spawn act, then
@@ -3254,7 +3321,7 @@ async function dispatch(cmd: string | undefined, rest: string[], out: Output): P
  *  from the stage reached); before it, the CLI's own refusals (envelope,
  *  flags, gates, allowlist, tickets, kill switch, canary) are "refused",
  *  anything else (host/transport failures) is "error". */
-const REFUSAL_CODES = new Set(["usage", "disconnected", "gate-disabled", "not-allowlisted", "sha-mismatch", "title-mismatch", "host-refused"]);
+const REFUSAL_CODES = new Set(["usage", "disconnected", "gate-disabled", "not-allowlisted", "sha-mismatch", "title-mismatch", "host-refused", "gate-open"]);
 function outcomeOf(e: unknown, a: ActionAttempt): ActionResult {
   // A host refusal (an RpcError response) is a refusal at any stage:
   // the host declined the request, so nothing was mutated by it.

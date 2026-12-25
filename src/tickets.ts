@@ -20,7 +20,7 @@
  *    payload the live run is about to execute (per-command preimages;
  *    for `send`, the full envelope in envelope.ts). Any field that
  *    differs — host, session, text, mode, agent, model, attachments,
- *    the cancelled turn — fails verification.
+ *    the cancelled turn, --abort-gate — fails verification.
  *  - single-use: a verified live ticket is consumed (its sha256 is
  *    recorded as a per-digest file under `consumed/` in the state dir,
  *    created exclusively) and can never verify again. The exclusive
@@ -32,8 +32,8 @@
  *  - no legacy fallback: a bare 64-hex (legacy) ticket is refused as
  *    an unkeyed legacy ticket, never accepted.
  *
- *  The domain string separates ticket classes (send, prompt, answer,
- *  archive, spawn, spawn-send, host-bound) so a ticket minted for one
+ *  The domain string separates ticket classes (send, prompt,
+ *  prompt-abort-gate, answer, archive, spawn, spawn-send, host-bound) so a ticket minted for one
  *  command can never verify for another, even over an identical
  *  preimage.
  *
@@ -77,6 +77,7 @@ export function ticketSecret(dir: string, create: boolean): Buffer {
   if (!create) {
     throw new CliError("sha-mismatch", `ticket mismatch (no ticket secret in ${dir} — a ticket verifies only under the secret that minted it) — re-mint with --dry-run`);
   }
+  mkdirSync(dir, { recursive: true, mode: STATE_DIR_MODE });
   const secret = randomBytes(32);
   try {
     writeFileSync(path, `${secret.toString("hex")}\n`, { mode: STATE_FILE_MODE, flag: "wx" });
