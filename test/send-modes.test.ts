@@ -55,8 +55,8 @@ test("modeGateReason: stop-and-send requires a turn in flight", () => {
 
 const dispatchMsg = (channel: string, type: string) => ({ jsonrpc: "2.0", method: "dispatchAction", params: { channel, clientSeq: 1, action: { type } } });
 
-test("WRITE tier allows exactly the send, archive, gate-answer, toggle, publish, and queue action types under gate", () => {
-  assert.deepEqual([...WRITE_ACTION_TYPES].sort(), ["chat/draftChanged", "chat/inputCompleted", "chat/pendingMessageRemoved", "chat/pendingMessageSet", "chat/queuedMessagesReordered", "chat/toolCallConfirmed", "chat/turnCancelled", "chat/turnStarted", "session/activeClientSet", "session/customizationToggled", "session/isArchivedChanged", "session/isReadChanged", "session/titleChanged"]);
+test("WRITE tier allows exactly the send, archive, gate-answer, toggle, publish, queue, and resume action types under gate", () => {
+  assert.deepEqual([...WRITE_ACTION_TYPES].sort(), ["chat/draftChanged", "chat/inputCompleted", "chat/pendingMessageRemoved", "chat/pendingMessageSet", "chat/queuedMessagesReordered", "chat/toolCallConfirmed", "chat/turnCancelled", "chat/turnResume", "chat/turnStarted", "session/activeClientSet", "session/customizationToggled", "session/isArchivedChanged", "session/isReadChanged", "session/titleChanged"]);
   const gate: WriteGate = { enabled: true, channels: new Set(["ahp-chat:/c1"]) };
   for (const type of WRITE_ACTION_TYPES) assert.doesNotThrow(() => assertAllowed(dispatchMsg("ahp-chat:/c1", type), gate));
 });

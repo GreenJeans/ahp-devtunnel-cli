@@ -69,6 +69,7 @@ import { runRootFollower, type FollowConnection } from "./attend-follow.js";
 import { buildCreateSessionParams, labelOfSpec, parseSpawnSpec, type SpawnSpec } from "./spawn-spec.js";
 export { buildCreateSessionParams, labelOfSpec, parseSpawnSpec, type SpawnSpec } from "./spawn-spec.js";
 import { composeStatus, formatDwell, loadTracking, mapLimit, mergeEnumeration, observeSession, saveTracking, trackingKey, type ComposedStatus, type EnumeratedSession, type TrackedSession } from "./session-status.js";
+import { dispatchResume, mintResumeTicket, planResume, recheckResume, resumeTicketPreimage, type ResumeTicketEnvelope } from "./resume.js";
 import { cancelTicketPreimage, dispatchCancel, mintCancelTicket, planCancel, type CancelTicketEnvelope } from "./cancel.js";
 import { McpCore } from "./mcp/core.js";
 import { McpContext, type HostConfig, type HostConnection } from "./mcp/context.js";
@@ -2876,6 +2877,71 @@ function formatBlockedRow(r: SessionRow, now: Date): string {
   const w = r.waiting!;
   return `${statusGlyph({ ahpStatus: r.status ?? "unknown", isRead: true, isArchived: false })} blocked ${r.uri} dwell=${formatDwell(w.since, now)} (${w.sinceSource}) kind=${w.kind} gate=${w.gateId} answerer=${w.answerer}${w.answererBasis === "policy" ? "(policy)" : ""} turn=${w.turnId}${w.pendingGates > 1 ? ` gates=${w.pendingGates}` : ""} status=${r.status} statusSince=${r.statusSince} lastTurnAt=${r.lastTurnAt ?? "-"} ${buildTag(r)} title=${JSON.stringify(r.title ?? "")}`;
 }
+/** Run a session's failed turn again (WRITE tier; src/resume.ts).
+ *  Answer's gate shape: the session allowlist is checked before any network
+ *  I/O; live, connect with a closed write gate → canary → raise
+ *  `.write-enabled` → re-check → ticket verified and consumed → open the
+ *  gate for exactly the chat → dispatch once → `.write-enabled` removed.
+ *  The ticket names the turn, and only the host knows which turn failed, so
+ *  (as send's does for the turn it cancels) it is checked against this
+ *  run's own plan: after the read-only canary, before any dispatch. */
+async function cmdResume(rest: string[], out: Output): Promise<void> {
+  gateHostCommands();
+  const arg = argOf(rest);
+  const sessionUri = arg("--session"), ticketSha = arg("--ticket-sha256");
+  const dryRun = rest.includes("--dry-run");
+  if (!hasTarget(rest) || !sessionUri || (!dryRun && !ticketSha)) {
+    throw usageError(`Usage: ${COMMANDS["resume"].usage}`, "resume requires --tunnel or --url, --session and --ticket-sha256 (live runs; --dry-run mints the ticket)");
+  }
+  const host = await resolveHost(rest);
+  const connectorDir = stateDir();
+  if (attempt) attempt.ticket = ticketSha ?? null;
+  if (!loadWriteGate(connectorDir).sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
+  // Closed until the canary passes and .write-enabled is up; the transport
+  // reads this object on every frame.
+  const writeGate: WriteGate = { enabled: false, channels: new Set<string>() };
+  const result = await afterGates(out, dryRun, GATES_OFF_SPAWN, () => withHost(host, writeGate, async (client, tunnel) => {
+    const planned = await planResume(client, { sessionUri });
+    try {
+      const { plan } = planned;
+      if (attempt) attempt.params = { turnId: plan.turnId };
+      const envelope: ResumeTicketEnvelope = { v: 1, command: "resume", hostScope: scopeOf(host), sessionUri, turnId: plan.turnId };
+      if (dryRun && ticketSha !== undefined) verifyTicket(connectorDir, ticketSha, "resume", resumeTicketPreimage(envelope), { what: "resume ticket" });
+      const ticket = dryRun ? (ticketSha ?? mintResumeTicket(connectorDir, envelope)) : ticketSha as string;
+      out.line(`Host: ${tunnel.name} (${tunnel.tunnelId}) session=${sessionUri} chat=${plan.chatUri} turnId=${plan.turnId} ticketSha256=${ticket}`);
+      const head = { dryRun, host: tunnel.name, tunnelId: tunnel.tunnelId, session: sessionUri, chat: plan.chatUri, turnId: plan.turnId, hostScope: envelope.hostScope, ticketSha256: ticket };
+      if (dryRun) {
+        const env = { channel: plan.chatUri, action: plan.action };
+        if (!out.json) { console.log(JSON.stringify(env, null, 2)); console.log("dry-run: nothing dispatched"); }
+        else out.err("dry-run: nothing dispatched");
+        return { ...head, envelope: env, ticket };
+      }
+      return await withWriteFlag(connectorDir, async () => {
+        const files = loadWriteGate(connectorDir);
+        if (!files.gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
+        if (!files.sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
+        // Last look before the ticket is spent (no await from here to the dispatch).
+        recheckResume(planned);
+        verifyAndConsumeTicket(connectorDir, ticket, "resume", resumeTicketPreimage(envelope), { what: "resume ticket" });
+        writeGate.enabled = true; writeGate.channels.add(plan.chatUri); // canary passed: exactly this chat, this connection
+        let r: Awaited<ReturnType<typeof dispatchResume>>;
+        attempt?.intent();
+        try { r = await dispatchResume(client, planned, 15000, currentClientId); }
+        finally { writeGate.enabled = false; writeGate.channels.clear(); }
+        if (r.verified) attempt?.verified();
+        out.line(`dispatched ${plan.action.type} clientSeq=${r.clientSeq} verified=${r.verified}${r.rejection !== undefined ? ` rejected=${JSON.stringify(r.rejection)}` : ""}`);
+        const dispatched = { type: plan.action.type, clientSeq: r.clientSeq, verified: r.verified, ...(r.rejection !== undefined ? { rejection: r.rejection } : {}) };
+        if (!r.verified) throw r.rejection !== undefined
+          ? new CliError("host-refused", `host refused the resume dispatch: ${r.rejection}`, { extra: { ...head, dispatched } })
+          : new CliError("timeout", "verify timeout: outcome UNKNOWN — do not retry without explicit approval", { extra: { ...head, dispatched } });
+        return { ...head, dispatched };
+      });
+    } finally {
+      await planned.chatTracker.close().catch(() => {}); await planned.sessionTracker.close().catch(() => {});
+    }
+  }));
+  out.result(result);
+}
 /** Answer one open gate (WRITE tier): approve/deny a tool call pending
  *  confirmation (`chat/toolCallConfirmed`) or complete an input request
  *  (`chat/inputCompleted`), from a ticketed answer file.
@@ -3486,6 +3552,7 @@ async function runCommand(cmd: string, rest: string[], out: Output): Promise<voi
   if (cmd === "dispose") return cmdDispose(rest, out);
   if (cmd === "unqueue") return cmdUnqueue(rest, out);
   if (cmd === "cancel") return cmdCancel(rest, out);
+  if (cmd === "resume") return cmdResume(rest, out);
   if (cmd === "serve-mcp") return cmdServeMcp(rest);
   if (cmd === "mark-read") return cmdMarkRead(rest, out);
   if (cmd === "draft") return cmdDraft(rest, out);

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### `resume`: run a failed turn again
+
+- **`resume --session <uri>`** dispatches `chat/turnResume` for a
+  session's failed turn. A turn that ended in a resumable error (a
+  provider limit) holds every message queued behind it, and sending
+  another never moves the queue; until now nothing here could.
+- The failed turn is read from chat state, never passed in. `--dry-run`
+  mints a keyed ticket in a new `resume` domain over the host scope,
+  session and exact turn id; the live run consumes it with
+  `--ticket-sha256`, under `answer`'s gates.
+- Verified by the host's echo of the dispatch: the turn was reopened, not
+  that it ended well.
+
 ### `serve-mcp`: a message that was never sent no longer reports UNKNOWN
 
 - **`send_turn` reports `outcome: "NOT-SENT"`** when `stop-and-send`

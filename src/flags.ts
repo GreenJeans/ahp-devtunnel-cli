@@ -259,6 +259,11 @@ export const COMMANDS: Record<string, CommandFlags> = {
     usage: `ahp-devtunnel-cli cancel ${TGT} --session <ahp-session:/…> [--turn <turnId>] (--dry-run | --confirm-sha256 <ticket>) [--json]`,
     notes: "WRITE tier. Cancel the session's in-flight turn via chat/turnCancelled and send nothing after it (stop-and-send is the composed form). --dry-run resolves the active turn when --turn is omitted and mints a keyed ticket in the cancel domain over the envelope (host scope, session, exact turn id); a live run whose active turn has moved on refuses in the canary. Gates: the ticket, the write flag, and the session allowlist; verified by reading the active turn back. A host refusal settles as host-refused with the host's reason.",
   },
+  resume: {
+    values: [...HOST, "--session", "--ticket-sha256"], bools: ["--dry-run", "--json"],
+    usage: `ahp-devtunnel-cli resume ${TGT} --session <ahp-session:/…> --ticket-sha256 <ticket> [--dry-run] [--json]`,
+    notes: "WRITE tier. Run a session's failed turn again via chat/turnResume, adding no message. A turn that ended in a resumable error (a provider limit) holds every message queued behind it, and another send only joins that queue; this is what lets it go. The failed turn is read from the session's default chat, never passed in: it must be the latest turn, in error, with a resumable error last, and no turn in flight — anything else refuses in the canary. Gates, as answer's: keyed ticket in the resume domain over the envelope (host scope, session, exact turn id), the session allowlist, and .write-enabled raised for this one call; a live run that finds a different failed turn than the ticket names is refused with the ticket unspent. Verified by the host's echo of this dispatch: the turn was reopened, not that it ended well — if the limit still stands it fails again and the queue stays held, so read state afterwards. A host refusal settles as host-refused with the host's reason. Mint the ticket with --dry-run.",
+  },
   "serve-mcp": {
     values: [...HOST, "--seat", "--hosts-file", "--lifecycle-file"], bools: [],
     usage: `ahp-devtunnel-cli serve-mcp --seat <seat> (${TGT} | --hosts-file <path>) [--lifecycle-file <path>] [--wire <file>]`,
@@ -310,7 +315,7 @@ export const COMMANDS: Record<string, CommandFlags> = {
  *  verb can never silently vanish from help. */
 export const COMMAND_GROUPS: readonly { name: string; commands: readonly string[] }[] = [
   { name: "Sessions", commands: ["state", "sessions", "export", "archive", "toggle", "publish", "dispose", "dispose-chat", "mark-read"] },
-  { name: "Turns", commands: ["prompt", "send", "steer", "cancel", "unqueue", "reorder", "draft", "spawn", "spawn-send", "exec", "wait", "watch"] },
+  { name: "Turns", commands: ["prompt", "send", "steer", "cancel", "resume", "unqueue", "reorder", "draft", "spawn", "spawn-send", "exec", "wait", "watch"] },
   { name: "Answering", commands: ["gates", "answer", "attend"] },
   { name: "Harness", commands: ["models", "agents", "customizations", "changes", "files", "read", "fanout", "term", "events", "registry-advance", "resolve", "automations"] },
   { name: "Hosts", commands: ["serve-mcp", "envelope", "auth", "hosts", "probe", "sync", "enrich", "health", "bind-token", "connect", "disconnect", "connection"] },
