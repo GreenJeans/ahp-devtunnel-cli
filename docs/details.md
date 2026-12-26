@@ -33,7 +33,7 @@ Three tiers, enforced in the transport `send` path:
 | Tier | Methods | Gate |
 |---|---|---|
 | READ (default) | `initialize`, `reconnect`, `ping`, `subscribe`, `unsubscribe`, `listSessions`, `fetchTurns`, `resourceRead` | none |
-| WRITE | `dispatchAction` carrying only `chat/turnStarted`, `chat/pendingMessageSet` (queue/steer), `chat/turnCancelled` (stop-and-send), `session/isArchivedChanged` (archive), `chat/inputCompleted` or `chat/toolCallConfirmed` (answer) | flag file + session allowlist + per-connection exact target URI + canary + keyed ticket (over the exact text, the archive direction + session URI, or host scope + session + gate id + exact answer) |
+| WRITE | `dispatchAction` carrying only `chat/turnStarted`, `chat/pendingMessageSet` (queue/steer), `chat/turnCancelled` (stop-and-send), `session/isArchivedChanged` (archive), `chat/inputCompleted` or `chat/toolCallConfirmed` (answer), `chat/turnResume` (resume) | flag file + session allowlist + per-connection exact target URI + canary + keyed ticket (over the exact text, the archive direction + session URI, or host scope + session + gate id + exact answer) |
 | SPAWN | `createSession`, `createChat` | flag file + exact client-minted URIs + keyed ticket over the spawn spec |
 
 - `send` folds the whole dance into one call: opens the gate files, runs a
@@ -333,6 +333,8 @@ archive --tunnel <id> --session <uri> [--unarchive] (--dry-run | --confirm-sha25
 spawn --tunnel <id> --spec-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--dry-run]
 spawn-send --tunnel <id> --spec-file <path> --text-file <path> --ticket-sha256 <ticket> [--confirm-sha256 <host-bound ticket>] [--timeout-ms <ms>] [--attach-file <path> --attach-sha256 <hex>] [--model <id> [--effort <level>]] [--dry-run]
 answer --tunnel <id> --session <uri> --gate <id> --answer-file <path> --ticket-sha256 <ticket> [--dry-run]
+resume --tunnel <id> --session <uri> --ticket-sha256 <ticket> [--dry-run]
+                                             # run the failed turn again (see "A queue held behind a failed turn")
 bind-token --url <ws(s)://host:port> --token-file <path> [--allow-host-mismatch]
                                              # bind a token file to one host origin (no connection made)
 connect | disconnect | connection            # kill-switch
@@ -541,6 +543,7 @@ Schemas (`?` = present only when applicable; `T|null` = may be null):
 | `spawn` | `{ dryRun: boolean, host, tunnelId, create: { channel, provider?, workingDirectories?, config?: object }, specSha256: string, build: Build\|null }` + dry-run: `hostScope: string, confirmSha256: string` · live: `created: { session: string, provider: string\|null, status: number\|null }, ledger: string\|null, gatesOff: true` |
 | `spawn-send` | `{ dryRun: boolean, host, tunnelId, create, textSha256: string, chars: number, model: {id, effort?}\|null, agent: string\|null, attachSha256?: string, build: Build\|null }` + dry-run: `hostScope: string, confirmSha256: string` · live: `ledger: string\|null, createdChat?: string, session, chat, turnId: string, verified: boolean, settled: { status: string, timedOut: boolean }, gatesOff: true` |
 | `answer` | `{ dryRun: boolean, hostScope: string, session, gate: string, gateKind: "input"\|"tool-confirmation", answerSha256: string, ticketSha256: string }` + dry-run: `envelope: { channel: null, action }` (no host contacted; channel and tool `turnId` are resolved live) · live: `host, tunnelId, chat: string, turnId: string, dispatched: { type, clientSeq: number, verified: boolean, resolution: string\|null }, gatesOff: true` |
+| `resume` | `{ dryRun: boolean, host, tunnelId, session, chat: string, turnId: string, hostScope: string, ticketSha256: string }` + dry-run: `envelope: { channel, action }, ticket: string` · live: `dispatched: { type, clientSeq: number, verified: boolean }, gatesOff: true` |
 
 `Build` = `{ name, record: string (registry file path), ahpdHost: string, ahpdHostSource: "override"\|"tunnel"\|"env"\|"config"\|"hostname", hostClass: "mac"\|"linux", written: boolean }`; live adds `expectedMin: number, estimated: boolean, unconditioned: boolean`. `null` = the spec had no `build` block (see "Build registration on spawn").
 `Breakdown` = `{ idle, in_progress, input_needed, error, unknown: number }`.
@@ -591,6 +594,7 @@ is approved by reading the dry-run print, not by the ticket.
 | `spawn-send` | `--ticket-sha256` | spec file UTF-8 string + `"\n"` + text file UTF-8 string (the spec carries `provider`, `workingDirectories`, `config`, and `agent`) |
 | `archive` | `--confirm-sha256` | `"<archive\|unarchive>\n<sessionUri>"` |
 | `answer` | `--ticket-sha256` | `"<hostScope>\n<sessionUri>\n<gateId>\n"` + answer file UTF-8 string; hostScope = `tunnel:<--tunnel as typed>` or the normalized `--url` (see [docs/gates.md](docs/gates.md)) |
+| `resume` | `--ticket-sha256` | canonical JSON of host scope, session, and the failed turn's id as this client read it |
 | `send` / `spawn` / `spawn-send` | `--confirm-sha256` (host-bound; optional, required under a target policy) | host scope + command + payload — see "Per-client safety envelope" |
 | `archive` (target policy present) | `--confirm-sha256` | `"<hostScope>\n<archive\|unarchive>\n<sessionUri>"` |
 | any of the above | `--attach-sha256` | attachment file UTF-8 string (separate hash, checked on live sends) |
@@ -686,6 +690,30 @@ outcome unknown — never blind-retry.
 
 `spawn-send` is unchanged: a freshly created session has no turn in
 flight, so it always sends `immediate`.
+
+## A queue held behind a failed turn
+
+When a turn ends in an error the host can resume (a provider limit, say),
+the host starts none of the chat's queued messages, and sending another
+only makes the queue longer. That stays so after the limit resets. The
+queue moves again only when the failed turn is run again:
+
+```sh
+ahp-devtunnel-cli resume --tunnel <id> --session <uri> --dry-run --json   # prints the turn and mints the ticket
+ahp-devtunnel-cli resume --tunnel <id> --session <uri> --ticket-sha256 <ticket> --json
+```
+
+`resume` dispatches `chat/turnResume` for the failed turn, which it reads
+from the session's default chat. No message is added: the host reopens the
+same turn, and once that turn ends well the queue drains in order. The
+session must be in `.write-sessions`; `.write-enabled` is raised for the
+one call. Nothing is sent, and no ticket spent, when a turn is in flight,
+when the latest turn did not end in a resumable error, or when it is not
+the turn the ticket names.
+
+`verified: true` means the host reopened the turn, not that it ended well.
+If the limit still stands the turn fails again and the queue stays held:
+read `state` afterwards, and mint a new ticket for another try.
 
 ## Watching a session
 

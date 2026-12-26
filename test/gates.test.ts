@@ -184,11 +184,11 @@ const ACCEPT = JSON.stringify({ response: "accept", answers: { "q-single": "opt-
 
 // ---- capability ----
 
-test("capability: exactly the gate-answer pair, the toggle/publish actions, the queue trio, and reorder were added to the WRITE tier", () => {
+test("capability: exactly the gate-answer pair, the toggle/publish actions, the queue trio, reorder, and resume were added to the WRITE tier", () => {
   const prior = ["chat/pendingMessageSet", "chat/turnCancelled", "chat/turnStarted", "session/isArchivedChanged", "session/titleChanged"];
   const added = [...WRITE_ACTION_TYPES].filter((t) => !prior.includes(t)).sort();
-  assert.deepEqual(added, ["chat/draftChanged", "chat/inputCompleted", "chat/pendingMessageRemoved", "chat/queuedMessagesReordered", "chat/toolCallConfirmed", "session/activeClientSet", "session/customizationToggled", "session/isReadChanged"]);
-  assert.equal(WRITE_ACTION_TYPES.size, prior.length + 8);
+  assert.deepEqual(added, ["chat/draftChanged", "chat/inputCompleted", "chat/pendingMessageRemoved", "chat/queuedMessagesReordered", "chat/toolCallConfirmed", "chat/turnResume", "session/activeClientSet", "session/customizationToggled", "session/isReadChanged"]);
+  assert.equal(WRITE_ACTION_TYPES.size, prior.length + 9);
   // Neighbouring client-dispatchable actions stay denied.
   const gate: WriteGate = { enabled: true, channels: new Set([C1]) };
   const msg = (type: string, channel = C1) => ({ jsonrpc: "2.0", method: "dispatchAction", params: { channel, clientSeq: 1, action: { type } } });

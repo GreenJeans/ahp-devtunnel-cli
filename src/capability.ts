@@ -50,9 +50,10 @@ export const WRITE_METHODS = new Set(["dispatchAction"]);
  *  session/isReadChanged (mark a session read/unread; src/mark-read.ts)
  *  and chat/draftChanged (set/clear a chat's host-held draft;
  *  src/draft.ts) and chat/queuedMessagesReordered (reorder a chat's
- *  pending queue; src/reorder.ts). Same gate
+ *  pending queue; src/reorder.ts) and chat/turnResume (run a chat's
+ *  failed turn again; src/resume.ts). Same gate
  *  for all: flag + exact target channel allowlist, per connection. */
-export const WRITE_ACTION_TYPES = new Set(["chat/turnStarted", "chat/pendingMessageSet", "chat/pendingMessageRemoved", "chat/turnCancelled", "session/isArchivedChanged", "chat/inputCompleted", "chat/toolCallConfirmed", "session/titleChanged", "session/customizationToggled", "session/activeClientSet", "session/isReadChanged", "chat/draftChanged", "chat/queuedMessagesReordered"]);
+export const WRITE_ACTION_TYPES = new Set(["chat/turnStarted", "chat/pendingMessageSet", "chat/pendingMessageRemoved", "chat/turnCancelled", "session/isArchivedChanged", "chat/inputCompleted", "chat/toolCallConfirmed", "session/titleChanged", "session/customizationToggled", "session/activeClientSet", "session/isReadChanged", "chat/draftChanged", "chat/queuedMessagesReordered", "chat/turnResume"]);
 /** Request methods (not dispatchAction) the WRITE tier permits, each
  *  gated exactly like a spawn: gate enabled + the exact target channel
  *  (params.channel) in the gate's channel set. `disposeSession` is the
