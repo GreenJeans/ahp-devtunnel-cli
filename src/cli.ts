@@ -39,6 +39,7 @@ import { subscribeTracker } from "./tracker.js";
 import { runEventStream } from "./session-events.js";
 import { RegistryAdvancer } from "./registry-advance.js";
 import { formatStateRow, nowViewOf, readState, resolveLabel } from "./state-read.js";
+import { listSessionPages, orAbort, readEach, readRank, readStopped } from "./session-read.js";
 import { fetchPendingGates, fetchSessionTurns, formatTurns } from "./read.js";
 import { withSendGate, withSpawnGate, withWriteFlag } from "./gate-files.js";
 import { answerTicketPreimage, assertTunnelIdMatch, buildAnswerAction, collectPendingGates, dispatchAnswer, formatGates, mintAnswerTicket, parseAnswerPayload, planAnswer, recheckGate, tunnelHostScope } from "./gates.js";
@@ -69,7 +70,7 @@ import { acquireLock, assertHeartbeatFree, ATTEND_ACTIONS_FILE, commandShapeOf, 
 import { runRootFollower, type FollowConnection } from "./attend-follow.js";
 import { buildCreateSessionParams, labelOfSpec, parseSpawnSpec, workingDirectoriesMismatch, type SpawnSpec } from "./spawn-spec.js";
 export { buildCreateSessionParams, labelOfSpec, parseSpawnSpec, type SpawnSpec } from "./spawn-spec.js";
-import { composeStatus, formatDwell, loadTracking, mapLimit, mergeEnumeration, observeSession, saveTracking, trackingKey, type ComposedStatus, type EnumeratedSession, type TrackedSession } from "./session-status.js";
+import { composeStatus, formatDwell, loadTracking, mergeEnumeration, observeSession, saveTracking, trackingKey, type ComposedStatus, type EnumeratedSession, type TrackedSession } from "./session-status.js";
 import { dispatchResume, mintResumeTicket, planResume, recheckResume, resumeTicketPreimage, type ResumeTicketEnvelope } from "./resume.js";
 import { cancelTicketPreimage, dispatchCancel, mintCancelTicket, planCancel, type CancelTicketEnvelope } from "./cancel.js";
 import { McpCore } from "./mcp/core.js";
@@ -212,11 +213,8 @@ async function writeCallerFile(flag: string, path: string, data: string): Promis
   try { await writeFile(path, data); } catch (e) { throw callerPathError(e, flag, path); }
 }
 async function listAllSessions(client: AhpClient): Promise<AhpTypes.SessionSummary[]> {
-  const items: AhpTypes.SessionSummary[] = []; let cursor: string | undefined;
-  do {
-    const page = await client.request("listSessions", { channel: "ahp-root://", limit: 100, ...(cursor ? { cursor } : {}) } as never);
-    items.push(...(page.items as AhpTypes.SessionSummary[])); cursor = (page as { nextCursor?: string }).nextCursor;
-  } while (cursor);
+  const { items, error } = await listSessionPages(client);
+  if (error) throw error;
   return items;
 }
 /** Which host a command talks to: a Dev Tunnel (`--tunnel`, or none =
@@ -424,11 +422,12 @@ async function cmdEnvelope(rest: string[], out: Output): Promise<void> {
 }
 /** Initialize over an open transport, run fn, always shut down.
  *  `initTimeoutMs` bounds the initialize round-trip (timeout error). */
-async function runClient<T>(transport: AhpTransport, fn: (client: AhpClient, init: unknown) => Promise<T>, initTimeoutMs?: number): Promise<T> {
+async function runClient<T>(transport: AhpTransport, fn: (client: AhpClient, init: unknown) => Promise<T>, initTimeoutMs?: number, signal?: AbortSignal): Promise<T> {
   const client = new AhpClient(transport);
   let timer: NodeJS.Timeout | undefined;
   try {
     client.connect();
+    cutOnAbort(client, transport, signal);
     const initP = initClient(client);
     const init = initTimeoutMs === undefined ? await initP
       : await Promise.race([initP, new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new GatewayTimeout("initialize")), initTimeoutMs); })]);
@@ -436,27 +435,36 @@ async function runClient<T>(transport: AhpTransport, fn: (client: AhpClient, ini
   } finally { clearTimeout(timer); await client.shutdown().catch(() => {}); }
 }
 /** Open a direct transport (kill-switch checked inside) and run fn. */
-async function withDirect<T>(host: Extract<HostSel, { kind: "direct" }>, gate: WriteGate | undefined, fn: (client: AhpClient, init: unknown) => Promise<T>): Promise<T> {
-  return runClient(await openDirectTransport(host.target, { token: host.token, writeGate: gate, wireFile: activeWire }), fn);
+async function withDirect<T>(host: Extract<HostSel, { kind: "direct" }>, gate: WriteGate | undefined, fn: (client: AhpClient, init: unknown) => Promise<T>, signal?: AbortSignal): Promise<T> {
+  return runClient(await openDirectTransport(host.target, { token: host.token, writeGate: gate, wireFile: activeWire, signal }), fn, undefined, signal);
+}
+/** Cancel a read: once `signal` aborts, every request still waiting on this
+ *  connection rejects and the socket is dropped. The protocol has no
+ *  "cancel request"; closing the connection is how a reader says it. */
+function cutOnAbort(client: AhpClient, transport: AhpTransport, signal: AbortSignal | undefined): void {
+  const cut = () => { void client.shutdown().catch(() => {}); (transport as { terminate?: () => void }).terminate?.(); };
+  if (signal?.aborted) cut(); else signal?.addEventListener("abort", cut, { once: true });
 }
 /** Resolve one online tunnel (or the direct host), open a transport (with
  *  the given writeGate, if any), initialize, run fn, always shut down.
  *  Offline tunnel → host-error. `afterPick` (tunnel mode only) runs on the
  *  picked tunnel before its connect target is resolved or any socket
- *  opens; a throw there aborts without contacting the host. */
-async function withHost<T>(host: HostSel, gate: WriteGate | undefined, fn: (client: AhpClient, label: HostLabel) => Promise<T>, afterPick?: (tunnel: TunnelInfo) => void): Promise<T> {
-  if (host.kind === "direct") return withDirect(host, gate, (client) => fn(client, directLabel(host.target)));
+ *  opens; a throw there aborts without contacting the host. `signal`
+ *  cancels the run at any step (cutOnAbort). */
+async function withHost<T>(host: HostSel, gate: WriteGate | undefined, fn: (client: AhpClient, label: HostLabel) => Promise<T>, afterPick?: (tunnel: TunnelInfo) => void, signal?: AbortSignal): Promise<T> {
+  if (host.kind === "direct") return withDirect(host, gate, (client) => fn(client, directLabel(host.target)), signal);
   const sel = host.sel;
-  const token = await access();
-  const list = await tunnels.listAgentHostTunnels(token);
+  const token = await orAbort(access(), signal);
+  const list = await orAbort(tunnels.listAgentHostTunnels(token), signal);
   const tunnel = pick(list, sel);
   afterPick?.(tunnel);
   if (!isOnline(tunnel)) throw new CliError("host-error", `tunnel offline: ${tunnel.name}`);
-  const target = await tunnels.resolveConnectTarget(token, tunnel);
-  const { transport } = await openTunnelTransport(target, { writeGate: gate, wireFile: activeWire });
+  const target = await orAbort(tunnels.resolveConnectTarget(token, tunnel), signal);
+  const { transport } = await orAbort(openTunnelTransport(target, { writeGate: gate, wireFile: activeWire, signal }), signal);
   const client = new AhpClient(transport);
   try {
     client.connect();
+    cutOnAbort(client, transport, signal);
     await initClient(client);
     return await fn(client, tunnel);
   } finally { await client.shutdown().catch(() => {}); }
@@ -2784,7 +2792,9 @@ function ledgerForHost(entries: LedgerEntry[], host: HostSel, label: HostLabel):
 }
 /** Concurrent composed reads per `sessions` run (subscribe/unsubscribe pairs in flight). */
 const SESSIONS_READ_CONCURRENCY = 4;
-type SessionRow = Omit<EnumeratedSession, "isArchived"> & { host: string; tunnelId: string; hostGone?: boolean } & (ComposedStatus | ({ [K in keyof ComposedStatus]: null } & { readError: string }));
+type SessionRow = Omit<EnumeratedSession, "isArchived"> & { host: string; tunnelId: string; hostGone?: boolean; /** Chats that could not be read: gates on them are unknown, not absent. */ unreadableChats?: string[] } & (ComposedStatus | ({ [K in keyof ComposedStatus]: null } & { readError: string }));
+/** The composed half of a row whose session was not read. */
+const UNREAD = { status: null, lifecycle: null, activeTurnId: null, waiting: null, statusSince: null, statusSinceSource: null, lastTurnAt: null } as const;
 /** Human-ticketed marker lookup for the answerer derivation (attend policy). */
 type MarkerOf = (sessionUri: string) => { humanTicketed?: boolean };
 /** One composed read per row: observe, compose against the tracked entry
@@ -2805,30 +2815,52 @@ function rowComposer(client: AhpClient, label: HostLabel, tracking: ReturnType<t
       // hosts, not the registry), but a snapshot that says "disposed"
       // is the host declaring the session let go, however live its
       // status bits compose.
-      return { ...base, title: row.title ?? obs.title, ...composed, ...(composed.lifecycle === "disposed" ? { hostGone: true } : {}) };
+      return { ...base, title: row.title ?? obs.title, ...composed, ...(composed.lifecycle === "disposed" ? { hostGone: true } : {}), ...(obs.unreadableChats ? { unreadableChats: obs.unreadableChats } : {}) };
     } catch (e) {
       const message = (e as Error).message;
       // The other host-asserted form: the session channel itself
       // refuses with "No agent for session" (the demo host's reap
       // answered exactly this, -32001) — the host has no agent backing
       // the session any more. Any other read failure is just unreadable.
-      return { ...base, status: null, lifecycle: null, activeTurnId: null, waiting: null, statusSince: null, statusSinceSource: null, lastTurnAt: null, readError: message, ...(/No agent for session/.test(message) ? { hostGone: true } : {}) };
+      return { ...base, ...UNREAD, readError: message, ...(/No agent for session/.test(message) ? { hostGone: true } : {}) };
     }
   };
 }
+type ToRead = Omit<EnumeratedSession, "isArchived">;
+/** Compose each of these sessions (src/session-read.ts: bounded by
+ *  `signal`, likeliest gates first, no session able to fail the rest). One
+ *  row per session, in the given order; `unread` names those not reached,
+ *  whose rows say so. */
+async function composeEach(client: AhpClient, label: HostLabel, toRead: ToRead[], compose: (row: ToRead) => Promise<SessionRow>, o: { signal?: AbortSignal; statusOf?: ReadonlyMap<string, number> } = {}): Promise<{ rows: SessionRow[]; unread: string[] }> {
+  const statusOf = o.statusOf;
+  const { results } = await readEach(toRead, SESSIONS_READ_CONCURRENCY, compose, {
+    failed: (r) => "readError" in r || r.unreadableChats !== undefined, stopped: readStopped(client, o.signal), signal: o.signal, ...(statusOf ? { rank: (r: ToRead) => readRank(statusOf.get(r.uri)) } : {}),
+  });
+  const why = o.signal?.aborted ? "the read ran out of time" : "the connection to the host was lost";
+  const unread: string[] = [];
+  const rows = toRead.map((r, i): SessionRow => {
+    const done = results[i];
+    if (done) return done;
+    unread.push(r.uri);
+    return { ...r, host: label.name, tunnelId: label.tunnelId, ...UNREAD, readError: `not read: ${why}` };
+  });
+  return { rows, unread };
+}
 /** Enumerate every session the CLI can know about on the connected host
  *  (listing merged with this state dir's ledger for that host; archived
- *  listed-only sessions skipped and counted) and compose each. */
-async function enumerateComposed(client: AhpClient, host: HostSel, label: HostLabel, dir: string, compose: (row: Omit<EnumeratedSession, "isArchived">) => Promise<SessionRow>) {
+ *  listed-only sessions skipped and counted) and compose each. A listing cut
+ *  off part-way is used as far as it got, and the enumeration says so. */
+async function enumerateComposed(client: AhpClient, host: HostSel, label: HostLabel, dir: string, compose: (row: ToRead) => Promise<SessionRow>, signal?: AbortSignal) {
   const { entries, malformed } = readSpawnLedger(dir);
   const mine = ledgerForHost(entries, host, label);
-  let listed: { uri: string; title: string | null; isArchived: boolean }[] | null = null; let listError: string | null = null;
-  try { listed = (await listAllSessions(client)).map((s) => ({ uri: s.resource, title: s.title ?? null, isArchived: decodeStatus(s.status as unknown as number).isArchived })); }
-  catch (e) { listError = (e as Error).message; }
+  const listing = await listSessionPages(client);
+  const listError = listing.error?.message ?? null;
+  const partial = listing.cut && listing.items.length > 0;
+  const listed = listing.error && !partial ? null : listing.items.map((s) => ({ uri: s.resource, title: s.title ?? null, isArchived: decodeStatus(s.status as unknown as number).isArchived }));
   const merged = mergeEnumeration(listed, mine);
   const archivedSkipped = merged.sessions.filter((s) => s.isArchived && !s.ledger).length;
   const toRead = merged.sessions.filter((s) => !(s.isArchived && !s.ledger)).map(({ isArchived: _a, ...r }) => r);
-  const rows = await mapLimit(toRead, SESSIONS_READ_CONCURRENCY, compose);
+  const { rows, unread } = await composeEach(client, label, toRead, compose, { signal, statusOf: new Map(listing.items.map((s) => [s.resource, s.status as unknown as number])) });
   // (hostGone is marked by rowComposer from the host's own
   // signals — a "disposed" lifecycle or a "No agent for session"
   // channel refusal — never inferred from listing absence.)
@@ -2836,9 +2868,11 @@ async function enumerateComposed(client: AhpClient, host: HostSel, label: HostLa
     mode: merged.mode, listed: listed?.length ?? null, ledger: mine.length, archivedSkipped,
     ...(malformed ? { ledgerMalformedLines: malformed } : {}),
     ...(merged.mode === "ledger-only" ? { limit: `ledger-only: the host's session listing failed (${listError}); only sessions spawned from this state dir are visible` } : {}),
+    ...(partial ? { limit: `partial listing: the host's session listing was cut off after ${listing.items.length} session(s) (${listError}); there may be more` } : {}),
   };
-  const catalog = listed && listed.map((s) => ({ uri: s.uri, title: s.title, archived: s.isArchived }));
-  return { rows, enumeration, catalog };
+  // Only a whole listing is a catalogue: a partial one must not be recorded as what the host has.
+  const catalog = listed && !partial ? listed.map((s) => ({ uri: s.uri, title: s.title, archived: s.isArchived })) : null;
+  return { rows, unread, enumeration, catalog, listingCut: listing.cut, ...(listing.cut ? { error: `session listing cut off: ${listError}` } : {}) };
 }
 /** The attend policy as the answerer marker for `sessions`: absent = no
  *  marker (derivation by kind); malformed = a stderr warning, no marker. */
@@ -2904,7 +2938,7 @@ function formatSessionRow(r: SessionRow, now: Date): string {
   if (r.hostGone) return `host-gone ${r.uri} ${buildTag(r)} (in this state dir's ledger; absent from the host's catalogue — reaped or disposed host-side)`;
   if ("readError" in r) return `unreadable ${r.uri} ${buildTag(r)} error=${JSON.stringify(r.readError)}`;
   const w = r.waiting ? ` waiting=${r.waiting.kind}:${r.waiting.gateId} answerer=${r.waiting.answerer}${r.waiting.answererBasis === "policy" ? "(policy)" : ""} dwell=${formatDwell(r.waiting.since, now)}` : "";
-  return `${statusGlyph({ ahpStatus: r.status, isRead: r.waiting !== null, isArchived: false })} ${r.status} ${r.uri} for=${formatDwell(r.statusSince, now)}${w} ${buildTag(r)} title=${JSON.stringify(r.title ?? "")}`;
+  return `${statusGlyph({ ahpStatus: r.status, isRead: r.waiting !== null, isArchived: false })} ${r.status} ${r.uri} for=${formatDwell(r.statusSince, now)}${w}${r.unreadableChats ? ` unreadableChats=${r.unreadableChats.length}` : ""} ${buildTag(r)} title=${JSON.stringify(r.title ?? "")}`;
 }
 function formatBlockedRow(r: SessionRow, now: Date): string {
   const w = r.waiting!;
@@ -3062,6 +3096,9 @@ async function cmdAnswer(rest: string[], out: Output): Promise<void> {
  *  as a child process). Never set outside tests. */
 let attendRunnerFactory: ((targetArgs: string[]) => AnswerRunner) | undefined;
 export function setAttendAnswerRunner(f: ((targetArgs: string[]) => AnswerRunner) | undefined): void { attendRunnerFactory = f; }
+/** Test hook: a shorter bound on attend's reads. Never set outside tests. */
+let attendReadTimeoutMs: number | undefined;
+export function setAttendReadTimeout(ms: number | undefined): void { attendReadTimeoutMs = ms; }
 /** The targeting flags exactly as typed, passed through to `answer`. */
 function targetArgsOf(rest: string[]): string[] {
   const arg = argOf(rest); const a: string[] = [];
@@ -3099,13 +3136,15 @@ async function cmdAttend(rest: string[], out: Output): Promise<void> {
   try {
     const listedExcluded = [...new Set(Object.values(policy.sessions).flatMap((e) => e.answer).filter((k) => EXCLUDED_KINDS.has(k)))];
     if (listedExcluded.length) out.err(`warning: policy lists ${listedExcluded.join(", ")} — attend NEVER answers input gates; they are escalated (compile ruling: kind:input excluded)`);
-    if (lock.replacedStale !== null) out.err(`attend: replaced a stale lock (pid ${lock.replacedStale} not running)`);
+    if (lock.replacedStale !== null) out.err(`attend: replaced a stale lock (pid ${lock.replacedStale} ${lock.staleReason})`);
     out.line(`attend: target=${target} version=${packageVersion()} policy=${policy.path} cadenceS=${policy.cadenceS} heartbeat=${policy.heartbeat} gateEvents=${policy.gateEventFile} actionLog=${join(dir, ATTEND_ACTIONS_FILE)} lock=${lock.path} input=${follow ? "follow (host stream; poll only as alarmed fallback)" : "poll"}${dryRun ? " DRY-RUN (no answers sent)" : ""}`);
     const typedTunnelId = host.kind === "tunnel" ? host.sel : undefined;
     const initialHost = host.kind === "direct" ? deriveAhpdHost({ stateDir: dir }) : undefined;
     /** One composed read: every session (full), or exactly `only` (B1b
-     *  targeted read on a stream wake — scoped, presence never complete). */
-    const readWith = async (only?: string[]): Promise<CycleRead> => {
+     *  targeted read on a stream wake — scoped, presence never complete).
+     *  When `stop` aborts, the connection is dropped and the sessions read so
+     *  far are the result. */
+    const readWith = async (stop: AbortSignal, only?: string[]): Promise<CycleRead> => {
       assertConnected();
       let derived: DerivedHost | undefined = initialHost;
       const afterPick = typedTunnelId !== undefined ? (t: TunnelInfo) => { assertTunnelIdMatch(t, typedTunnelId); derived = deriveAhpdHost({ tunnelName: t.name, stateDir: dir }); } : undefined;
@@ -3113,18 +3152,25 @@ async function cmdAttend(rest: string[], out: Output): Promise<void> {
         const tracking = loadTracking(dir); const updates: Record<string, TrackedSession> = {};
         const gatesOut = new Map<string, ObservedGate[]>();
         const compose = rowComposer(client, label, tracking, updates, (uri) => ({ humanTicketed: isHumanTicketed(policy, uri) }), gatesOut);
-        const { rows, complete } = only
-          ? { rows: await mapLimit(only.map((uri) => ({ uri, title: null, sources: [] as EnumeratedSession["sources"], ledger: null })), SESSIONS_READ_CONCURRENCY, compose), complete: false }
-          : await enumerateComposed(client, host, label, dir, compose).then(({ rows, enumeration }) => ({ rows, complete: enumeration.mode === "listed+ledger" }));
+        const { rows, unread, complete, listingCut, error: cutError } = only
+          ? { error: undefined, ...await composeEach(client, label, only.map((uri) => ({ uri, title: null, sources: [], ledger: null })), compose, { signal: stop }), complete: false, listingCut: false }
+          : await enumerateComposed(client, host, label, dir, compose, stop).then((e) => ({ ...e, complete: e.enumeration.mode === "listed+ledger" && !e.listingCut }));
         if (Object.keys(updates).length) saveTracking(dir, updates);
         const waiting = rows.filter((r) => r.waiting !== null).map((r) => ({ uri: r.uri, gates: gatesOut.get(r.uri) ?? [] }));
-        // Presence for gate_resolved attribution (gate events only).
-        const presence = { readable: rows.filter((r) => !("readError" in r)).map((r) => r.uri), unreadable: rows.filter((r) => "readError" in r).map((r) => r.uri), complete };
+        // Presence, for gate_resolved attribution and for what to read again. A
+        // session with an unreadable chat is not read: the gates it did show are
+        // decided, but none is taken as cleared, and it is read again.
+        const whole = (r: SessionRow) => !("readError" in r) && r.unreadableChats === undefined;
+        const presence = { readable: rows.filter(whole).map((r) => r.uri), unreadable: rows.filter((r) => !whole(r)).map((r) => r.uri), complete };
         // Settle facts for gate_died / turn_ended (gate events only).
         const sessionStates: Record<string, { status: string; activeTurnId: string | null }> = {};
         for (const r of rows) if (!("readError" in r) && r.status !== null) sessionStates[r.uri] = { status: r.status, activeTurnId: r.activeTurnId };
-        return { sessions: rows.length, waiting, presence, sessionStates, ...(only ? { scope: only } : {}), ...(derived ? { host: { label: derived.label, source: derived.source } } : {}) };
-      }, afterPick);
+        const gone = rows.filter((r) => "readError" in r && r.hostGone).map((r) => r.uri);
+        const error = stop.aborted ? (stop.reason as Error).message : cutError ?? rows.map((r) => ("readError" in r ? (r.hostGone ? undefined : r.readError) : r.unreadableChats && `no snapshot for ${r.unreadableChats[0]} (${r.uri})`)).find((e) => e !== undefined);
+        // A cut listing says nothing about the sessions it did not name: scope the read to those it did.
+        const scope = only ?? (listingCut ? rows.map((r) => r.uri) : undefined);
+        return { sessions: rows.length, waiting, presence, sessionStates, unread, gone, listingCut, ...(error ? { error } : {}), ...(scope ? { scope } : {}), ...(derived ? { host: { label: derived.label, source: derived.source } } : {}) };
+      }, afterPick, stop);
     };
     // B1b follow input: one long-lived root-channel connection, separate
     // from the per-cycle read connections (READ tier: initialize + ping).
@@ -3133,12 +3179,12 @@ async function cmdAttend(rest: string[], out: Output): Promise<void> {
     let summary: Awaited<ReturnType<typeof runAttendLoop>>;
     try {
       summary = await runAttendLoop({
-        policy, target, stateDir: dir, dryRun, read: () => readWith(), maxCycles, signal: ac.signal, version: packageVersion(),
+        policy, target, stateDir: dir, dryRun, read: (stop) => readWith(stop), readSessions: (uris, stop) => readWith(stop, uris), readTimeoutMs: attendReadTimeoutMs, maxCycles, signal: ac.signal, version: packageVersion(),
         ticketFor: (sessionUri, gateId, payloadText) => mintAnswerTicket(dir, target, sessionUri, gateId, payloadText),
         answer: (attendRunnerFactory ?? ((a: string[]) => subprocessAnswerRunner(fileURLToPath(import.meta.url), a)))(targetArgsOf(rest)),
         host: initialHost ? { label: initialHost.label, source: initialHost.source } : { label: null, source: "pending" },
         log: (l) => out.line(l),
-        ...(follow ? { follow: { inbox, readSessions: (uris: string[]) => readWith(uris) } } : {}),
+        ...(follow ? { follow: { inbox, readSessions: (uris, stop) => readWith(stop, uris) } } : {}),
       });
     } finally {
       ac.abort(); // stops the follower when the loop ends on its own (--max-cycles)

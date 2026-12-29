@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+### `attend`: a slow host is still watched, and a stale lock no longer blocks
+
+- **A failed read no longer blinds `attend --follow`.** After any failed
+  read the next one was always another full read, so on a host too slow to
+  be read in full inside the 30 s bound attend looped on full reads and saw
+  no gate at all. A changed session is now read by itself at once, whatever
+  became of the read before it. A full read that failed is tried again later,
+  backing off, and events cannot each start another one.
+- **A read that hits its bound is cancelled**, not abandoned: its connection
+  is dropped, so reads no longer pile up on a slow host. The bounds
+  themselves are unchanged.
+- **Partial results are used.** What a cancelled read got to is decided;
+  the sessions it missed are read next, in short reads that let changes in
+  between. Sessions listed as waiting for input are read first.
+- **`READ-FAILING`** on the heartbeat (`alert`, `readAlarm`) and the log
+  after three failed cycles in a row, or three full reads in a row that never
+  got through the host's listing. The heartbeat also gains `failedInARow` and
+  `lastCycle.unread`.
+- **The lock checks who holds it.** A lock is honored only while its pid is
+  alive and is an attend for the same target. A dead pid, or one since
+  reused by another process, no longer stops attend from starting. The
+  heartbeat-path check follows the same rule.
+
+### Reads are no longer all-or-nothing
+
+- **`sessions` and `state`** keep what they read when the connection is lost
+  part-way, or the host's listing stops half-way: unread sessions say so in
+  `readError`, and `enumeration.limit` / `listError` say the listing is
+  partial. A partial listing is never recorded as the host's catalogue.
+- **`sessions` rows report `unreadableChats`** when a chat of a session could
+  not be read. Such a session used to look as if it had no gate there.
+
 ### Spawn specs: a folder can no longer be dropped silently
 
 - **Unknown top-level spec keys are refused.** `cwd`, a singular

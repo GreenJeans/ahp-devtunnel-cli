@@ -36,6 +36,7 @@ import type { AhpClient } from "@microsoft/agent-host-protocol/client";
 import { decodeStatus, relativeAge, statusGlyph, type AhpStatus } from "./map-session.js";
 import { readSessionFacts, type SessionFacts } from "./session-events.js";
 import type { CatalogEntry } from "./previously-seen.js";
+import { listSessionPages, readEach, readRank, readStopped } from "./session-read.js";
 import { mapLimit } from "./session-status.js";
 
 export interface StateRow {
@@ -141,11 +142,8 @@ export async function resolveLabel(client: AhpClient, label: string, opts: { rec
 }
 
 async function listAll(client: AhpClient): Promise<SessionSummary[]> {
-  const items: SessionSummary[] = []; let cursor: string | undefined;
-  do {
-    const page = await client.request("listSessions", { channel: "ahp-root://", limit: 100, ...(cursor ? { cursor } : {}) } as never) as { items: SessionSummary[]; nextCursor?: string };
-    items.push(...page.items); cursor = page.nextCursor;
-  } while (cursor);
+  const { items, error } = await listSessionPages(client);
+  if (error) throw error;
   return items;
 }
 
@@ -185,23 +183,26 @@ export async function readState(client: AhpClient, opts: StateReadOptions = {}):
       return { rows: [row], counts: countOf([row], catalog ? 1 : 0), listError: null };
     }
   }
-  let listed: SessionSummary[] = []; let listError: string | null = null;
-  try { listed = await listAll(client); } catch (e) { listError = (e as Error).message; }
+  // A listing cut off part-way still names real sessions: they are read, and
+  // listError says the listing is not the whole of it.
+  const listing = await listSessionPages(client);
+  let listed = listing.cut || !listing.error ? listing.items : [];
+  const listError = listing.error?.message ?? null;
   const totalListed = listed.length;
   const catalog = listError !== null ? null : listed.map((s) => ({ uri: s.resource, title: s.title ?? null, archived: decodeStatus(s.status as unknown as number).isArchived }));
   if (opts.label !== undefined) {
     const hit = new Set((await resolveLabel(client, opts.label, { listed })).uris);
     listed = listed.filter((s) => hit.has(s.resource));
   }
-  const rows = await mapLimit(listed, opts.concurrency ?? 4, async (s): Promise<StateRow> => {
-    const d = decodeStatus(s.status as unknown as number);
-    const catalog = { archived: d.isArchived, modifiedAt: s.modifiedAt ?? null };
-    if (d.isArchived && !opts.verifyArchived) return stateRowOf({ ...factsFromCatalog(s) }, catalog, now, "catalog");
-    try { return stateRowOf(await readSessionFacts(client, s.resource), catalog, now, "session"); }
-    catch (e) {
-      return { ...stateRowOf(factsFromCatalog(s), catalog, now, "catalog"), readError: (e as Error).message };
-    }
-  });
+  const summaryOf = (s: SessionSummary) => ({ archived: decodeStatus(s.status as unknown as number).isArchived, modifiedAt: s.modifiedAt ?? null });
+  const fromListing = (s: SessionSummary): StateRow => stateRowOf(factsFromCatalog(s), summaryOf(s), now, "catalog");
+  const listingSaysAll = (s: SessionSummary) => summaryOf(s).archived && !opts.verifyArchived;
+  const each = await readEach(listed, opts.concurrency ?? 4, async (s): Promise<StateRow> => {
+    if (listingSaysAll(s)) return fromListing(s);
+    try { return stateRowOf(await readSessionFacts(client, s.resource), summaryOf(s), now, "session"); }
+    catch (e) { return { ...fromListing(s), readError: (e as Error).message }; }
+  }, { failed: (r) => r.readError !== undefined, stopped: readStopped(client), rank: (s) => readRank(s.status as unknown as number) });
+  const rows = listed.map((s, i) => each.results[i] ?? (listingSaysAll(s) ? fromListing(s) : { ...fromListing(s), readError: "not read: the connection to the host was lost" }));
   const counts = countOf(rows, opts.label !== undefined ? totalListed : listed.length);
   let shown = opts.includeArchived || opts.session ? rows : rows.filter((r) => !r.terminal.archived);
   if (opts.nowOnly) shown = shown.filter((r) => r.turnInFlight || r.waiting.count > 0);

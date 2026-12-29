@@ -175,16 +175,16 @@ test("follow: a stream that never comes up raises the alarm from connecting (no 
   assert.equal(r.heartbeat.driverAlarm, DRIVER_MODE_ALARM);
 });
 
-test("follow: a failed targeted read is retried as a full read", async () => {
+test("follow: a failed targeted read is retried as a targeted read of the same session, not as a full read", async () => {
   let n = 0;
   const r = await runFollow({ sessions: {} }, [
     ({ inbox }) => { inbox.up(); return readOf({ [A]: [] }); },
     ({ inbox }) => { inbox.wake(A); return readOf({ [A]: [] }); },
     () => { n++; throw new Error("socket hang up"); },
-    ({ kind }) => { assert.equal(kind, "full"); return readOf({ [A]: [] }); },
+    ({ kind, uris }) => { assert.deepEqual([kind, uris], ["targeted", [A]]); return readOf({ [A]: [] }, [A]); },
   ]);
   assert.equal(n, 1);
-  assert.deepEqual(r.reads.map((x) => x.kind), ["full", "full", "targeted", "full"]);
+  assert.deepEqual(r.reads.map((x) => x.kind), ["full", "full", "targeted", "targeted"]);
   assert.equal(r.summary.failedCycles, 1);
 });
 

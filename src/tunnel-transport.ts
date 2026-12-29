@@ -41,13 +41,16 @@ export class TunnelTransport implements AhpTransport {
     return new Promise((resolve, reject) => this.waiters.push({ resolve, reject }));
   }
   close(): Promise<void> { try { this.ws.close(); } catch { /* best effort */ } return Promise.resolve(); }
+  /** Drop the connection now, without the closing handshake: a cancelled
+   *  read must not wait on a host that is not answering. */
+  terminate(): void { try { this.ws.terminate(); } catch { /* best effort */ } }
   get bufferedAmount(): number { return this.ws.bufferedAmount; }
   private deliver(f: TransportFrame) { if (f.kind === "text") this.wire?.log("in", f.text); const w = this.waiters.shift(); if (w) w.resolve(f); else this.inbox.push(f); }
   private drainNull() { const w = this.waiters; this.waiters = []; w.forEach((x) => x.resolve(null)); }
   private drainErr(e: Error) { const w = this.waiters; this.waiters = []; w.forEach((x) => x.reject(e)); }
 }
 
-export interface OpenOptions { instanceId?: string; timeoutMs?: number; agentHostPort?: number; proxyUrl?: string | null; flagPath?: string; writeGate?: WriteGate; /** --wire <file>: append every frame (redacted, src/wire.ts) to this file. */ wireFile?: string; }
+export interface OpenOptions { instanceId?: string; timeoutMs?: number; agentHostPort?: number; proxyUrl?: string | null; flagPath?: string; writeGate?: WriteGate; /** --wire <file>: append every frame (redacted, src/wire.ts) to this file. */ wireFile?: string; /** Aborting drops the socket, whatever step the open is at. */ signal?: AbortSignal; }
 export function proxyAgentFor(url: string, override?: string | null): HttpsProxyAgent<string> | undefined {
   let host = "";
   try { host = new URL(url).hostname; } catch { /* fall through */ }
@@ -60,6 +63,7 @@ export async function openTunnelTransport(target: ConnectTarget, opts: OpenOptio
   // below delegates), so refuse before any socket exists when disconnected.
   assertConnected(opts.flagPath);
   const timeoutMs = opts.timeoutMs ?? 30000;
+  opts.signal?.throwIfAborted();
   const { url, headers, usesGateway } = gatewayOpenRequest(target, opts.agentHostPort ?? AGENT_HOST_PORT);
   // Behind an egress proxy, direct TCP may be intercepted (plain-HTTP response to a TLS
   // ClientHello surfaces as EPROTO "wrong version number"). Node's fetch honours the env
@@ -68,6 +72,7 @@ export async function openTunnelTransport(target: ConnectTarget, opts: OpenOptio
   // Loopback targets (local mock servers in tests) always bypass the proxy.
   const agent = proxyAgentFor(url, opts.proxyUrl);
   const ws = new WebSocket(url, { headers, agent });
+  opts.signal?.addEventListener("abort", () => { ws.terminate(); }, { once: true });
   const queued: string[] = [];
   let phase: "open" | "inventory" | "ack" | "done" = usesGateway ? "inventory" : "open";
   let resolveInv!: (s: string) => void, resolveAck!: (s: string) => void, rejectPhase!: (e: unknown) => void;

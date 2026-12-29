@@ -94,6 +94,9 @@ export interface Observation {
   lastTurn: { startedAt?: string; duration?: number } | null;
   /** `toolInput` rides along for attend's gate events (command_shape). */
   gates: (Pick<PendingGate, "kind" | "id" | "turnId"> & { toolInput?: unknown })[];
+  /** Chats the host named but did not give: a gate on one of them would not
+   *  be in `gates`, so "no gates" is not proven while any is listed here. */
+  unreadableChats?: string[];
 }
 
 // ---- first-seen tracking state ------------------------------------------
@@ -241,7 +244,7 @@ export async function observeSession(client: AhpClient, sessionUri: string, opts
     const activeTurn: Observation["activeTurn"] = def?.activeTurnId ? { id: def.activeTurnId, ...(def.activeTurnStartedAt ? { startedAt: def.activeTurnStartedAt } : {}) } : null;
     const lastTurn: Observation["lastTurn"] = def?.lastTurn ? { ...(def.lastTurn.startedAt ? { startedAt: def.lastTurn.startedAt } : {}), ...(def.lastTurn.duration !== null ? { duration: def.lastTurn.duration } : {}) } : null;
     // gates from ALL chats (subagent / tool chats included).
-    return { status, lifecycle: typeof s.lifecycle === "string" ? s.lifecycle : null, title: s.title ?? null, activeTurn, lastTurn, gates: gatesOf(sc.chats) };
+    return { status, lifecycle: typeof s.lifecycle === "string" ? s.lifecycle : null, title: s.title ?? null, activeTurn, lastTurn, gates: gatesOf(sc.chats), ...(sc.unreadable.length ? { unreadableChats: sc.unreadable } : {}) };
   } finally { await sc.close(); }
 }
 
