@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Held rows: an empty listing no longer hides missing sessions
+
+- **`state`, `sessions` and the `serve-mcp` `list_sessions` tool report
+  `heldRows`** when the host lists nothing, or its listing fails, and this
+  client saw sessions there that it did not close. A host that silently
+  lost its catalogue answers with a clean zero, the same as a host with no
+  sessions; the held rows name what was there before.
+- Each good listing is recorded per host in `.previously-seen.json` in the
+  state dir; the spawn ledger, action log and serve-mcp lifecycle file add
+  sessions seen since. Sessions this client disposed or archived are never
+  held. A genuinely empty host reports no `heldRows`.
+- `state` and `list_sessions` add a `heldRows` count to `counts`. Exit
+  codes are unchanged.
+- The action log's `archive` lines now carry `params.archived`, so an
+  `--unarchive` can be told from an archive.
+
 ### `resume`: run a failed turn again
 
 - **`resume --session <uri>`** dispatches `chat/turnResume` for a

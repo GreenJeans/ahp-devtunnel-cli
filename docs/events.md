@@ -70,6 +70,11 @@ stamps nothing better. Archived rows come from the catalog bits unless
 `--verify-archived` reads each channel; a catalog/channel disagreement is
 flagged.
 
+When the listing is empty or fails, `heldRows` names sessions this client
+saw on the host before and did not close, and `counts.heldRows` counts
+them; see "Held rows" in [details.md](details.md). They come from this
+client's records, not the host, and are never in `sessions`.
+
 ### `state --now`
 
 Only sessions with a turn in flight or waiting. With `--json` the result
