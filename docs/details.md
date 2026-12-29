@@ -515,7 +515,7 @@ Error codes (fixed set):
 | `not-allowlisted` | session not in `.write-sessions`; target not in `.target-policy.json` (or the policy is malformed, or the tunnel selector is ambiguous under it); `health` with an `AHP_HEALTH_RIGS` entry that is invalid or not a policy url while a policy is in force |
 | `sha-mismatch` | ticket / confirm / host-bound / attachment hash does not match |
 | `title-mismatch` | `--expect-title` canary failed |
-| `host-error` | Dev Tunnels / auth / host failure, tunnel offline or unknown, any other canary abort (busy chat, unknown agent, already archived, no snapshot, gate not open or changed, answer does not fit the gate) |
+| `host-error` | Dev Tunnels / auth / host failure, tunnel offline or unknown, any other canary abort (busy chat, unknown agent, already archived, no snapshot, gate not open or changed, answer does not fit the gate), or a created session whose record lacks the spec's `workingDirectories` (carries `session`) |
 | `registration-failed` | `spawn` / `spawn-send` created the session but could not write its build record (or, without a `build` block, its spawn-ledger line); the error carries `session` and the write failure — the session exists and is unregistered (`spawn-send` sends no first turn) |
 | `core-unresolved` | a `lane-*` command found no lane core (`$AHP_XDEV_CORE_PATH`, `~/.ahp/xdev-core/`, then a configured fleet checkout); nothing ran. The error carries `tried` — see [lanes.md](lanes.md#the-lane-core) |
 | `core-hash-mismatch` | a `lane-*` command found a lane core that differs from the hash manifest pinned in this release; nothing ran. The error carries `expected` and the differing files — see [lanes.md](lanes.md#the-lane-core) |
@@ -599,13 +599,27 @@ is approved by reading the dry-run print, not by the ticket.
 | `archive` (target policy present) | `--confirm-sha256` | `"<hostScope>\n<archive\|unarchive>\n<sessionUri>"` |
 | any of the above | `--attach-sha256` | attachment file UTF-8 string (separate hash, checked on live sends) |
 
-Spawn spec shape (JSON object): `{provider?, workingDirectories?: string[], config?: object, agent? (spawn-send), build?: object}` (`build`: see "Build registration on spawn"; it is never sent to the host).
-A spec that is not a JSON object, a non-object `config`, a
+Spawn spec shape (JSON object): `{title?, provider?, workingDirectories?: string[], config?: object, agent? (spawn-send), build?: object}` (`build`: see "Build registration on spawn"; it is never sent to the host).
+These are the only accepted top-level keys. Any other (`cwd`, a singular
+`workingDirectory`, a typo) is refused by name, with the accepted set in
+the message; `serve-mcp`'s `new_session` refuses the same way.
+A spec that is not a JSON object, an unknown key, a non-object `config`, a
 `workingDirectories` that is not an array of strings, or a non-string
 `provider`/`agent` is refused as a `usage` error after the ticket check,
 before any gate file or network I/O. `config` is passed to
 `createSession` verbatim (unknown keys and `{}` included; no client-side
 schema check); an empty `workingDirectories` array is omitted.
+
+After the create, `spawn`, `spawn-send` and `new_session` read the new
+session's record back. If the spec named `workingDirectories` and the
+record does not carry the same folders in the same order, the command
+fails with `host-error`: the message names the created session, so it can
+be archived, and the JSON error carries `session` and
+`workingDirectories: { requested, recorded }`. `spawn-send` and
+`new_session` stop before creating a chat; `spawn-send` sends no first
+turn. A path and its `file:` URI count as the same folder, as do a
+Windows drive letter in either case, `\` and `/` in a drive path, and a
+trailing slash.
 
 `spec.config` and `--model`/`--effort` are different things. `spec.config`
 is session-create config: it is inside the spec file, so the ticket

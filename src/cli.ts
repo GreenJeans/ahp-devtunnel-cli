@@ -67,7 +67,7 @@ import { GateFilesError } from "./gate-files.js";
 import { appendSpawnLedger, assertArtifactFamily, assertNameFree, buildRecord, buildsDir, deriveAhpdHost, hostClassOf, isoLocal, localHostLabel, localOsClass, parseBuildBlock, readSpawnLedger, recordPathOf, writeBuildRecord, type BuildBlock, type DerivedHost, type LedgerEntry } from "./build-registry.js";
 import { acquireLock, assertHeartbeatFree, ATTEND_ACTIONS_FILE, commandShapeOf, EXCLUDED_KINDS, FollowInbox, isHumanTicketed, loadAttendPolicy, readPolicyMarker, resolvePolicyPath, runAttendLoop, subprocessAnswerRunner, type AnswerRunner, type CycleRead, type ObservedGate } from "./attend.js";
 import { runRootFollower, type FollowConnection } from "./attend-follow.js";
-import { buildCreateSessionParams, labelOfSpec, parseSpawnSpec, type SpawnSpec } from "./spawn-spec.js";
+import { buildCreateSessionParams, labelOfSpec, parseSpawnSpec, workingDirectoriesMismatch, type SpawnSpec } from "./spawn-spec.js";
 export { buildCreateSessionParams, labelOfSpec, parseSpawnSpec, type SpawnSpec } from "./spawn-spec.js";
 import { composeStatus, formatDwell, loadTracking, mapLimit, mergeEnumeration, observeSession, saveTracking, trackingKey, type ComposedStatus, type EnumeratedSession, type TrackedSession } from "./session-status.js";
 import { dispatchResume, mintResumeTicket, planResume, recheckResume, resumeTicketPreimage, type ResumeTicketEnvelope } from "./resume.js";
@@ -1189,6 +1189,20 @@ function registerSpawn(out: Output, command: "spawn" | "spawn-send", sessionUri:
   }
 }
 
+/** The folder read-back for `spawn` / `spawn-send`: stop when the new
+ *  session's record lacks the spec's workingDirectories. Runs after
+ *  registerSpawn, so the stray session is on the ledger, and in
+ *  spawn-send before the chat and the first turn. The create itself was
+ *  read back, so its logged certainty is "verified". */
+function assertFoldersRecorded(command: "spawn" | "spawn-send", sessionUri: string, spec: SpawnSpec, record: { workingDirectories?: unknown }, registered: ReturnType<typeof registerSpawn>): void {
+  const mismatch = workingDirectoriesMismatch(sessionUri, spec, record);
+  if (!mismatch) return;
+  attempt?.verified();
+  const notSent = command === "spawn-send" ? " The first turn was NOT sent." : "";
+  const running = registered.build ? ` Its build record ${String(registered.build.record)} was written and still reads running.` : "";
+  throw new CliError("host-error", `${mismatch.message}${notSent}${running} Archive the session before spawning again.`, { extra: { ...mismatch.extra, build: registered.build, ledger: registered.ledger } });
+}
+
 /** Create one session from a ticketed spec file. Spec JSON:
  *  {provider?, workingDirectories?: string[], config?: object}. Ticket = a
  *  keyed ticket (src/tickets.ts) over the spec file's exact text, so the
@@ -1254,8 +1268,9 @@ async function cmdSpawn(rest: string[], out: Output): Promise<void> {
       const labelled = lbl ? await applyLabel(client, sessionUri, lbl) : null;
       if (labelled) out.line(`label ${JSON.stringify(labelled.label)} applied labelled=${labelled.labelled}`);
       const { result } = await client.subscribe(sessionUri);
-      const state = (result as { snapshot: { state: { status?: number; provider?: string } } }).snapshot.state;
+      const state = (result as { snapshot: { state: { status?: number; provider?: string; workingDirectories?: string[] } } }).snapshot.state;
       if (state) attempt?.verified();
+      assertFoldersRecorded("spawn", sessionUri, spec, state, registered);
       out.line(`created session=${sessionUri} provider=${state.provider ?? "?"} status=${state.status ?? "?"}`);
       return { ...head, created: { session: sessionUri, provider: state.provider ?? null, status: state.status ?? null }, ...(labelled ? { label: labelled } : {}), build: registered.build, ledger: registered.ledger };
     }, registrationAfterPick(reg))));
@@ -1320,6 +1335,7 @@ async function cmdSpawnSend(rest: string[], out: Output): Promise<void> {
       Object.assign(head, { build: registered.build, ledger: registered.ledger });
       const { result } = await client.subscribe(sessionUri);
       const state = (result as { snapshot: { state: SessionState } }).snapshot.state;
+      assertFoldersRecorded("spawn-send", sessionUri, spec, state, registered);
       const hasChat = Boolean(state.defaultChat ?? state.chats?.[0]?.resource);
       if (!hasChat) {
         attempt?.dispatchAgain();
