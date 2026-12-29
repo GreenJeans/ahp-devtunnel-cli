@@ -133,6 +133,7 @@ export const COMMANDS: Record<string, CommandFlags> = {
       "Motion-true session state, host-sourced only (catalog + session/chat channels; no registry, ledger, board or run-log file is read).",
       "Per session: turnInFlight/turnsInFlight, activity, waiting (host inputNeeded across ALL chats), lastEvent{kind,at,atSource},",
       "terminal{archived,closed,archivedSource,catalogArchived,disagree}. counts{} are computed from this read, never cached.",
+      "An empty or failed listing is checked against this client's own records: heldRows names sessions it saw there before and did not close (never mixed into sessions).",
       "--now: only sessions with a turn in flight or waiting. Archived rows come from the catalog bits unless --verify-archived reads each channel.",
     ].join("\n"),
   },

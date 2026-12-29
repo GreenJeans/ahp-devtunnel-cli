@@ -284,7 +284,7 @@ entry outside the policy). Successful reads and `--dry-run` runs are not logged.
 | `host` | host label (`tunnel:<selector>` or normalized URL) — never a token; `null` when no target was given |
 | `session` | session URI (`spawn`/`spawn-send`: the client-minted one) or `null` |
 | `ticket` | the ticket the run presented (host-bound `--confirm-sha256` if given, else the classic ticket), or `null` |
-| `params` | the run's parameters, recorded for audit (`send`/`prompt`: mode, model, effort, agent, expectTitle, attachSha256; `spawn-send`: model, effort, timeoutMs, attachSha256; `archive`: expectTitle). On `send`, mode, model, agent, the attachments and the cancelled turn are also bound by the ticket (see "What the ticket covers"); on the other commands they are not. Never message bodies, file contents, or tokens |
+| `params` | the run's parameters, recorded for audit (`send`/`prompt`: mode, model, effort, agent, expectTitle, attachSha256; `spawn-send`: model, effort, timeoutMs, attachSha256; `archive`: archived (`false` on `--unarchive`), expectTitle). On `send`, mode, model, agent, the attachments and the cancelled turn are also bound by the ticket (see "What the ticket covers"); on the other commands they are not. Never message bodies, file contents, or tokens |
 | `result` | `"ok"`, `"refused"` (the CLI's own checks stopped it before dispatch: envelope, flags, gates, allowlist, tickets, kill switch, canary), or `"error"` (host/transport failure, or any failure after dispatch); `null` on intent lines |
 | `certainty` | `"verified"`: the command read the effect back from host state — or nothing was dispatched, so the outcome is certain by construction; `"reported"`: the host accepted the request but nothing was read back (e.g. `createSession` returned, the follow-up read failed); `"UNKNOWN"`: dispatched, outcome not determined (verify timeout, connection lost after dispatch) |
 | `phase` | `"intent"` or `"outcome"` |
@@ -987,9 +987,49 @@ and a new gate id starts its own clock.
   `enumeration.mode` is `"ledger-only"` with a `limit` string in
   `--json`, and the human output prints a `limit:` line. Even in
   `listed+ledger` mode the ledger only knows this state dir's spawns.
+- **An empty listing is checked, not trusted.** See "Held rows" below.
 - **Default chat only.** Gates and turns are read from the session's
   default chat (else its first chat); a gate raised in another chat of a
   multi-chat session is not seen.
+
+### Held rows (sessions missing from an empty listing)
+
+A host that silently lost its catalogue answers `listSessions` with no
+rows and no error, exactly like a host that has no sessions. When a
+listing comes back empty, or fails, `sessions`, `state` and the
+`serve-mcp` tool `list_sessions` compare it with what this client saw on
+that host before and add the sessions that are unaccounted for:
+
+```json
+"heldRows": { "reason": "empty-listing|listing-failed", "lastListedAt": "<ISO>|null", "closedByClient": 0,
+  "rows": [{ "session": "<uri>", "title": "<title>|null", "archived": true, "lastSeenAt": "<ISO>",
+             "sources": ["listing", "spawn-ledger", "action-log", "mcp-lifecycle"] }] }
+```
+
+The human output prints a `HELD ROWS:` line, then one `held <uri> …` line
+per session. Held rows are this client's memory, not host state, so they
+are never mixed into `sessions`. The key is absent when nothing is held.
+
+- **Seen** means the host's last non-empty listing, kept per host in
+  `.previously-seen.json` in the state dir (0600), plus sessions that the
+  spawn ledger, action log or serve-mcp lifecycle file show since then. An
+  empty listing never overwrites the record. A non-empty listing replaces
+  it, so a session removed by another client drops out as soon as a
+  listing with other rows is read.
+- **Sessions this client disposed or archived are never held**;
+  `closedByClient` counts them when other rows are held. A close whose
+  outcome is unknown counts as a close, unless a later listing still
+  showed the session open. That includes an `archive` the host rejected
+  after dispatch: the action log does not tell it from a timeout.
+- **Archived by someone else is held**, marked archived. This client did
+  not close it, and an archived session still belongs in the listing.
+- **Only an empty or failed listing is checked.** A listing that lost some
+  of its rows is taken as given.
+- **The record belongs to one state dir.** Sessions closed from another
+  state dir or client are not known to be closed: if they were the last on
+  the host, they are held until a non-empty listing is read.
+- If the client's own records cannot be read, no session is named and
+  `heldRowsError` says so.
 
 ### Attend (policy-gated gate answering)
 

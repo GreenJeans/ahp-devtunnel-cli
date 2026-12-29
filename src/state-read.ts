@@ -5,7 +5,9 @@
  *  channel. It reads NO registry, build record, board, run log or spawn
  *  ledger for liveness, and carries no ledger data at all (the spawn
  *  ledger is registration data; `sessions` shows it, labelled as such —
- *  `state` does not).
+ *  `state` does not). When the catalog comes back empty or fails, the verb
+ *  adds this client's held rows beside the read, labelled as such
+ *  (src/previously-seen.ts); they never enter `sessions`.
  *
  *  Row shape:
  *    { session, title, turnInFlight, turnsInFlight: [{chat, turn, startedAt, defaultChat}],
@@ -33,6 +35,7 @@ import type { SessionSummary } from "@microsoft/agent-host-protocol";
 import type { AhpClient } from "@microsoft/agent-host-protocol/client";
 import { decodeStatus, relativeAge, statusGlyph, type AhpStatus } from "./map-session.js";
 import { readSessionFacts, type SessionFacts } from "./session-events.js";
+import type { CatalogEntry } from "./previously-seen.js";
 import { mapLimit } from "./session-status.js";
 
 export interface StateRow {
@@ -112,6 +115,9 @@ export interface StateRead {
   counts: { listed: number; archived: number; live: number; inMotion: number; waiting: number; unreadable: number; archivedDisagree: number };
   /** Catalog sessions the read did not include (e.g. filtered). */
   listError: string | null;
+  /** The whole host catalog as listed, before any filter: null when the
+   *  listing failed, absent on a single-session read. */
+  catalog?: CatalogEntry[] | null;
 }
 
 
@@ -182,6 +188,7 @@ export async function readState(client: AhpClient, opts: StateReadOptions = {}):
   let listed: SessionSummary[] = []; let listError: string | null = null;
   try { listed = await listAll(client); } catch (e) { listError = (e as Error).message; }
   const totalListed = listed.length;
+  const catalog = listError !== null ? null : listed.map((s) => ({ uri: s.resource, title: s.title ?? null, archived: decodeStatus(s.status as unknown as number).isArchived }));
   if (opts.label !== undefined) {
     const hit = new Set((await resolveLabel(client, opts.label, { listed })).uris);
     listed = listed.filter((s) => hit.has(s.resource));
@@ -198,7 +205,7 @@ export async function readState(client: AhpClient, opts: StateReadOptions = {}):
   const counts = countOf(rows, opts.label !== undefined ? totalListed : listed.length);
   let shown = opts.includeArchived || opts.session ? rows : rows.filter((r) => !r.terminal.archived);
   if (opts.nowOnly) shown = shown.filter((r) => r.turnInFlight || r.waiting.count > 0);
-  return { rows: shown, counts, listError };
+  return { rows: shown, counts, listError, catalog };
 }
 
 function factsFromCatalog(s: SessionSummary): SessionFacts {

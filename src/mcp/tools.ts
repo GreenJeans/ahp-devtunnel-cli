@@ -59,6 +59,7 @@ import { fetchPendingGates, fetchSessionTurns } from "../read.js";
 import { dispatchReorder, planReorder, reorderTicketPreimage, type ReorderTicketEnvelope } from "../reorder.js";
 import { fetchConfigCompletions, renderResolution, resolveConfig, type ResolveInput } from "../resolve.js";
 import { buildCreateSessionParams, labelOfSpec, parseSpawnSpec } from "../spawn-spec.js";
+import { checkCatalogue, hostScopes } from "../previously-seen.js";
 import { readState } from "../state-read.js";
 import { dispatchToggle, planToggle, toggleTicketPreimage, type ToggleTicketEnvelope } from "../toggle.js";
 import { subscribeTracker } from "../tracker.js";
@@ -198,11 +199,14 @@ function readTools(ctx: McpContext): ToolDef[] {
   const sess = (a: Args) => optStr(a, "session") ?? null;
 
   return [
-    read("list_sessions", "List sessions on the host with motion-true state (status, turns in flight, waiting gates, archived). Read-only.",
+    read("list_sessions", "List sessions on the host with motion-true state (status, turns in flight, waiting gates, archived). When the host lists nothing or the listing fails, heldRows names sessions this client saw there before and did not close: an empty result with heldRows is not proof of no sessions. Read-only.",
       schema({ includeArchived: { type: "boolean" }, nowOnly: { type: "boolean" } }), () => null,
       async (f, a) => {
+        const startedAt = new Date();
         const r = await readState(f.conn.client, { includeArchived: bool(a, "includeArchived", false), nowOnly: bool(a, "nowOnly", false) });
-        return { counts: r.counts, listError: r.listError, sessions: r.rows };
+        const scopes = hostScopes({ scope: f.conn.scope, label: f.conn.label, tunnelId: f.conn.tunnelId, direct: !f.conn.scope.startsWith("tunnel:") });
+        const held = checkCatalogue(ctx.stateDir, scopes, r.catalog ?? null, startedAt, ctx.opts.warn ?? ((s) => console.error(s)), { lifecycleFile: ctx.lifecycle.file });
+        return { counts: { ...r.counts, heldRows: held.heldRows?.rows.length ?? 0 }, listError: r.listError, ...held, sessions: r.rows };
       }),
     read("show_session", "One session's state row plus its open gates across all chats. Read-only; listing a gate never answers it.",
       schema({ session: sessionProp }, ["session"]), sess,

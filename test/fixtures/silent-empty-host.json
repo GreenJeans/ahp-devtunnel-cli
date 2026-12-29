@@ -1,0 +1,13 @@
+{
+  "about": "Shape of a real silent-empty host: four sessions in its descriptor store, all archived, and a clean zero from every listing surface. Ids, titles and paths are synthetic; the capture held no titles.",
+  "store": [
+    { "version": 1, "id": "00000000-0000-4000-8000-00000000000a", "flags": 64, "provider": "claude", "uri": "claude:/00000000-0000-4000-8000-00000000000a", "workingDirectory": "/home/user/work" },
+    { "version": 1, "id": "00000000-0000-4000-8000-00000000000b", "flags": 64, "provider": "claude", "uri": "claude:/00000000-0000-4000-8000-00000000000b", "workingDirectory": "/home/user/work" },
+    { "version": 1, "id": "00000000-0000-4000-8000-00000000000c", "flags": 64, "provider": "claude", "uri": "claude:/00000000-0000-4000-8000-00000000000c", "workingDirectory": "/home/user/work" },
+    { "version": 1, "id": "00000000-0000-4000-8000-00000000000d", "flags": 64, "provider": "claude", "uri": "ahp-session:/00000000-0000-4000-8000-00000000000d", "workingDirectory": "/home/user/work" }
+  ],
+  "servedWhenSilent": {
+    "sessions": { "enumeration": { "mode": "listed+ledger", "listed": 0, "ledger": 0, "archivedSkipped": 0 }, "sessions": [] },
+    "state": { "counts": { "listed": 0, "archived": 0, "live": 0, "inMotion": 0, "waiting": 0, "unreadable": 0, "archivedDisagree": 0 }, "listError": null, "sessions": [] }
+  }
+}

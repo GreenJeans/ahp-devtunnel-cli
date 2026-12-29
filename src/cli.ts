@@ -49,6 +49,7 @@ import { WAIT_TARGETS, waitForGate, waitForSessionStatus, type WaitTarget } from
 import { collectFanout, formatFanout } from "./fanout.js";
 import { formatProbeLine } from "./probe.js";
 import { COMMAND_GROUPS, COMMANDS, FlagError, validateFlags } from "./flags.js";
+import { checkCatalogue, formatHeldRows, hostScopes, type CatalogEntry, type HeldReport } from "./previously-seen.js";
 import { resolveStateDir, stateDir, statePath, stateReadPath } from "./state-dir.js";
 import { formatRollup, INVALID_RIG, resolveRigs, RIGS_ENV, stateRollup, type StateRollup } from "./health.js";
 import { GatewayTimeout } from "./tunnel-gateway.js";
@@ -796,7 +797,7 @@ async function cmdArchive(rest: string[], out: Output): Promise<void> {
   const ticketPreimage = hostScope !== undefined ? hostBoundPreimage(hostScope, { command: direction, sessionUri }) : archiveTicketPreimage(sessionUri, isArchived);
   const mintedTicket = dryRun ? mintTicket(connectorDir, ticketDomain, ticketPreimage) : undefined;
   if (hostScope !== undefined && dryRun) out.line(`host-bound ticket: hostScope=${hostScope} ticketSha256=${mintedTicket}`);
-  if (attempt) { attempt.ticket = confirmSha ?? null; attempt.params = { expectTitle: expectTitle ?? null }; }
+  if (attempt) { attempt.ticket = confirmSha ?? null; attempt.params = { archived: isArchived, expectTitle: expectTitle ?? null }; }
   const { gate, sessionUris } = loadWriteGate(connectorDir);
   if (!sessionUris.has(sessionUri)) throw new CliError("not-allowlisted", `session not in .write-sessions allowlist: ${sessionUri}`);
   if (!dryRun && !gate.enabled) throw new CliError("gate-disabled", "WRITE tier disabled: .write-enabled flag absent");
@@ -2609,6 +2610,18 @@ async function cmdEvents(rest: string[], out: Output): Promise<void> {
     process.off("SIGINT", stop); process.off("SIGTERM", stop); process.stdout.off("error", onEpipe);
   }
 }
+/** Record a good listing, or report the rows held against an empty or
+ *  failed one (src/previously-seen.ts). Prints the held-rows view. */
+function reportHeld(out: Output, host: HostSel, label: HostLabel, catalog: CatalogEntry[] | null, listedAt: Date, live: string[] = []): HeldReport {
+  const scopes = hostScopes({ scope: scopeOf(host), label: label.name, tunnelId: label.tunnelId, direct: host.kind === "direct" });
+  // Only a listing worth recording creates the state dir; a dir that cannot
+  // be created fails the record (a warning), never the read.
+  let dir = resolveStateDir().dir;
+  if (catalog?.length) { try { dir = stateDir(); } catch { /* recordListing warns */ } }
+  const report = checkCatalogue(dir, scopes, catalog, listedAt, (s) => out.err(s), { live });
+  if (report.heldRows) for (const l of formatHeldRows(report.heldRows)) out.line(l);
+  return report;
+}
 /** Motion-true state read (READ tier, session events); see src/state-read.ts. */
 async function cmdState(rest: string[], out: Output): Promise<void> {
   gateHostCommands();
@@ -2617,11 +2630,13 @@ async function cmdState(rest: string[], out: Output): Promise<void> {
   if (!hasTarget(rest) || (one !== undefined && (nowOnly || arg("--label") !== undefined))) throw usageError(`Usage: ${COMMANDS["state"].usage}`, "state requires --tunnel or --url; --session cannot be combined with --now or --label");
   const host = await resolveHost(rest);
   await withHost(host, undefined, async (client, label) => {
+    const startedAt = new Date();
     const r = await readState(client, { ...(one ? { session: one } : {}), ...(arg("--label") !== undefined ? { label: arg("--label") } : {}), nowOnly, includeArchived: rest.includes("--include-archived"), verifyArchived: rest.includes("--verify-archived") });
     const c = r.counts;
     out.line(`Host: ${label.name} (${label.tunnelId}) listed=${c.listed} archived=${c.archived} live=${c.live} inMotion=${c.inMotion} waiting=${c.waiting} unreadable=${c.unreadable} archivedDisagree=${c.archivedDisagree}${r.listError ? ` listError=${JSON.stringify(r.listError)}` : ""}`);
+    const held = r.catalog === undefined ? {} : reportHeld(out, host, label, r.catalog, startedAt);
     for (const row of r.rows) out.line(formatStateRow(row));
-    out.result({ host: label.name, tunnelId: label.tunnelId, readAt: new Date().toISOString(), source: "host", counts: c, listError: r.listError, ...(nowOnly ? { now: nowViewOf(r.rows) } : {}), sessions: r.rows });
+    out.result({ host: label.name, tunnelId: label.tunnelId, readAt: new Date().toISOString(), source: "host", counts: { ...c, heldRows: held.heldRows?.rows.length ?? 0 }, listError: r.listError, ...held, ...(nowOnly ? { now: nowViewOf(r.rows) } : {}), sessions: r.rows });
   });
 }
 /** Reference consumer: advance build-registry entries from the event stream
@@ -2806,7 +2821,8 @@ async function enumerateComposed(client: AhpClient, host: HostSel, label: HostLa
     ...(malformed ? { ledgerMalformedLines: malformed } : {}),
     ...(merged.mode === "ledger-only" ? { limit: `ledger-only: the host's session listing failed (${listError}); only sessions spawned from this state dir are visible` } : {}),
   };
-  return { rows, enumeration };
+  const catalog = listed && listed.map((s) => ({ uri: s.uri, title: s.title, archived: s.isArchived }));
+  return { rows, enumeration, catalog };
 }
 /** The attend policy as the answerer marker for `sessions`: absent = no
  *  marker (derivation by kind); malformed = a stderr warning, no marker. */
@@ -2857,13 +2873,14 @@ async function cmdSessions(rest: string[], out: Output): Promise<void> {
       out.result({ host: label.name, tunnelId: label.tunnelId, ...policyFact, session: row });
       return;
     }
-    const { rows, enumeration } = await enumerateComposed(client, host, label, dir, compose);
+    const { rows, enumeration, catalog } = await enumerateComposed(client, host, label, dir, compose);
     flush();
     const shown = blocked ? rows.filter((r) => r.waiting !== null && !r.hostGone) : rows;
     out.line(`Host: ${label.name} (${label.tunnelId}) enumeration=${enumeration.mode} sessions=${rows.length}${blocked ? ` blocked=${shown.length}` : ""} unreadable=${rows.filter((r) => "readError" in r).length}${rows.some((r) => r.hostGone) ? ` hostGone=${rows.filter((r) => r.hostGone).length}` : ""}${enumeration.archivedSkipped ? ` archivedSkipped=${enumeration.archivedSkipped}` : ""}`);
     if (enumeration.limit) out.line(`limit: ${enumeration.limit}`);
+    const held = reportHeld(out, host, label, catalog, now, rows.filter((r) => !("readError" in r) && !r.hostGone).map((r) => r.uri));
     for (const r of shown) out.line(blocked ? formatBlockedRow(r, now) : formatSessionRow(r, now));
-    out.result({ host: label.name, tunnelId: label.tunnelId, enumeration, ...policyFact, ...(blocked ? { blocked: shown } : { sessions: shown }) });
+    out.result({ host: label.name, tunnelId: label.tunnelId, enumeration, ...held, ...policyFact, ...(blocked ? { blocked: shown } : { sessions: shown }) });
   });
 }
 const buildTag = (r: SessionRow): string => (r.ledger ? (r.ledger.build ? `build=${r.ledger.build.name}` : "build=null") : "build=-");
