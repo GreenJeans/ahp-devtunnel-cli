@@ -1297,9 +1297,10 @@ and at the end of every cycle:
   "target": "<hostScope>", "lastBeat": "<ISO>", "cadenceS": 20,
   "pid": 12345, "startedAt": "<ISO>", "state": "running|stopped", "dryRun": false,
   "policy": "<policy path>", "actionLog": "<path>", "gateEventFile": "<path>", "cycles": 3,
-  "version": "<cli version>", "alert": "STALE-TICKET-REGIME|null",
+  "version": "<cli version>", "alert": "STALE-TICKET-REGIME|READ-FAILING|null",
+  "readAlarm": "READ-FAILING|null", "failedInARow": 0,
   "driverMode": "poll|connecting|follow|fallback", "driverAlarm": "DRIVER-MODE-FALLBACK|null",
-  "lastCycle": { "at": "<ISO>", "ok": true, "sessions": 5, "waiting": 2, "decisions": 1, "via": "stream|reconcile|poll" }
+  "lastCycle": { "at": "<ISO>", "ok": true, "sessions": 5, "waiting": 2, "decisions": 1, "via": "stream|reconcile|poll", "unread": 463 }
               | { "at": "<ISO>", "ok": false, "error": "<message>" } | null }
 ```
 
@@ -1309,6 +1310,15 @@ and at the end of every cycle:
   `driverAlarm` is `DRIVER-MODE-FALLBACK` for exactly as long as attend
   is in `fallback`. `lastCycle.via` (follow runs only) says which read
   the cycle was.
+- `readAlarm` is `READ-FAILING` while attend's reads are failing: three
+  cycles in a row failed, or three full reads in a row never got through the
+  host's session listing (single sessions may still be read fine; the log
+  line says which). Attend may be missing gates. It is raised and cleared
+  once each on the log, clears by itself on a good read, and is not written
+  to the gate event file. `alert` carries it too, unless
+  `STALE-TICKET-REGIME` stands.
+- `lastCycle.unread`, when present, is how many known sessions attend has
+  still to read (see **Slow hosts**).
 - In follow mode a quiet stream still beats the heartbeat every
   `cadenceS` (without reading the host), so the dead rule below holds.
 
@@ -1334,9 +1344,12 @@ and at the end of every cycle:
 - Live attend under the `.read-only` latch: refused before any host I/O.
 - One attend per target: a lock file `attend-<target slug>-<hash>.lock`
   in the state dir (created exclusively, holding `{pid, target,
-  startedAt}`). A lock whose pid is alive refuses the start; a lock whose
-  pid is dead is stale and is replaced (noted on stderr). The lock is
-  removed on exit.
+  startedAt}`). It refuses the start only while its pid is alive **and** is
+  an attend for the same target, judged by that process's command line. A
+  pid that is dead, or now belongs to something else, makes the lock stale:
+  it is replaced, and stderr says why. If the process is alive but its
+  command line cannot be read, attend refuses and names the lock to remove.
+  The lock is removed on exit.
 
 **Follow mode (`--follow`).** The host's root channel pushes a
 notification whenever a session's summary changes (`root/sessionSummaryChanged`:
@@ -1355,7 +1368,25 @@ opens.
 - **Reconcile.** Notifications are not replayed, so attend does a full
   read at start and again every time the stream comes (back) up.
 - **No polling while following.** A quiet stream only beats the
-  heartbeat.
+  heartbeat (and runs any read still owed, below).
+- **Slow hosts.** One read is bounded at 30 s. At the bound it is cancelled:
+  its connection is dropped (the protocol has no other way to say so; a
+  host may still finish work it had already begun). What it had read is
+  decided, and only what it missed is read next:
+  - a session the stream reports is always read by itself at once, also
+    right after a failed read, and is retried until it can be read;
+  - sessions a full read did not reach follow in reads of up to 32, with
+    changes from the stream served in between;
+  - a full read that never got the whole listing is tried again after one
+    cadence, then two, up to eight. A change of the catalogue meanwhile
+    joins that read instead of starting another;
+  - a session the host says it no longer has is not retried and fails
+    nothing. One that cannot be read otherwise is tried three times, then
+    left until it changes.
+
+  Every read takes sessions the listing shows waiting for input first, then
+  running ones. Without `--follow` a poll cut short is finished before the
+  next one starts.
 - **Stream down → alarmed fallback.** The stream is down when its
   connection closes or errors, or when a protocol `ping` (every 5 s) gets
   no answer within 5 s (a half-open socket); a first connect that fails

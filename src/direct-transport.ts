@@ -18,6 +18,7 @@ import { assertConnected } from "./connection.js";
 import type { Secret } from "./github-device-auth.js";
 import { isLoopbackLiteral, TOKEN_ENV, type DirectTarget } from "./direct.js";
 import { CliError } from "./json-output.js";
+import { orAbort } from "./session-read.js";
 import { WireLog } from "./wire.js";
 
 /** The tunnel transport's frame/queue/capability logic is transport-
@@ -27,7 +28,7 @@ export class DirectTransport extends TunnelTransport implements AhpTransport {}
 /** `token` omitted = an unauthenticated connection: allowed only to a
  *  loopback IP literal (checked here, before any socket), and sent with no
  *  Authorization header at all (never an empty Bearer). */
-export interface DirectOpenOptions { token?: Secret; writeGate?: WriteGate; timeoutMs?: number; flagPath?: string; /** --wire <file>: append every frame (redacted, src/wire.ts) to this file. */ wireFile?: string; }
+export interface DirectOpenOptions { token?: Secret; writeGate?: WriteGate; timeoutMs?: number; flagPath?: string; /** --wire <file>: append every frame (redacted, src/wire.ts) to this file. */ wireFile?: string; /** Aborting drops a socket that is still opening. */ signal?: AbortSignal; }
 
 export async function openDirectTransport(target: DirectTarget, opts: DirectOpenOptions): Promise<DirectTransport> {
   // Kill-switch: refuse before any socket exists, exactly as tunnel mode does.
@@ -35,6 +36,7 @@ export async function openDirectTransport(target: DirectTarget, opts: DirectOpen
   if (!opts.token && !isLoopbackLiteral(new URL(target.url).hostname)) {
     throw new CliError("usage", `${target.label}: no connection token — an unauthenticated connection is allowed only to a loopback IP literal (127.0.0.0/8, ::1); pass --token-file <path> or set ${TOKEN_ENV}`);
   }
+  opts.signal?.throwIfAborted();
   const timeoutMs = opts.timeoutMs ?? 30000;
   // The socket opens socketUrl (which carries ?tkn= when the target has
   // a query token); a Bearer header is sent only for a token that did
@@ -46,7 +48,7 @@ export async function openDirectTransport(target: DirectTarget, opts: DirectOpen
   let timer: NodeJS.Timeout | undefined;
   try {
     await Promise.race([
-      new Promise<void>((res, rej) => { ws.once("open", res); ws.once("error", rej); }),
+      orAbort(new Promise<void>((res, rej) => { ws.once("open", res); ws.once("error", rej); }), opts.signal),
       new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new GatewayTimeout("websocket open")), timeoutMs); }),
     ]);
   } catch (e) {

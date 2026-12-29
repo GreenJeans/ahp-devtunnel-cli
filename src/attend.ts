@@ -34,13 +34,19 @@
  *  (`driver_mode_alarm`); stream recovery clears it with its own event
  *  (`driver_mode_cleared`). Without `--follow`, attend polls as before and
  *  says so (heartbeat `driverMode: "poll"`). The decision path is the same
- *  code in every mode. */
+ *  code in every mode.
+ *
+ *  A read that fails or falls short never blinds the loop: it is cancelled
+ *  at its bound, what it did read is decided, and only the sessions it
+ *  missed are read next, one short read at a time (src/attend-reads.ts). */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, constants as fsConstants, existsSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync, appendFileSync } from "node:fs";
 import { open as openFile, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { boundedRead, OwedReads, readNothing, tallyOf, type Wanted } from "./attend-reads.js";
+import { identifyPid, type PidIdentity } from "./attend-process.js";
 import { CliError } from "./json-output.js";
 import { scrubCommandLine } from "./scrub.js";
 import { STATE_FILE_MODE } from "./state-dir.js";
@@ -71,17 +77,16 @@ export const STALE_TICKET_REGIME = "STALE-TICKET-REGIME";
  *  the composed read had no timeout at any layer, so one channel whose
  *  subscribe a wedged host never answered stalled the loop's first read
  *  forever — the loop never beat again while the follower kept pinging
- *  on its own connection. On expiry the read rejects with
- *  `read timed out after ${READ_TIMEOUT_MS}ms` and the cycle takes the
- *  ordinary failed-cycle path; the loop lives. */
+ *  on its own connection. At the bound the read is cancelled (its
+ *  connection closes) and returns the sessions it got to; with none, it
+ *  rejects with `read timed out after ${READ_TIMEOUT_MS}ms` and the cycle
+ *  takes the ordinary failed-cycle path; the loop lives. */
 export const READ_TIMEOUT_MS = 30_000;
-
-/** Race `p` against a deadline (attend-follow's shape): rejection reads
- *  `${what} timed out after ${ms}ms`. */
-function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
-  let t: NodeJS.Timeout | undefined;
-  return Promise.race([p, new Promise<never>((_, rej) => { t = setTimeout(() => rej(new Error(`${what} timed out after ${ms}ms`)), ms); })]).finally(() => clearTimeout(t));
-}
+/** This many failed cycles in a row, or full reads in a row that never got
+ *  through the host's listing, raise READ_ALARM: attend may be missing
+ *  gates. A cycle fails when its read returns nothing usable. */
+export const READ_ALARM_STREAK = 3;
+export const READ_ALARM = "READ-FAILING";
 /** The one gate kind attend can ever answer. */
 export const ANSWERABLE_KIND = "tool-confirmation";
 /** Kinds attend never answers, whatever the policy says (compile ruling:
@@ -258,10 +263,16 @@ export interface Heartbeat {
   cycles: number;
   /** The CLI version the running driver was started from. */
   version: string;
-  /** Named alert while a condition needs a human, else null. The one
-   *  alert today is "STALE-TICKET-REGIME": a streak of consecutive
-   *  sha-mismatch answer refusals (see STALE_REGIME_STREAK). */
+  /** Named alert while a condition needs a human, else null:
+   *  "STALE-TICKET-REGIME" (a streak of consecutive sha-mismatch answer
+   *  refusals, see STALE_REGIME_STREAK), else "READ-FAILING" (reads keep
+   *  failing, see READ_ALARM_STREAK). */
   alert: string | null;
+  /** READ_ALARM while it stands, else null (also when `alert` names the
+   *  other condition). */
+  readAlarm: string | null;
+  /** Cycles failed in a row, up to now. */
+  failedInARow: number;
   /** The input path in force (B1b): `poll` = started without `--follow`
    *  (the named poll mode); `connecting` = `--follow`, the stream not yet
    *  up (bounded by the follower's connect timeout); `follow` = the host
@@ -270,7 +281,10 @@ export interface Heartbeat {
   driverMode: DriverMode;
   /** DRIVER_MODE_ALARM while in fallback, else null. */
   driverAlarm: string | null;
-  lastCycle: { at: string; ok: boolean; sessions?: number; waiting?: number; decisions?: number; error?: string; via?: ObservedVia } | null;
+  lastCycle: { at: string; ok: boolean; sessions?: number; waiting?: number; decisions?: number; error?: string; via?: ObservedVia;
+    /** Sessions attend knows of and has still to read, when there are any:
+     *  a full read fell short and the rest is being worked through. */
+    unread?: number } | null;
 }
 
 /** Atomic rewrite (tmp + rename, 0600). */
@@ -288,11 +302,6 @@ export function heartbeatDead(hb: Pick<Heartbeat, "lastBeat" | "cadenceS">, now:
 
 // ---- single instance per target -------------------------------------------
 
-export function pidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return (e as { code?: string }).code === "EPERM"; }
-}
-
 /** Lock file name for a target: readable slug + a short hash (no collisions
  *  between targets that slug alike). */
 export function lockFileFor(target: string): string {
@@ -300,30 +309,44 @@ export function lockFileFor(target: string): string {
   return `attend-${slug}-${createHash("sha256").update(target).digest("hex").slice(0, 8)}.lock`;
 }
 
-/** Take the per-target lock (O_EXCL). A lock whose pid is dead is stale and
- *  replaced; a live pid (or an unreadable lock) refuses loudly. Returns the
- *  release function (removes the lock only while it is still ours). */
-export function acquireLock(stateDirPath: string, target: string): { path: string; release: () => void; replacedStale: number | null } {
+/** Locks this process holds. Its own pid in a lock it does NOT hold is a
+ *  previous process's, reused (a service in a container often gets the same
+ *  pid back at every start). */
+const heldLocks = new Set<string>();
+
+/** Take the per-target lock (O_EXCL). It is honored only while the process it
+ *  names is alive AND an attend for this target (src/attend-process.ts); a
+ *  dead or reused pid makes it stale, and it is replaced. A live process that
+ *  cannot be identified, or an unreadable lock, refuses loudly: two attends on
+ *  one target must never run. Returns the release function (removes the lock
+ *  only while it is still ours). */
+export function acquireLock(stateDirPath: string, target: string, identify: (pid: number, target: string) => PidIdentity = identifyPid): { path: string; release: () => void; replacedStale: number | null; staleReason: string | null } {
   const p = join(stateDirPath, lockFileFor(target));
   const body = JSON.stringify({ pid: process.pid, target, startedAt: new Date().toISOString() }) + "\n";
-  let replacedStale: number | null = null;
+  let replacedStale: number | null = null; let staleReason: string | null = null;
   for (let tries = 0; tries < 2; tries++) {
     try {
       const fd = openSync(p, "wx", STATE_FILE_MODE);
       try { writeSync(fd, body); } finally { closeSync(fd); }
+      heldLocks.add(p);
       const release = () => {
+        heldLocks.delete(p);
         try { if ((JSON.parse(readFileSync(p, "utf8")) as { pid?: unknown }).pid === process.pid) rmSync(p, { force: true }); } catch { /* gone */ }
       };
-      return { path: p, release, replacedStale };
+      return { path: p, release, replacedStale, staleReason };
     } catch (e) {
       if ((e as { code?: string }).code !== "EEXIST") throw e;
-      let held: { pid?: unknown } | null = null;
-      try { held = JSON.parse(readFileSync(p, "utf8")) as { pid?: unknown }; } catch { held = null; }
+      let held: { pid?: unknown } | null = null; let text = "";
+      try { text = readFileSync(p, "utf8"); held = JSON.parse(text) as { pid?: unknown }; } catch { held = null; }
       const pid = typeof held?.pid === "number" ? held.pid : NaN;
       if (held === null || !Number.isInteger(pid)) throw new CliError("usage", `attend: lock ${p} exists but is unreadable — refusing to start (one attend per target); remove it if no attend is running for ${target}`);
-      if (pidAlive(pid)) throw new CliError("usage", `attend: another attend (pid ${pid}) already holds ${p} for target ${target} — one attend per target; refusing to start`);
+      const who = pid === process.pid ? (heldLocks.has(p) ? "attend" : "other") : identify(pid, target);
+      if (who === "attend") throw new CliError("usage", `attend: another attend (pid ${pid}) already holds ${p} for target ${target} — one attend per target; refusing to start`);
+      if (who === "unknown") throw new CliError("usage", `attend: lock ${p} names pid ${pid}, which is running but cannot be identified — refusing to start (one attend per target); remove the lock if that process is not an attend for ${target}`);
+      // Identifying took time: remove only the very lock that was judged.
+      try { if (readFileSync(p, "utf8") !== text) continue; } catch { continue; }
       rmSync(p, { force: true });
-      replacedStale = pid;
+      replacedStale = pid; staleReason = who === "dead" ? "not running" : "running, but not an attend for this target";
     }
   }
   throw new CliError("usage", `attend: could not take lock ${p} (raced another starter) — refusing to start`);
@@ -334,7 +357,7 @@ export function acquireLock(stateDirPath: string, target: string): { path: strin
 export function assertHeartbeatFree(path: string, target: string): void {
   let hb: Partial<Heartbeat>;
   try { hb = JSON.parse(readFileSync(path, "utf8")) as Partial<Heartbeat>; } catch { return; }
-  if (hb.state === "running" && hb.target !== target && typeof hb.pid === "number" && hb.pid !== process.pid && pidAlive(hb.pid)) {
+  if (hb.state === "running" && typeof hb.target === "string" && hb.target !== target && typeof hb.pid === "number" && hb.pid !== process.pid && ["attend", "unknown"].includes(identifyPid(hb.pid, hb.target))) {
     throw new CliError("usage", `attend: heartbeat ${path} belongs to a live attend (pid ${hb.pid}) for target ${hb.target} — declare a separate "heartbeat" path in this target's policy`);
   }
 }
@@ -524,6 +547,8 @@ export class FollowInbox {
   private wakeAll = false;
   private transitions: ({ kind: "down"; reason: string } | { kind: "up" })[] = [];
   private notify: (() => void) | null = null;
+  /** Wakes folded into a catalog wake already handed out. */
+  private folded = new Map<string, number>();
   /** A session summary changed (uri), or the whole catalog may have (null). */
   wake(uri: string | null, atMs: number = Date.now()): void {
     if (uri === null) this.wakeAll = true;
@@ -532,13 +557,20 @@ export class FollowInbox {
   }
   down(reason: string): void { this.transitions.push({ kind: "down", reason }); this.kick(); }
   up(): void { this.transitions.push({ kind: "up" }); this.kick(); }
-  /** Drop pending wakes (a full read is about to cover them). */
-  clearWakes(): void { this.wakes.clear(); this.wakeAll = false; }
+  /** Hand over the pending wakes to a full read about to cover them. The
+   *  caller owes a read to any that read does not reach. */
+  coverWakes(): Map<string, number> {
+    const covered = new Map([...this.wakes, ...this.folded]); // folded ones are older: they win
+    this.wakes.clear(); this.folded.clear(); this.wakeAll = false;
+    return covered;
+  }
+  /** The next down/up, if one is pending. */
+  takeTransition(): FollowSignal | null { return this.transitions.shift() ?? null; }
   private kick(): void { const n = this.notify; this.notify = null; n?.(); }
   private take(): FollowSignal | null {
     const t = this.transitions.shift();
     if (t) return t;
-    if (this.wakeAll) { this.clearWakes(); return { kind: "wake", sessions: "all" }; }
+    if (this.wakeAll) { this.folded = this.coverWakes(); return { kind: "wake", sessions: "all" }; }
     if (this.wakes.size) { const s = this.wakes; this.wakes = new Map(); return { kind: "wake", sessions: s }; }
     return null;
   }
@@ -760,7 +792,23 @@ export interface CycleRead {
    *  as they are this cycle (not resolved, not ended). Absent = a full
    *  read of the target. */
   scope?: string[];
+  /** Sessions this read did not get to: it was cancelled at its bound, or
+   *  lost its connection. Also in `presence.unreadable`, so their open gates
+   *  are left alone; attend reads them next. */
+  unread?: string[];
+  /** Sessions the host itself says it no longer has. Also in
+   *  `presence.unreadable`; never retried, and never a failure of the read. */
+  gone?: string[];
+  /** A full read whose listing was cut off: there may be sessions it does
+   *  not know of. It then carries a `scope`. */
+  listingCut?: boolean;
+  /** Why sessions could not be read (the first reason seen). */
+  error?: string;
 }
+
+/** A read of exactly these sessions. As for `read`, the signal aborts at the
+ *  read bound: stop, close the connection, return what was read. */
+export type ReadSessions = (uris: string[], signal: AbortSignal) => Promise<CycleRead>;
 
 /** Follow-mode inputs (B1b). Absent = poll mode, unchanged. */
 export interface AttendFollow {
@@ -768,7 +816,7 @@ export interface AttendFollow {
   inbox: FollowInbox;
   /** A composed read of exactly these sessions (the decision path's
    *  input on a stream wake); the result carries `scope`. */
-  readSessions: (uris: string[]) => Promise<CycleRead>;
+  readSessions: ReadSessions;
 }
 
 export interface AttendDeps {
@@ -777,7 +825,10 @@ export interface AttendDeps {
   stateDir: string;
   dryRun: boolean;
   /** One composed read of the target (all sessions; the waiting ones returned). */
-  read: () => Promise<CycleRead>;
+  read: (signal: AbortSignal) => Promise<CycleRead>;
+  /** Poll mode: reads what a full read left unread (follow mode has its
+   *  own). Absent = every poll starts over. */
+  readSessions?: ReadSessions;
   /** Bound on one cycle's read (full or targeted); READ_TIMEOUT_MS
    *  unless a test injects a smaller bound. */
   readTimeoutMs?: number;
@@ -832,6 +883,8 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
   let cycles = 0; let failedCycles = 0;
   let lastCycle: Heartbeat["lastCycle"] = null;
   let shaMismatchStreak = 0;
+  let failedInARow = 0; let fullFailedInARow = 0; let readAlarmed = false;
+  const readFailing = () => failedInARow >= READ_ALARM_STREAK || fullFailedInARow >= READ_ALARM_STREAK;
   const host = { ...d.host };
   // B1b: the input path in force. Without d.follow this stays "poll" and
   // the loop below behaves exactly as before (sleep(cadence) between reads).
@@ -840,7 +893,8 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
   const beat = (state: Heartbeat["state"] = "running") => writeHeartbeat(d.policy.heartbeat, {
     kind: "attend", host: host.label, hostSource: host.source, target: d.target, lastBeat: now().toISOString(), cadenceS: d.policy.cadenceS,
     pid: process.pid, startedAt, state, dryRun: d.dryRun, policy: d.policy.path, actionLog, gateEventFile: d.policy.gateEventFile, cycles,
-    version: d.version ?? "unknown", alert: shaMismatchStreak >= STALE_REGIME_STREAK ? STALE_TICKET_REGIME : null,
+    version: d.version ?? "unknown", alert: shaMismatchStreak >= STALE_REGIME_STREAK ? STALE_TICKET_REGIME : readFailing() ? READ_ALARM : null,
+    readAlarm: readFailing() ? READ_ALARM : null, failedInARow,
     driverMode: mode, driverAlarm: mode === "fallback" ? DRIVER_MODE_ALARM : null, lastCycle,
   });
   // Gate events: failure-isolated — an emission error goes to the action
@@ -915,45 +969,87 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
     alarmRaisedMs = null;
     beat();
   };
-  /** What the next cycle reads: everything, or the sessions the stream
-   *  woke (with when each wake arrived). */
-  type Plan = { kind: "full"; via: ObservedVia } | { kind: "targeted"; wakes: Map<string, number> };
-  let plan = { kind: "full", via: d.follow ? "reconcile" : "poll" } as Plan;
-  /** Wait for the next cycle and set `plan`. Poll mode: sleep(cadence),
-   *  exactly as before. Follow mode: wait on the stream — a wake reads the
-   *  woken sessions at once; a quiet cadence only beats the heartbeat (it
-   *  is not a poll). Connecting/fallback: poll at cadence, and a
-   *  transition (down/up) ends the wait at once. `failed` (the last read
-   *  failed): the next read is a full one. */
-  const waitNext = async (failed: boolean): Promise<void> => {
-    if (!d.follow) { await sleep(cadenceMs, signal); plan = { kind: "full", via: "poll" }; return; }
+  /** What the next cycle reads: everything (`wanted` = the wakes that read
+   *  is to cover), or just the sessions in `wanted`. */
+  type Plan = { full: boolean; via: ObservedVia; wanted: Wanted };
+  const readSessions = d.follow?.readSessions ?? d.readSessions;
+  const owed = new OwedReads(cadenceMs);
+  /** Polling: the next poll reads everything, so no full read is ever owed. */
+  const polling = () => mode === "poll" || mode === "fallback";
+  const fullPlan = (via: ObservedVia): Plan => ({ full: true, via, wanted: d.follow?.inbox.coverWakes() ?? new Map() });
+  const sessionsPlan = (wanted: Wanted): Plan => ({ full: false, wanted, via: [...wanted.values()].some((w) => w !== null) ? "stream" : polling() ? "poll" : "reconcile" });
+  const owedPlan = (): Plan | null => {
+    const next = owed.next(!polling());
+    return next === null ? null : next === "full" ? fullPlan("reconcile") : sessionsPlan(next.sessions);
+  };
+  let plan = fullPlan(d.follow ? "reconcile" : "poll");
+  let wokenLast = false;
+  /** Wait for the next cycle and set `plan`. Poll mode: sleep(cadence), then
+   *  a full read, unless the last one left sessions unread: those come first.
+   *  Follow mode: wait on the stream — a wake reads the woken sessions at
+   *  once, whatever became of the read before it; reads still owed run when
+   *  due, between wakes; a quiet cadence only beats the heartbeat (it is not
+   *  a poll). Connecting/fallback: poll at cadence, and a transition
+   *  (down/up) ends the wait at once. */
+  const waitNext = async (): Promise<void> => {
+    if (!d.follow) {
+      const rest = owedPlan();
+      if (rest) { plan = rest; return; }
+      await sleep(cadenceMs, signal);
+      plan = owedPlan() ?? fullPlan("poll");
+      return;
+    }
     const inbox = d.follow.inbox;
     for (;;) {
       if (signal.aborted) return;
-      const sig = await inbox.next(cadenceMs, signal);
+      const dueIn = owed.dueIn(!polling());
+      // After a wake's read, a read that is due goes first: a busy stream must not starve it.
+      const sig = dueIn === 0 && wokenLast ? inbox.takeTransition() : await inbox.next(Math.min(cadenceMs, Math.ceil(dueIn)), signal);
       if (signal.aborted) return;
+      wokenLast = false;
       if (sig === null) {
-        if (mode === "follow" && !failed) { beat(); continue; } // heartbeat only — follow mode never polls
-        plan = { kind: "full", via: mode === "follow" ? "reconcile" : "poll" };
+        const next = owedPlan();
+        if (next) { plan = next; return; }
+        if (dueIn < cadenceMs) continue; // woke for a read that is due any moment
+        if (mode === "follow") { beat(); continue; } // heartbeat only — follow mode never polls
+        plan = fullPlan("poll");
         return;
       }
       if (sig.kind === "down") {
         enterFallback(sig.reason);
         // Poll at once: whatever the dying stream did not deliver is read now.
-        plan = { kind: "full", via: "poll" };
+        plan = fullPlan("poll");
         return;
       }
       if (sig.kind === "up") {
+        const starting = mode === "connecting";
         enterFollow();
-        // Stream notifications are not replayed: reconcile with a full read.
-        inbox.clearWakes();
-        plan = { kind: "full", via: "reconcile" };
+        // Stream notifications are not replayed: reconcile with a full read —
+        // at once after an outage; at the start, once the first one is through.
+        if (starting && owed.joinFull()) continue;
+        plan = fullPlan("reconcile");
         return;
       }
-      plan = failed || sig.sessions === "all" ? { kind: "full", via: mode === "follow" ? "reconcile" : "poll" } : { kind: "targeted", wakes: sig.sessions };
-      if (plan.kind === "full") inbox.clearWakes();
+      let woken = sig.sessions;
+      if (woken === "all") {
+        if (polling() || !owed.joinFull()) { plan = fullPlan(mode === "follow" ? "reconcile" : "poll"); return; }
+        woken = inbox.coverWakes();
+        if (!woken.size) continue;
+      }
+      plan = { full: false, via: "stream", wanted: owed.earliest(woken) };
+      wokenLast = true;
       return;
     }
+  };
+  /** Count a cycle toward the read alarm; say so once when it is raised and once when it clears. */
+  const countRead = (failed: boolean, full: boolean, listed: boolean, why: string) => {
+    failedInARow = failed ? failedInARow + 1 : 0;
+    if (full) fullFailedInARow = listed ? 0 : fullFailedInARow + 1;
+    if (readFailing() === readAlarmed) return;
+    readAlarmed = !readAlarmed;
+    log(readAlarmed
+      ? `error ${READ_ALARM}: ${failedInARow >= READ_ALARM_STREAK ? `${failedInARow} failed cycles in a row` : `${fullFailedInARow} full reads in a row never got through the host's session listing (sessions are still read one by one as they change)`} — attend may be missing gates; last error: ${why}`
+      : `${READ_ALARM} cleared: attend's reads are getting through again`);
   };
   const record = (a: Omit<AttendAction, "at" | "target">) => {
     appendAttendAction(d.stateDir, { at: now().toISOString(), target: d.target, ...a });
@@ -966,30 +1062,38 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
     while (!signal.aborted && (d.maxCycles === undefined || cycles < d.maxCycles)) {
       cycles++;
       const cyclePlan: Plan = plan;
-      const via: ObservedVia = cyclePlan.kind === "targeted" ? "stream" : cyclePlan.via;
-      let read: CycleRead;
+      const { full, via, wanted } = cyclePlan;
+      let read: CycleRead | null = null; let failure: string | null = null;
       try {
-        read = await withTimeout(cyclePlan.kind === "targeted" ? d.follow!.readSessions([...cyclePlan.wakes.keys()]) : d.read(), d.readTimeoutMs ?? READ_TIMEOUT_MS, "read");
+        read = await boundedRead((stop) => (full ? d.read(stop) : readSessions!([...wanted.keys()], stop)), d.readTimeoutMs ?? READ_TIMEOUT_MS);
         if (read.host) { host.label = read.host.label; host.source = read.host.source; }
+        if (readNothing(read)) failure = read.error ?? "no session could be read";
       } catch (e) {
         // A usage error (e.g. --tunnel given as a name, not the id the answer
         // verb requires) will fail every cycle: stop loudly instead.
         if (e instanceof CliError && e.code === "usage") throw e;
+        failure = (e as Error).message;
+      }
+      if (readSessions) owed.settle({ full, wanted, read, failed: failure !== null, polling: polling() });
+      countRead(failure !== null, full, read !== null && !read.listingCut, failure ?? read?.error ?? "the listing was cut off");
+      if (read === null || failure !== null) {
         failedCycles++;
-        lastCycle = { at: now().toISOString(), ok: false, error: (e as Error).message, ...(d.follow ? { via } : {}) };
-        log(`cycle ${cycles}: read failed: ${(e as Error).message}`);
+        lastCycle = { at: now().toISOString(), ok: false, error: failure ?? "", ...(d.follow ? { via } : {}), ...(owed.unread ? { unread: owed.unread } : {}) };
+        log(`cycle ${cycles}: read failed: ${failure}`);
         beat();
         if (signal.aborted || (d.maxCycles !== undefined && cycles >= d.maxCycles)) break;
-        await waitNext(true);
+        await waitNext();
         continue;
       }
+      if (read.unread?.length || read.listingCut) log(`cycle ${cycles}: partial read: ${tallyOf(read).read.size} session(s) read, ${read.unread?.length ?? 0} not reached${read.listingCut ? ", and the host's listing was cut off" : ""} — deciding what was read; the rest is read next`);
       // A targeted read covers only its sessions: nothing else resolves or ends this cycle.
       const scope = read.scope ? new Set(read.scope) : null;
       // gate_opened provenance (follow mode only; poll-mode lines unchanged).
       const provenance = (uri: string): Pick<GateEvent, "observed_via" | "wake_ts"> => {
         if (!d.follow) return {};
-        const w = cyclePlan.kind === "targeted" ? cyclePlan.wakes.get(uri) : undefined;
-        return { observed_via: via, ...(w !== undefined ? { wake_ts: new Date(w).toISOString() } : {}) };
+        const w = full ? undefined : wanted.get(uri);
+        if (typeof w === "number") return { observed_via: "stream", wake_ts: new Date(w).toISOString() };
+        return { observed_via: via === "stream" ? "reconcile" : via };
       };
       let made = 0;
       // Every gate open on this read (complete before any answer runs, so
@@ -1119,10 +1223,10 @@ export async function runAttendLoop(d: AttendDeps): Promise<AttendSummary> {
         };
         try { sink.emit(ev); } catch (e) { onEmitError(e as Error, ev); }
       }
-      lastCycle = { at: now().toISOString(), ok: true, sessions: read.sessions, waiting: read.waiting.length, decisions: made, ...(d.follow ? { via } : {}) };
+      lastCycle = { at: now().toISOString(), ok: true, sessions: read.sessions, waiting: read.waiting.length, decisions: made, ...(d.follow ? { via } : {}), ...(owed.unread ? { unread: owed.unread } : {}) };
       beat();
       if (signal.aborted || (d.maxCycles !== undefined && cycles >= d.maxCycles)) break;
-      await waitNext(false);
+      await waitNext();
     }
   } finally {
     try { await sink.flush(); } catch { /* emission is failure-isolated */ }

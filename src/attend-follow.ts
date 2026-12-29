@@ -80,7 +80,11 @@ export async function runRootFollower(inbox: FollowInbox, opts: RootFollowerOpti
   while (!signal.aborted) {
     let conn: FollowConnection;
     try {
-      conn = await withTimeout(o.connect(), o.connectTimeoutMs, "follow connect");
+      const opening = o.connect();
+      let late = false;
+      // A connect given up on can still succeed later: close it, or it stays open for good.
+      opening.then((c) => { if (late) void c.close().catch(() => {}); }, () => {});
+      conn = await withTimeout(opening, o.connectTimeoutMs, "follow connect").catch((e: unknown) => { late = true; throw e; });
     } catch (e) {
       down(`connect failed: ${errMsg(e)}`);
       await sleep(o.backoffMs[Math.min(attempt++, o.backoffMs.length - 1)], signal);
