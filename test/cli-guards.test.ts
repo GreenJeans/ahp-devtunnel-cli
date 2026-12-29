@@ -158,7 +158,7 @@ test("spawn ticket: spawn-send's ticket binds spec + \\n + text; legacy hashes a
 });
 
 test("spawn spec shape: malformed specs refuse as usage errors after the ticket check, before gate files or network", async () => {
-  const bad = { "null.json": "null", "arr.json": "[]", "cfg.json": JSON.stringify({ config: "autoApprove" }), "wd.json": JSON.stringify({ workingDirectories: "/x" }) };
+  const bad = { "null.json": "null", "arr.json": "[]", "cfg.json": JSON.stringify({ config: "autoApprove" }), "wd.json": JSON.stringify({ workingDirectories: "/x" }), "cwd.json": JSON.stringify({ cwd: "/x" }), "typo.json": JSON.stringify({ workingDirectory: "/x" }) };
   const f = tmpFiles({ ...bad, "text.md": TEXT });
   for (const [name, spec] of Object.entries(bad)) {
     for (const argv of [
@@ -167,7 +167,7 @@ test("spawn spec shape: malformed specs refuse as usage errors after the ticket 
     ]) {
       const r = await runCli(argv, ["writeEnabled"]);
       assert.equal(r.exitCode, 1, `${argv[0]} ${name}`);
-      assert.match(r.err, /spec file must be a JSON object|"config" must be a JSON object|"workingDirectories" must be an array of strings/, `${argv[0]} ${name}`);
+      assert.match(r.err, /spec file must be a JSON object|"config" must be a JSON object|"workingDirectories" must be an array of strings|unknown top-level key "(cwd|workingDirectory)" \(accepted: /, `${argv[0]} ${name}`);
       assert.equal(r.fetches, 0, `${argv[0]} ${name}`); assert.deepEqual(r.connectorWrites, [], `${argv[0]} ${name}`);
     }
   }

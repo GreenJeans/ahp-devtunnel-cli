@@ -36,6 +36,8 @@ class FakeHost {
   rejectNextDispatch: string | undefined;
   refuseDispose: RpcError | undefined;
   completeTurns = true;
+  /** createSession succeeds, but the record loses its workingDirectories. */
+  dropFolders = false;
   /** Action type the host receives and never acts on, and what runs once
    *  the sender has begun waiting for it. */
   ignore: { type: string; then: () => void } | undefined;
@@ -125,7 +127,7 @@ class FakeHost {
         host.requests.push({ method, params });
         switch (method) {
           case "listSessions": return { items: [...host.sessions.values()].map((s) => ({ resource: s.resource, provider: s.provider, title: s.title, status: s.status, modifiedAt: "2026-12-21T00:00:00.000Z" })) };
-          case "createSession": host.sessions.set(params.channel, host.sessionState(params.channel, "Created")); return null;
+          case "createSession": host.sessions.set(params.channel, { ...host.sessionState(params.channel, "Created"), ...(params.workingDirectories && !host.dropFolders ? { workingDirectories: params.workingDirectories } : {}) }); return null;
           case "createChat": {
             host.chats.set(params.chat, host.chatState(params.chat));
             const s = host.sessions.get(params.channel)!; s.chats = [{ resource: params.chat }]; s.defaultChat = params.chat;
@@ -467,6 +469,39 @@ test("new_session emits created lifecycle, dispose emits disposed; ledger writte
     assert.equal(isError(d), false, JSON.stringify(d));
     lines = h.lifecycle();
     assert.ok(lines.some((l: AnyRec) => l.kind === "disposed" && l.session === session), JSON.stringify(lines));
+  } finally { await h.cleanup(); }
+});
+
+test("new_session: an unknown spec key is refused by name before anything reaches the host; ticket unspent", async () => {
+  const h = harness();
+  try {
+    const specText = JSON.stringify({ provider: "scripted", cwd: "/ws" });
+    const ticket = mintTicket(h.dir, "spawn", specText);
+    const r = await h.call("new_session", { specText, ticket });
+    assert.equal(isError(r), true);
+    assert.equal(structured(r).error, "usage");
+    assert.match(structured(r).message, /unknown top-level key "cwd" \(accepted: title, provider, workingDirectories, agent, config, build\)/);
+    assert.deepEqual(h.host.requests, []); assert.deepEqual(h.host.dispatched, []);
+    assert.doesNotThrow(() => verifyTicket(h.dir, ticket, "spawn", specText, { what: "spawn ticket" }));
+  } finally { await h.cleanup(); }
+});
+
+test("new_session folder read-back: a matching record passes; a dropped folder errors naming the session, before any chat", async () => {
+  const h = harness();
+  try {
+    const specText = JSON.stringify({ title: "Foldered", provider: "scripted", workingDirectories: ["file:///ws"] });
+    const ok = await h.call("new_session", { specText, ticket: mintTicket(h.dir, "spawn", specText) });
+    assert.equal(isError(ok), false, JSON.stringify(ok));
+    h.host.dropFolders = true; h.host.requests.length = 0; h.host.dispatched.length = 0;
+    const r = await h.call("new_session", { specText, ticket: mintTicket(h.dir, "spawn", specText) });
+    assert.equal(isError(r), true);
+    const session = h.host.requests.find((x) => x.method === "createSession")!.params.channel as string;
+    assert.equal(structured(r).error, "host-error"); assert.equal(structured(r).session, session);
+    assert.ok(structured(r).message.includes(session));
+    assert.match(structured(r).message, /does not carry the spec's workingDirectories/);
+    assert.ok(!h.host.requests.some((x) => x.method === "createChat")); assert.deepEqual(h.host.dispatched, []);
+    const last = h.log().at(-1);
+    assert.equal(last.result, "error"); assert.equal(last.certainty, "verified"); assert.equal(last.session, session);
   } finally { await h.cleanup(); }
 });
 

@@ -58,7 +58,7 @@ import { bundleResourceHandlers, dispatchPublish, loadBundle, planPublish, publi
 import { fetchPendingGates, fetchSessionTurns } from "../read.js";
 import { dispatchReorder, planReorder, reorderTicketPreimage, type ReorderTicketEnvelope } from "../reorder.js";
 import { fetchConfigCompletions, renderResolution, resolveConfig, type ResolveInput } from "../resolve.js";
-import { buildCreateSessionParams, labelOfSpec, parseSpawnSpec } from "../spawn-spec.js";
+import { buildCreateSessionParams, labelOfSpec, parseSpawnSpec, workingDirectoriesMismatch } from "../spawn-spec.js";
 import { checkCatalogue, hostScopes } from "../previously-seen.js";
 import { readState } from "../state-read.js";
 import { dispatchToggle, planToggle, toggleTicketPreimage, type ToggleTicketEnvelope } from "../toggle.js";
@@ -863,7 +863,10 @@ function manageTools(ctx: McpContext, pubs: PublicationRegistry): ToolDef[] {
       schema({ specText: { type: "string", description: "Exact spawn spec JSON text, byte-identical to the operator's spec file." }, ticket: ticketProp, confirmTicket: confirmProp }, ["specText", "ticket"]),
       (a) => {
         const specText = str(a, "specText");
-        const spec = parseSpawnSpec(specText, "specText");
+        // Planning runs outside runCall, so map here: a bad spec is the
+        // caller's `usage` error, not the default host-error.
+        let spec: ReturnType<typeof parseSpawnSpec>;
+        try { spec = parseSpawnSpec(specText, "specText"); } catch (e) { throw asRefusal(e); }
         if (spec.build) {
           throw new ToolRefusal("usage", "spec carries a build block: build registration rides the CLI spawn path in slice 1; this server spawns plain specs only");
         }
@@ -905,6 +908,13 @@ function manageTools(ctx: McpContext, pubs: PublicationRegistry): ToolDef[] {
               if (!tracker) throw new ToolRefusal("host-error", `session ${sessionUri} created but no snapshot read back`, { session: sessionUri });
               try {
                 const state = tracker.state;
+                // Folder read-back, before the chat: a session without the
+                // spec's folders is reported, never handed back as usable.
+                const mismatch = workingDirectoriesMismatch(sessionUri, spec, state);
+                if (mismatch) {
+                  f.attempt.verified();
+                  throw new ToolRefusal("host-error", `${mismatch.message} Archive the session before spawning again.`, { ...mismatch.extra, ledger });
+                }
                 let chat = state.defaultChat ?? state.chats?.[0]?.resource ?? null;
                 let createdChat: string | null = null;
                 if (!chat) {

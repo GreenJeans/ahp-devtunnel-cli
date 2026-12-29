@@ -62,6 +62,9 @@ const host = {
   /** createSession succeeds, but the new session has no snapshot (the
    *  command cannot read the effect back). */
   noSnapshotAfterCreate: false,
+  /** createSession succeeds, but the new session's record has no
+   *  workingDirectories (otherwise the host echoes them as file URIs). */
+  dropFolders: false,
 };
 let skew = 0;
 const created = new Map<string, unknown>();
@@ -86,7 +89,7 @@ before(async () => {
     let serverSeq = 1;
     const reply = (id: unknown, result: unknown) => ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
     ws.on("message", (data) => {
-      const f = JSON.parse(data.toString()) as { id?: number; method?: string; params?: { channel?: string; action?: { type: string }; clientSeq?: number; provider?: string } };
+      const f = JSON.parse(data.toString()) as { id?: number; method?: string; params?: { channel?: string; action?: { type: string }; clientSeq?: number; provider?: string; workingDirectories?: string[] } };
       const ch = f.params?.channel ?? "";
       if (f.method && f.method !== "initialize") frames.push({ method: f.method, channel: ch, action: f.params?.action });
       switch (f.method) {
@@ -98,7 +101,7 @@ before(async () => {
         }
         case "createSession": {
           if (host.dropOnCreate) { ws.terminate(); return; }
-          if (!host.noSnapshotAfterCreate) created.set(ch, { resource: ch, provider: f.params?.provider ?? "copilotcli", title: "", status: 1, lifecycle: "ready", activeClients: [], chats: [], customizations: [] });
+          if (!host.noSnapshotAfterCreate) created.set(ch, { resource: ch, provider: f.params?.provider ?? "copilotcli", title: "", status: 1, lifecycle: "ready", activeClients: [], chats: [], customizations: [], ...(f.params?.workingDirectories && !host.dropFolders ? { workingDirectories: f.params.workingDirectories.map((d) => `file://${d}`) } : {}) });
           return reply(f.id, {});
         }
         case "dispatchAction": {
@@ -174,7 +177,7 @@ async function run(dir: string | undefined, argv: string[], env: Record<string, 
   } finally {
     process.exitCode = prior; mock.restoreAll();
     for (const [k, v] of Object.entries(priorEnv)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
-    host.blackHole = false; host.dropOnCreate = false; host.noSnapshotAfterCreate = false; extraTunnels = [];
+    host.blackHole = false; host.dropOnCreate = false; host.noSnapshotAfterCreate = false; host.dropFolders = false; extraTunnels = [];
   }
 }
 const jsonOf = (r: Run) => JSON.parse(r.out) as Record<string, unknown>;
@@ -669,6 +672,43 @@ test("log: UNKNOWN on a post-dispatch verify timeout and on a connection lost mi
   assert.equal(rep.exitCode, 1);
   done = logOf(dir).at(-1)!;
   assert.equal(done.result, "error"); assert.equal(done.certainty, "reported");
+});
+
+test("folder read-back: spawn and spawn-send pass when the record carries the spec's workingDirectories", async () => {
+  const f = tmpFiles({ "text.md": BODY, "spec.json": SPEC });
+  const dir = home();
+  const sp = await run(dir, ["spawn", ...D(), "--spec-file", f["spec.json"], "--ticket-sha256", mintTicket(dir, "spawn", SPEC), "--json"]);
+  assert.equal(sp.exitCode, undefined, sp.err);
+  // This host serves no created chat, so spawn-send ends later; what
+  // matters is that it got past the read-back and created its chat.
+  const ss = await run(dir, ["spawn-send", ...D(), "--spec-file", f["spec.json"], "--text-file", f["text.md"], "--ticket-sha256", mintTicket(dir, "spawn-send", `${SPEC}\n${BODY}`), "--json"]);
+  assert.ok(ss.frames.some((x) => x.method === "createChat"), ss.err);
+  assert.doesNotMatch(ss.err, /does not carry the spec's workingDirectories/);
+});
+
+test("folder read-back: a dropped folder stops spawn and spawn-send with an error naming the created session; no chat, no turn", async () => {
+  const f = tmpFiles({ "text.md": BODY, "spec.json": SPEC });
+  for (const command of ["spawn", "spawn-send"] as const) {
+    const dir = home();
+    const args = command === "spawn"
+      ? ["--ticket-sha256", mintTicket(dir, "spawn", SPEC)]
+      : ["--text-file", f["text.md"], "--ticket-sha256", mintTicket(dir, "spawn-send", `${SPEC}\n${BODY}`)];
+    host.dropFolders = true;
+    const r = await run(dir, [command, ...D(), "--spec-file", f["spec.json"], ...args, "--json"]);
+    assert.equal(r.exitCode, 1, command);
+    const session = r.frames.find((x) => x.method === "createSession")!.channel;
+    const v = jsonOf(r);
+    assert.equal(v.error, "host-error", command); assert.equal(v.session, session, command);
+    assert.deepEqual(v.workingDirectories, { requested: SPEC_OBJ.workingDirectories, recorded: [] });
+    for (const text of [r.err, String(v.message)]) {
+      assert.ok(text.includes(session), `${command}: the error names the created session`);
+      assert.match(text, /WAS CREATED but its record does not carry the spec's workingDirectories/);
+    }
+    assert.equal(/first turn was NOT sent/.test(r.err), command === "spawn-send");
+    assert.equal(r.writes, 1, `${command}: only createSession reached the host`);
+    const e = outcome(dir)!;
+    assert.equal(e.result, "error"); assert.equal(e.certainty, "verified"); assert.equal(e.session, session);
+  }
 });
 
 test("log: an intent line is on disk before the outcome is known (a run killed mid-dispatch still leaves its record)", async () => {

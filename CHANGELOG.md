@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Spawn specs: a folder can no longer be dropped silently
+
+- **Unknown top-level spec keys are refused.** `cwd`, a singular
+  `workingDirectory` or any typo used to vanish, and the session started
+  without its folder. The `usage` error names the keys and lists the
+  accepted set. It applies wherever a spec is parsed: `spawn`,
+  `spawn-send`, `exec`, `resolve` and `serve-mcp`'s `new_session` /
+  `spawn_preflight`.
+- **The folders are read back after the create.** `spawn`, `spawn-send`
+  and `new_session` fail with `host-error` when the new session's record
+  does not carry the spec's `workingDirectories`. The error names the
+  created session so it can be archived; no chat or first turn is sent.
+
 ### Held rows: an empty listing no longer hides missing sessions
 
 - **`state`, `sessions` and the `serve-mcp` `list_sessions` tool report
